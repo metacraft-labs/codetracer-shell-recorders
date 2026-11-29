@@ -1340,3 +1340,40 @@ fn test_bash_script_that_execs_leaves_no_scratch_dir() {
         "scratch directories left in TMPDIR after a script that execs: {left:?}"
     );
 }
+
+// Known defects held as strict expected failures; see "Known defects" in
+// common/mod.rs for how the pinned `should_panic` message makes them strict.
+
+#[test]
+fn test_bash_foreground_calls_keep_their_frames_control() {
+    common::check_foreground_calls_keep_their_frames(&common::BASH);
+}
+
+// No wire event names the shell that wrote it, so the writer attaches one
+// background job's steps, locals and return to the frame another job opened
+// last (Shell-Recorder.md "Known Edge Cases": background jobs' output
+// "interleaves with the main script's trace").
+#[test]
+#[should_panic(
+    expected = "DEFECT STILL PRESENT: the events of two concurrent background jobs land in one another's frames"
+)]
+fn test_bash_expected_failure_background_jobs_keep_their_frames() {
+    common::check_background_jobs_keep_their_frames(&common::BASH);
+}
+
+#[test]
+fn test_bash_exit_is_last_when_the_job_is_waited_for_control() {
+    common::check_exit_is_last_when_the_job_is_waited_for(&common::BASH);
+}
+
+// Every command inherits the trace descriptor, so a recorded background job
+// that outlives the script writes its events after the script's EXIT
+// (Shell-Recorder.md "Script Exit": EXIT is "the last event of the stream,
+// however the script ends").
+#[test]
+#[should_panic(
+    expected = "DEFECT STILL PRESENT: a background job that outlives the script writes events after EXIT"
+)]
+fn test_bash_expected_failure_exit_is_last_when_a_job_outlives_the_script() {
+    common::check_exit_is_last_when_a_job_outlives_the_script(&common::BASH);
+}

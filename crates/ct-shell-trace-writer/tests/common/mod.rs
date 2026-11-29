@@ -1781,3 +1781,206 @@ pub fn files_copy_path(output_dir: &Path, path: &Path) -> PathBuf {
     }
     copy
 }
+
+// ---------------------------------------------------------------------------
+// Known defects held as strict expected failures.
+//
+// Each `check_*` below asserts the property a fix must give, unchanged. The
+// test that calls it is marked `#[should_panic(expected = <one of the
+// DEFECT_* messages>)]`, and that message is used by exactly one assertion,
+// the property's. So the test stays green only while that assertion fails:
+// once the property holds nothing panics and libtest fails the test ("did
+// not panic as expected"), and a broken fixture panics with another message,
+// which libtest also fails. When the defect is fixed, drop `should_panic`
+// and keep the test.
+// ---------------------------------------------------------------------------
+
+/// Every step of the trace in `out_dir` as (line, name of the function whose
+/// call owns it, that call's depth, names of the variables recorded at it).
+pub fn steps_with_owner(out_dir: &Path) -> Vec<(u64, String, u64, Vec<String>)> {
+    let reader = open_trace(out_dir);
+    (0..reader.step_count())
+        .map(|n| {
+            let (_path, line) = reader.step_location(n).expect("step_location");
+            let call: serde_json::Value =
+                serde_json::from_str(&reader.call_for_step_json(n).expect("call_for_step_json"))
+                    .expect("call JSON");
+            let function = reader
+                .function(call["function_id"].as_u64().expect("function_id"))
+                .expect("function name");
+            let vars = (0..reader.step_value_count(n))
+                .map(|idx| {
+                    let (varname_id, _type_id, _cbor) =
+                        reader.step_value(n, idx).expect("step_value");
+                    reader.varname(varname_id).expect("varname")
+                })
+                .collect();
+            (line, function, call["depth"].as_u64().expect("depth"), vars)
+        })
+        .collect()
+}
+
+/// Two functions, `f` on line 1 and `g` on line 2, each with one local.
+/// `body` on line 3 calls them.
+fn write_two_function_script(dir: &Path, body: &str) -> PathBuf {
+    let script = dir.join("two_jobs.sh");
+    std::fs::write(
+        &script,
+        format!(
+            "f() {{ local a=1; sleep 0.4; echo f; }}\n\
+             g() {{ local b=2; sleep 0.2; echo g; }}\n\
+             {body}\n"
+        ),
+    )
+    .expect("write the script");
+    script
+}
+
+pub const DEFECT_BACKGROUND_JOBS_SHARE_A_FRAME: &str =
+    "DEFECT STILL PRESENT: the events of two concurrent background jobs land in one another's frames";
+
+/// Record `body` (which calls `f` and `g`) through the launcher and assert
+/// that each function has one call at script level whose steps, and only
+/// whose steps, are on its own line and hold its own local.
+fn check_two_calls_keep_their_frames(shell: &Shell, body: &str, failure: &str) {
+    let dir = TempDir::new().expect("failed to create temp dir");
+    let script = write_two_function_script(dir.path(), body);
+    let (out, output) = run_launcher_with_built_writer(shell, &script);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    // Fixture: the launcher recorded, both functions ran, and the writer saw
+    // EXIT.
+    assert!(
+        output.status.success(),
+        "fixture: {} launcher failed: stderr={stderr}",
+        shell.interpreter
+    );
+    assert!(
+        stdout.contains('f') && stdout.contains('g'),
+        "fixture: both functions ran, stdout={stdout:?}"
+    );
+    assert!(
+        !stderr.contains(MISSING_EXIT_WARNING),
+        "fixture: writer warned of a missing EXIT event: {stderr}"
+    );
+    let calls = recorded_calls(out.path());
+    let steps = steps_with_owner(out.path());
+    let script_depth = steps
+        .iter()
+        .find(|(_, function, _, _)| function == "<script>")
+        .map(|(_, _, depth, _)| *depth)
+        .unwrap_or_else(|| panic!("fixture: no step of the <script> frame; steps: {steps:?}"));
+    // The property.
+    let mut wrong = Vec::new();
+    // The other job's line: a step there owned by this function is the other
+    // job's step attached to this frame. (The frames above, `<toplevel>` and
+    // `<script>`, step on the definition lines legitimately.)
+    for (function, other_line, local, other) in [("f", 2, "a", "b"), ("g", 1, "b", "a")] {
+        let found = calls_of(&calls, function);
+        if found.len() != 1 || found[0].depth != script_depth + 1 || found[0].status != Some(0) {
+            wrong.push(format!(
+                "{function}: expected one call at depth {} returning Int 0, got {found:?}",
+                script_depth + 1
+            ));
+        }
+        for (step_line, owner, _, vars) in &steps {
+            if *step_line == other_line && owner == function {
+                wrong.push(format!(
+                    "{function} owns a step on the other job's line {other_line}"
+                ));
+            }
+            if owner == function && vars.iter().any(|v| v == other) {
+                wrong.push(format!(
+                    "a step of {function} holds the other job's local {other}"
+                ));
+            }
+        }
+        if !steps
+            .iter()
+            .any(|(_, owner, _, vars)| owner == function && vars.iter().any(|v| v == local))
+        {
+            wrong.push(format!("no step of {function} holds its own local {local}"));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{failure} ({}): {wrong:#?}\ncalls: {calls:?}\nsteps: {steps:?}",
+        shell.interpreter
+    );
+}
+
+/// Control: `f; g` in the foreground.
+pub fn check_foreground_calls_keep_their_frames(shell: &Shell) {
+    check_two_calls_keep_their_frames(shell, "f; g", "foreground calls share a frame");
+}
+
+/// `f & g & wait`: `g` starts while `f` sleeps, so their events interleave
+/// on the one inherited trace descriptor, and no wire event names its
+/// producer.
+pub fn check_background_jobs_keep_their_frames(shell: &Shell) {
+    check_two_calls_keep_their_frames(shell, "f & g & wait", DEFECT_BACKGROUND_JOBS_SHARE_A_FRAME);
+}
+
+pub const DEFECT_EVENTS_AFTER_EXIT: &str =
+    "DEFECT STILL PRESENT: a background job that outlives the script writes events after EXIT";
+
+/// A recorded background subshell that outlives the script (it sleeps 1 s;
+/// the script exits at once) and then runs a command. "Script Exit" in
+/// `Shell-Recorder.md`: the recorder writes EXIT "exactly once, as the last
+/// event of the stream, however the script ends". The recorder is run the
+/// way the launcher runs it, with FD 3 on a file; `run_recorder` returns only
+/// when every holder of the captured stdout and stderr has closed them, so
+/// the stream is complete when it is read. With `drain_first`, the script
+/// waits for the job before it exits (the control).
+fn check_exit_is_last_with_a_late_job(shell: &Shell, drain_first: bool, failure: &str) {
+    let dir = TempDir::new().expect("failed to create temp dir");
+    let marker = dir.path().join("late-job-ran");
+    let script = dir.path().join("late_job.sh");
+    std::fs::write(
+        &script,
+        format!(
+            "( sleep 1; x=late; echo \"$x\" > '{}' ) &\n{}exit 0\n",
+            marker.display(),
+            if drain_first { "wait\n" } else { "" }
+        ),
+    )
+    .expect("write the script");
+    let run = run_recorder(shell, &script);
+    // Fixture: the late job ran to its end, the script exited 0, and exactly
+    // one EXIT was written.
+    assert!(
+        marker.exists(),
+        "fixture: the background job did not run; stderr={}",
+        run.stderr
+    );
+    assert_eq!(
+        run.status,
+        Some(0),
+        "fixture: recorder status; stderr={}",
+        run.stderr
+    );
+    let exits = run.events.iter().filter(|l| l.starts_with("EXIT ")).count();
+    assert_eq!(
+        exits,
+        1,
+        "fixture: exactly one EXIT; stream:\n{}",
+        run.events.join("\n")
+    );
+    // The property.
+    assert_eq!(
+        run.events.last().map(String::as_str),
+        Some("EXIT code=0"),
+        "{failure} ({}); stream:\n{}",
+        shell.interpreter,
+        run.events.join("\n")
+    );
+}
+
+/// Control: the script waits for its background job before it exits.
+pub fn check_exit_is_last_when_the_job_is_waited_for(shell: &Shell) {
+    check_exit_is_last_with_a_late_job(shell, true, "EXIT is not last after a waited-for job");
+}
+
+pub fn check_exit_is_last_when_a_job_outlives_the_script(shell: &Shell) {
+    check_exit_is_last_with_a_late_job(shell, false, DEFECT_EVENTS_AFTER_EXIT);
+}
