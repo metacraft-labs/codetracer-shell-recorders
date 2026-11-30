@@ -939,16 +939,6 @@ fn test_bash_script_err_trap_with_return_and_lineno() {
     assert_eq!(steps.last(), Some(&(13, 1)), "steps: {steps:?}");
 }
 
-/// An ERR action left early by `break` is over once the loop is: the
-/// commands after the loop (lines 11 and 12, in `f`) are the script's and
-/// are recorded.
-///
-/// That holds on Bash 5.1 and later, where BASH_COMMAND stays the failing
-/// command for the whole action and a different one shows that the action
-/// has ended. Before 5.1 BASH_COMMAND follows the action's own commands,
-/// so the recorder takes the action to last until `f` returns (a known
-/// limitation, documented at `_ct_in_script_action_command` in
-/// recorder.sh); there only the script's own output is checked.
 /// The version of the Bash the suite runs on, as `major * 100 + minor`
 /// (501 for 5.1), for the few behaviours that differ between releases.
 fn bash_version() -> u32 {
@@ -962,18 +952,343 @@ fn bash_version() -> u32 {
         .expect("BASH_VERSINFO as a number")
 }
 
+// The recording of a failing subshell, a failing `source` and an ERR action
+// left by `break` or `continue` must not depend on the Bash release, which
+// before 5.1 tells a DEBUG trap less about trap actions and subshells: each
+// expected stream below is what Bash 5.1 and later record, and the suite
+// checks it under Bash 4.0 as well (`just test-bash-4-0`).
+
+/// An ERR action left early by `break` is over once the loop is: the
+/// commands after the loop (lines 11 and 12, in `f`) are the script's and
+/// are recorded, and the action's own commands are not.
 #[test]
 fn test_bash_script_err_trap_with_break() {
     let shell = &common::BASH;
-    common::assert_stream_balanced(shell, "trap_err_break");
+    let run = common::assert_stream_balanced(shell, "trap_err_break");
+    assert_eq!(
+        common::wire_step_lines(&run),
+        [5, 14, 6, 7, 8, 8, 11, 12, 6, 15],
+        "step lines; events: {:#?}",
+        run.events
+    );
+    assert_eq!(
+        common::wire_errors(&run),
+        ["ERROR cmd=false status=1"],
+        "events: {:#?}",
+        run.events
+    );
     let out = common::record_like_native(shell, "trap_err_break");
-    if bash_version() < 501 {
-        return;
-    }
     let steps = common::step_lines_and_depths(out.path());
     assert!(
         steps.contains(&(11, 2)) && steps.contains(&(12, 2)),
         "the steps after the loop must be recorded; steps: {steps:?}"
+    );
+}
+
+/// An ERR action left early by `continue`: the loop's next iteration (the
+/// `for` at line 8, the failing command at line 9 again) and the commands
+/// after the loop (lines 12 and 13) are the script's and are recorded.
+#[test]
+fn test_bash_script_err_trap_with_continue() {
+    let shell = &common::BASH;
+    let run = common::assert_stream_balanced(shell, "trap_err_continue");
+    assert_eq!(
+        common::wire_step_lines(&run),
+        [6, 15, 7, 8, 9, 9, 8, 9, 9, 12, 13, 7, 16],
+        "step lines; events: {:#?}",
+        run.events
+    );
+    assert_eq!(
+        common::wire_errors(&run),
+        ["ERROR cmd=false status=1", "ERROR cmd=false status=1"],
+        "events: {:#?}",
+        run.events
+    );
+    common::record_like_native(shell, "trap_err_continue");
+}
+
+/// Under `set -e`, a failing subshell the script handles does not end it:
+/// the script prints all three lines and exits 0, as without the recorder.
+#[test]
+fn test_bash_handled_failing_subshell_under_errexit_runs_on() {
+    let shell = &common::BASH;
+    common::assert_stream_balanced(shell, "subshell_fails_errexit");
+    common::record_like_native(shell, "subshell_fails_errexit");
+    assert_eq!(
+        common::native_stdout(shell, "subshell_fails_errexit"),
+        "handled\nhandled in f\nend\n"
+    );
+}
+
+/// A failing `( ... )` subshell: the ERROR names the subshell and the step
+/// repeated for it is at the subshell's line, right after an assignment
+/// (line 2), right after a function call returned (line 5), and as the
+/// script's first command. Bash 4.0
+/// runs no DEBUG trap for the subshell in the parent shell and leaves
+/// BASH_COMMAND and LINENO at the command before it.
+#[test]
+fn test_bash_failing_subshell_is_named_at_its_line() {
+    let shell = &common::BASH;
+    let run = common::assert_stream_balanced(shell, "subshell_fails");
+    assert_eq!(
+        common::wire_errors(&run),
+        [
+            r#"ERROR cmd="( exit 3 )" status=3"#,
+            r#"ERROR cmd="( exit 4 )" status=4"#
+        ],
+        "events: {:#?}",
+        run.events
+    );
+    assert_eq!(
+        common::wire_step_lines(&run),
+        [1, 2, 2, 4, 3, 3, 3, 5, 5, 6],
+        "step lines; events: {:#?}",
+        run.events
+    );
+    common::record_like_native(shell, "subshell_fails");
+
+    // A failing subshell that is the script's first command (line 4), where
+    // no command of the parent shell ran before it, and a failing command
+    // substitution, whose ERROR names the assignment it is part of.
+    let run = common::assert_stream_balanced(shell, "subshell_exits");
+    assert_eq!(
+        common::wire_errors(&run),
+        [
+            r#"ERROR cmd="( exit 2 )" status=2"#,
+            r#"ERROR cmd="x=$(exit 5)" status=5"#
+        ],
+        "events: {:#?}",
+        run.events
+    );
+    assert_eq!(
+        common::wire_step_lines(&run),
+        [4, 4, 5, 5, 5, 6],
+        "step lines; events: {:#?}",
+        run.events
+    );
+}
+
+/// Failing subshells in the forms a DEBUG trap before Bash 5.0 does not
+/// show: after a command substitution on the same line, written without
+/// blanks, over three lines, nested, and inside a function. Each ERROR
+/// names the subshell as Bash prints it (`(exit 4)` as `( exit 4 )`) and
+/// follows a step at the line of the subshell's `)`. A subshell that fails
+/// in an OR list or in a condition runs no ERR action, and the command
+/// after it on its line (`y=2`) is still recorded.
+#[test]
+fn test_bash_failing_subshell_forms_are_named_at_their_line() {
+    let shell = &common::BASH;
+    let run = common::assert_stream_balanced(shell, "subshell_fails_forms");
+    assert_eq!(
+        common::wire_errors(&run),
+        [
+            r#"ERROR cmd="( exit 3 )" status=3"#,
+            r#"ERROR cmd="( exit 4 )" status=4"#,
+            r#"ERROR cmd="( exit 5 )" status=5"#,
+            r#"ERROR cmd="( ( exit 6 ) )" status=6"#,
+            r#"ERROR cmd="( exit 7 )" status=7"#
+        ],
+        "events: {:#?}",
+        run.events
+    );
+    assert_eq!(
+        common::error_step_lines(&run),
+        [5, 6, 9, 10, 13],
+        "events: {:#?}",
+        run.events
+    );
+    let lines = common::wire_step_lines(&run);
+    let tail: Vec<u64> = lines.iter().copied().skip_while(|&l| l != 17).collect();
+    assert_eq!(
+        tail,
+        [17, 17, 18, 19],
+        "step lines; events: {:#?}",
+        run.events
+    );
+    common::record_like_native(shell, "subshell_fails_forms");
+}
+
+/// A failing subshell as the last element of a pipeline: Bash runs the ERR
+/// action for the element and again for the pipeline, and both ERRORs name
+/// the subshell, each after a step at its line.
+#[test]
+fn test_bash_failing_subshell_in_pipeline_is_named_twice() {
+    let shell = &common::BASH;
+    let run = common::assert_stream_balanced(shell, "subshell_fails_in_pipeline");
+    assert_eq!(
+        common::wire_errors(&run),
+        [
+            r#"ERROR cmd="( exit 6 )" status=6"#,
+            r#"ERROR cmd="( exit 6 )" status=6"#
+        ],
+        "events: {:#?}",
+        run.events
+    );
+    assert_eq!(
+        common::wire_step_lines(&run),
+        [5, 5, 5, 5, 6],
+        "step lines; events: {:#?}",
+        run.events
+    );
+    common::record_like_native(shell, "subshell_fails_in_pipeline");
+}
+
+/// An ERR action left by `break` in a loop written on one line with the
+/// command after it: that command runs at the action's own line, but is not
+/// one of the action's commands, so it is the script's and is recorded
+/// (the step at line 6 after the ERROR), as is the one after it.
+#[test]
+fn test_bash_script_err_trap_with_break_on_one_line() {
+    let shell = &common::BASH;
+    let run = common::assert_stream_balanced(shell, "trap_err_break_same_line");
+    assert_eq!(
+        common::wire_step_lines(&run),
+        [5, 6, 6, 6, 6, 7],
+        "step lines; events: {:#?}",
+        run.events
+    );
+    assert_eq!(
+        common::wire_errors(&run),
+        ["ERROR cmd=false status=1"],
+        "events: {:#?}",
+        run.events
+    );
+    common::record_like_native(shell, "trap_err_break_same_line");
+}
+
+/// An ERR action left by `break`, followed on the same line by a command
+/// whose text is one of the action's own (`echo caught`): the DEBUG trap
+/// sees the same text, line, file and depth for it as for the action's
+/// command, and the recorder tells it apart because it knows that the
+/// action's `break` left the action. It is recorded (the step at line 6
+/// after the ERROR), as is the command after it.
+#[test]
+fn test_bash_script_err_trap_with_break_then_same_text() {
+    let shell = &common::BASH;
+    let run = common::assert_stream_balanced(shell, "trap_err_break_same_text");
+    assert_eq!(
+        common::wire_step_lines(&run),
+        [5, 6, 6, 6, 6, 7],
+        "step lines; events: {:#?}",
+        run.events
+    );
+    assert_eq!(
+        common::wire_errors(&run),
+        ["ERROR cmd=false status=1"],
+        "events: {:#?}",
+        run.events
+    );
+    common::record_like_native(shell, "trap_err_break_same_text");
+}
+
+/// A failing subshell longer than any fixed window: the source is read up
+/// to its `)`, wherever that is, and the ERROR names the whole subshell
+/// after a step at that line (237).
+#[test]
+fn test_bash_failing_long_subshell_is_named_at_its_line() {
+    let shell = &common::BASH;
+    let run = common::assert_stream_balanced(shell, "subshell_fails_long");
+    let errors = common::wire_errors(&run);
+    assert_eq!(errors.len(), 1, "events: {:#?}", run.events);
+    assert!(
+        errors[0].starts_with(r#"ERROR cmd="( : line 1; : line 2;"#)
+            && errors[0].ends_with(r#": line 230; exit 3 )" status=3"#),
+        "the ERROR must name the whole subshell: {}",
+        errors[0]
+    );
+    assert_eq!(
+        common::error_step_lines(&run),
+        [237],
+        "events: {:#?}",
+        run.events
+    );
+    common::record_like_native(shell, "subshell_fails_long");
+}
+
+/// A failing subshell whose first command is an alias: Bash shows the
+/// alias's value as it prints it (`>&2` as `1>&2`), and the ERROR names the
+/// subshell that way, after a step at its line (8).
+#[test]
+fn test_bash_failing_subshell_with_an_alias_is_named() {
+    let shell = &common::BASH;
+    let run = common::assert_stream_balanced(shell, "subshell_fails_alias");
+    assert_eq!(
+        common::wire_errors(&run),
+        [r#"ERROR cmd="( echo hi 1>&2; exit 5 )" status=5"#],
+        "events: {:#?}",
+        run.events
+    );
+    assert_eq!(
+        common::error_step_lines(&run),
+        [8],
+        "events: {:#?}",
+        run.events
+    );
+    common::record_like_native(shell, "subshell_fails_alias");
+}
+
+/// A script that aliases reserved words and builtins (`case`, `builtin`,
+/// `eval`, `:`) and sets ERR and RETURN actions: the recorder's trap
+/// actions quote every word an alias could stand for, so no alias body runs
+/// more often than without the recorder (the aliases print to standard
+/// output, which must be the script's own).
+#[test]
+fn test_bash_aliased_keywords_and_builtins_do_not_run() {
+    let shell = &common::BASH;
+    common::assert_stream_balanced(shell, "aliased_words");
+    common::record_like_native(shell, "aliased_words");
+}
+
+/// The script's own ERR and RETURN actions, after a failing pipeline, a
+/// failing subshell in a loop and a function that ends with a failing
+/// subshell: the script sees the same `$?` as without the recorder (Bash
+/// 4.2 lost it to the recorder's trap actions run inside its ERR action).
+#[test]
+fn test_bash_script_err_and_return_actions_keep_the_status() {
+    let shell = &common::BASH;
+    common::assert_stream_balanced(shell, "err_action_keeps_status");
+    common::record_like_native(shell, "err_action_keeps_status");
+}
+
+/// An ERR action left by `break $n`, a count the recorder reads: the
+/// command after the loop, with the text of one of the action's own, is
+/// the script's (the step at line 7 after the ERROR), as is the next one.
+#[test]
+fn test_bash_script_err_trap_with_break_count() {
+    let shell = &common::BASH;
+    let run = common::assert_stream_balanced(shell, "trap_err_break_count");
+    assert_eq!(
+        common::wire_step_lines(&run),
+        [5, 6, 7, 7, 7, 7, 8],
+        "step lines; events: {:#?}",
+        run.events
+    );
+    assert_eq!(
+        common::wire_errors(&run),
+        ["ERROR cmd=false status=1"],
+        "events: {:#?}",
+        run.events
+    );
+    common::record_like_native(shell, "trap_err_break_count");
+}
+
+/// A sourced file that ends with `return 5`: the ERROR names the `source`
+/// command that returned 5, at its line (3), not the file's `return`.
+#[test]
+fn test_bash_failing_source_is_named() {
+    let shell = &common::BASH;
+    let run = common::assert_stream_balanced(shell, "source_returns");
+    assert_eq!(
+        common::wire_errors(&run),
+        [r#"ERROR cmd="source \"$HERE/source_returns_lib.sh\"" status=5"#],
+        "events: {:#?}",
+        run.events
+    );
+    assert_eq!(
+        common::error_step_lines(&run),
+        [3],
+        "events: {:#?}",
+        run.events
     );
 }
 
@@ -1298,15 +1613,91 @@ fn test_bash_script_that_execs_leaves_no_scratch_dir() {
         "the script must not see the scratch directory; stderr={}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let left: Vec<String> = std::fs::read_dir(tmp.path())
-        .expect("failed to read TMPDIR")
-        .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
-        .filter(|name| name.starts_with("ct-bash-recorder."))
-        .collect();
+    let left = scratch_dirs_in(tmp.path());
     assert!(
         left.is_empty(),
         "scratch directories left in TMPDIR after a script that execs: {left:?}"
     );
+}
+
+/// The entries of `dir` named like the recorder's scratch directories.
+fn scratch_dirs_in(dir: &std::path::Path) -> Vec<String> {
+    std::fs::read_dir(dir)
+        .expect("failed to read TMPDIR")
+        .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
+        .filter(|name| name.starts_with("ct-bash-recorder."))
+        .collect()
+}
+
+/// The recorder run directly, as the tests that read the raw event stream
+/// run it, on a script that `exec`s: the scratch directory is the one the
+/// harness hands it, as the launcher does, and the recorder makes none of
+/// its own in `TMPDIR`, which an `exec` would leave behind.
+#[test]
+fn test_bash_direct_recorder_run_that_execs_leaves_no_scratch_dir() {
+    let shell = &common::BASH;
+    let tmp = TempDir::new().expect("failed to create temp dir");
+    let run = common::run_recorder_with_env(
+        shell,
+        &shell.fixture("exec_replaces_shell"),
+        &[("TMPDIR", tmp.path().to_str().expect("UTF-8 TMPDIR"))],
+    );
+    assert_eq!(run.status, Some(0), "stderr={}", run.stderr);
+    assert!(
+        run.events.iter().any(|e| e.starts_with("STEP ")),
+        "the script must have been recorded; events: {:?}; stderr={}",
+        run.events,
+        run.stderr
+    );
+    let left = scratch_dirs_in(tmp.path());
+    assert!(
+        left.is_empty(),
+        "scratch directories left in TMPDIR after a direct run of a script that execs: {left:?}"
+    );
+}
+
+/// Without `_CT_BASH_RECORDER_SCRATCH_DIR` the recorder has no directory
+/// that is removed however the script ends, so it refuses to start: exit
+/// status 1, a message that names the variable, no event, the script not
+/// run, and nothing made in `TMPDIR`.
+#[test]
+fn test_bash_recorder_without_scratch_dir_refuses_to_run() {
+    let shell = &common::BASH;
+    let tmp = TempDir::new().expect("failed to create temp dir");
+    let events_file = tmp.path().join("events.txt");
+    let output = Command::new("sh")
+        .current_dir(common::repo_root())
+        .env_remove("_CT_BASH_RECORDER_SCRATCH_DIR")
+        .env("TMPDIR", tmp.path())
+        .args([
+            "-c",
+            r#"exec "$0" "$1" "$2" 3>"$3""#,
+            shell.interpreter,
+            shell.recorder,
+            shell.fixture("exec_replaces_shell").to_str().unwrap(),
+            events_file.to_str().unwrap(),
+        ])
+        .output()
+        .expect("failed to run the recorder");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let left = scratch_dirs_in(tmp.path());
+    assert!(
+        left.is_empty(),
+        "scratch directories left in TMPDIR by a direct run of a script that execs: {left:?}"
+    );
+    assert_eq!(output.status.code(), Some(1), "stderr={stderr}");
+    assert!(
+        output.stdout.is_empty(),
+        "the script must not run; stdout={}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(
+        stderr.contains("_CT_BASH_RECORDER_SCRATCH_DIR")
+            && stderr.contains("the script was not run"),
+        "stderr must say why the recorder refused: {stderr}"
+    );
+    let events = std::fs::read_to_string(&events_file).expect("failed to read the event file");
+    assert!(events.is_empty(), "no event may be written: {events:?}");
 }
 
 // Known defects held as strict expected failures; see "Known defects" in

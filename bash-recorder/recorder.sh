@@ -104,7 +104,7 @@ done
 # descriptor") names the source, not the descriptor it could not open, so
 # it is replaced by one that does.
 # See: https://www.gnu.org/software/bash/manual/html_node/Bourne-Shell-Builtins.html (exec)
-if ! eval "exec $_ct_events_fd>&3 3>&-" 2>/dev/null; then
+if ! eval "\\exec $_ct_events_fd>&3 3>&-" 2>/dev/null; then
     echo "recorder.sh: cannot move the event stream from FD 3 to FD $_ct_events_fd (open-files limit: $(ulimit -n)); the script was not run" >&2
     exit 1
 fi
@@ -112,50 +112,32 @@ fi
 # A private directory for the variable snapshots the DEBUG trap takes (see
 # `_ct_capture_variables`).
 #
-# The launcher makes it, removes it when the recording is over, and names it
-# in `_CT_BASH_RECORDER_SCRATCH_DIR`: the recorder cannot clean up reliably
-# itself, since a script that `exec`s another program ends this shell
-# without running the EXIT trap. The variable is unset here, after the Bash 4
-# re-entry above has passed it on and before the variable baseline below,
-# so the script and its children never see it.
+# Whoever runs the recorder makes it, removes it when the recording is
+# over, and names it in `_CT_BASH_RECORDER_SCRATCH_DIR`: the launcher, or
+# the test harness for the tests that read the raw event stream. The
+# recorder cannot clean up reliably itself, since a script that `exec`s
+# another program ends this shell without running the EXIT trap, so it
+# makes no directory of its own: one it made would be left behind by every
+# such script, and a recording leaves no temporary files behind. The
+# variable is unset here,
+# after the Bash 4 re-entry above has passed it on and before the variable
+# baseline below, so the script and its children never see it.
 #
-# Run without the launcher (as the tests that read the raw event stream
-# do), the recorder makes the directory itself and removes it when the
-# EXIT event is written (`_ct_remove_scratch_dir`); only an `exec` of the
-# script leaves that one behind. `rm` is resolved now, while `PATH` is
-# still the caller's: the script may change it.
-#
-# A directory that cannot be made or used stops the recorder before START,
-# as the failures above do: without it, every step would be recorded
-# without its variables.
-# See: https://www.gnu.org/software/coreutils/manual/html_node/mktemp-invocation.html
+# A directory that is not named, or cannot be used, stops the recorder
+# before START, as the failures above do: without it, every step would be
+# recorded without its variables. A relative name is made absolute, as it
+# would stop resolving once the script changes directory.
 _ct_scratch_dir="${_CT_BASH_RECORDER_SCRATCH_DIR:-}"
 unset _CT_BASH_RECORDER_SCRATCH_DIR
-_ct_owns_scratch_dir=0
 if [[ -z "$_ct_scratch_dir" ]]; then
-    if ! _ct_scratch_dir=$(mktemp -d "${TMPDIR:-/tmp}/ct-bash-recorder.XXXXXX"); then
-        _ct_scratch_dir=""
-    fi
-    _ct_owns_scratch_dir=1
-fi
-if [[ -z "$_ct_scratch_dir" || ! -d "$_ct_scratch_dir" || ! -w "$_ct_scratch_dir" ]]; then
-    echo "recorder.sh: no usable temporary directory (${_ct_scratch_dir:-mktemp -d in ${TMPDIR:-/tmp} failed}); the script was not run" >&2
+    echo "recorder.sh: _CT_BASH_RECORDER_SCRATCH_DIR names no scratch directory; run the recorder through launcher.sh; the script was not run" >&2
     exit 1
 fi
-# A relative `TMPDIR` gives a relative name, which would stop resolving
-# once the script changes directory.
+if [[ ! -d "$_ct_scratch_dir" || ! -w "$_ct_scratch_dir" ]]; then
+    echo "recorder.sh: the scratch directory '$_ct_scratch_dir' (_CT_BASH_RECORDER_SCRATCH_DIR) is not a writable directory; the script was not run" >&2
+    exit 1
+fi
 [[ "$_ct_scratch_dir" == /* ]] || _ct_scratch_dir="$PWD/$_ct_scratch_dir"
-_ct_rm=$(type -P rm) || _ct_rm="rm"
-
-# Remove the scratch directory when the recorder made it. Called once the
-# recording has ended, by the recorder's own shell only: a subshell still
-# running (a background job) finds the directory gone and records no more
-# variables, which `_ct_capture_variables` tolerates.
-_ct_remove_scratch_dir() {
-    (( _ct_owns_scratch_dir )) || return 0
-    "$_ct_rm" -rf -- "$_ct_scratch_dir" 2>/dev/null
-    return 0
-}
 
 # Quote a value for the wire protocol, without a subshell: sets `_ct_qv`.
 #
@@ -326,7 +308,7 @@ esac
 _ct_native_path() {
     _ct_np="$1"
     if (( _ct_use_cygpath )); then
-        _ct_np="$(cygpath -m -l -- "$1")" || {
+        _ct_np="$(\cygpath -m -l -- "$1")" || {
             echo "ct-bash-recorder: cygpath could not convert '$1'" >&2
             _ct_np="$1"
         }
@@ -370,6 +352,12 @@ printf 'PATH file=%s\n' "$_ct_target_script_q" >&"$_ct_events_fd"
 declare -A _ct_registered_paths
 _ct_registered_paths["$_ct_target_script"]=$_ct_target_script_q
 
+# The same files, each mapped to its absolute path, from which the source
+# text of a failing `( ... )` is read on Bash 4.0 (see
+# `_ct_subshell_reports`).
+declare -A _ct_absolute_paths
+_ct_absolute_paths["$_ct_target_script"]=$_ct_target_script
+
 # The absolute paths a PATH event has registered: two reported strings for
 # one file (`./h.sh`, and `h.sh` after a `cd`) register it once.
 declare -A _ct_emitted_paths
@@ -387,13 +375,24 @@ _ct_prev_depth=1
 # Flag: set to 1 inside the RETURN trap so the DEBUG trap skips processing
 _ct_in_return_trap=0
 
+# The line each handler was called at (see `_ct_recorder_handlers`).
+_ct_trap_line_DEBUG=0
+_ct_trap_line_ERR=0
+_ct_trap_line_RETURN=0
+# The line the ERR or RETURN handler that ran last for a script command
+# was called at, and the shell it ran in (see `_ct_lineno_lost`).
+_ct_handler_line=0
+_ct_handler_pid=0
+
 # ---------------------------------------------------------------------------
 # Open frames
 # ---------------------------------------------------------------------------
 # One entry per frame the recorder wrote a CALL for and has not yet written
 # the RETURN for, innermost last: its FUNCNAME depth as the DEBUG trap counts
-# it, its name, and its kind, `f` for a function and `s` for a sourced file
-# (bash puts a `source` frame on FUNCNAME for `source` and `.`).
+# it, its name, its kind, `f` for a function and `s` for a sourced file
+# (bash puts a `source` frame on FUNCNAME for `source` and `.`), and the
+# command of the caller's that opened it: the step last recorded at the
+# caller's depth when the frame's CALL was written (see `_ct_return_trap`).
 #
 # Every RETURN the recorder writes pops one entry, so the event stream holds
 # exactly one RETURN per CALL. A subshell (`( ... )`, `$( ... )`) inherits a
@@ -403,6 +402,7 @@ _ct_in_return_trap=0
 _ct_frame_depths=()
 _ct_frame_names=()
 _ct_frame_kinds=()
+_ct_frame_cmds=()
 
 # Who closes a frame. A function's frame is closed by the RETURN trap, which
 # bash runs in the returning function's own shell, subshell or not, before
@@ -510,6 +510,15 @@ _ct_debug_command=""
 _ct_trap_done=0
 # shellcheck disable=SC2016 # the unexpanded command text is the point
 _ct_leftover_command='return "$_ct_trap_done"'
+# The DEBUG action's last command, which puts LINENO back (see
+# `_ct_recorder_handlers`). Before Bash 5.1 it is still BASH_COMMAND when
+# the command the DEBUG trap ran for has run, because Bash sets
+# BASH_COMMAND to a simple command before its DEBUG trap and not again
+# after it. A DEBUG trap that sees that text therefore runs, with no simple
+# command run since, for a trap action that follows the command the DEBUG
+# trap saw last (`_ct_debug_command`).
+# shellcheck disable=SC2016 # the unexpanded command text is the point
+_ct_debug_restore_command='LINENO=$_ct_trap_line_DEBUG'
 
 # The depth (as the DEBUG trap counts it) a function or sourced file last
 # returned into, set by `_ct_return_trap` and cleared when the next step is
@@ -545,13 +554,814 @@ _ct_returned_into=-1
 # ERR trap, so its `false` would run no ERR action and the probe would
 # report "does not hold" on every Bash.
 # shellcheck disable=SC2016 # expanded by the probe's ERR action
-_ct_probe=$(builtin trap ':' DEBUG; builtin trap ':; printf %s "$BASH_COMMAND"' ERR; false; :)
+_ct_probe=$(\builtin trap ':' DEBUG; builtin trap ':; printf %s "$BASH_COMMAND"' ERR; false; :)
 if [[ "$_ct_probe" == false ]]; then
     _ct_trap_action_keeps_command=1
 else
     _ct_trap_action_keeps_command=0
 fi
 unset _ct_probe
+
+# Whether a trap action that runs inside an ERR action leaves `$?` after
+# the ERR action at its own entry status (1). Bash 4.2 keeps the status a
+# trap action was entered with in one variable for all of them (trap.c,
+# `trap_saved_exit_value`), and puts `$?` back from it when the ERR action
+# ends; so a DEBUG or RETURN action run inside the ERR action, as the
+# recorder's are (`functrace`), makes `$?` the status the last of them was
+# entered with. `false | ( exit 6 ); echo $?` then prints 0, and a function
+# that ends with a failing subshell returns 0, where they give 6 and 5
+# without the recorder (measured with Bash 4.2.0; 4.0, 4.1, 4.3 and later
+# save the status per trap). There the last trap action Bash runs inside
+# the recorder's ERR action is the DEBUG action before the `return` of the
+# RETURN handler that `_ct_err_trap`'s own return runs, and that is entered
+# with the status of the command before the `return`. So `_ct_err_trap`
+# ends, where its action is the handler alone, with a command whose status
+# is the failing one, and `_ct_return_trap` ends a recorder function's
+# return with one whose status is the one it was entered with. The probe
+# below shows the loss with an ERR action that calls a function of two
+# commands and a RETURN action, in a command substitution, with the
+# recorder's `functrace` and `errtrace` already on.
+# shellcheck disable=SC2016 # expanded by the probe
+_ct_probe=$(
+    _ct_probe_e() { :; return 0; }
+    _ct_probe_r() { :; }
+    builtin trap '_ct_probe_e' ERR
+    builtin trap '_ct_probe_r' RETURN
+    false | ( exit 6 )
+    printf %s "$?"
+)
+_ct_err_status_lost=0
+[[ "$_ct_probe" == 6 ]] || _ct_err_status_lost=1
+unset _ct_probe
+
+# Whether LINENO is left at a line of a function a DEBUG trap ran once the
+# function returns (1), so that a trap action that starts with no command
+# of the script run since sees that line, not the script's. Bash 4.1 and
+# 4.2 do: measured with a DEBUG action that calls a function and an ERR
+# action that prints LINENO after a failing command, which prints a line
+# of the function there, the failing command's line on 4.3 to 5.3, and 1
+# on 4.0, which numbers an ERR action's lines from 1 (see `_ct_debug_trap`).
+# The DEBUG action puts the line back itself (see `_ct_recorder_handlers`);
+# after the ERR and RETURN handlers, the next DEBUG trap does, where it
+# starts a trap action (`_ct_handler_line`). Probed, in a command
+# substitution, as the probes above.
+# shellcheck disable=SC2016 # expanded by the probe's ERR action
+_ct_probe=$(
+    _ct_probe_d() {
+        :
+    }
+    builtin trap '_ct_probe_d' DEBUG
+    builtin trap 'printf "%s %s" "$LINENO" "$_ct_probe_line"' ERR
+    _ct_probe_line=$LINENO; false
+    :
+)
+_ct_lineno_lost=0
+if [[ "${_ct_probe% *}" != "${_ct_probe#* }" && "${_ct_probe% *}" != 1 ]]; then
+    _ct_lineno_lost=1
+fi
+unset _ct_probe
+
+# How much higher than the current line `eval` numbers the first line of
+# its text: 1 on Bash 4.0 to 4.4, 0 on 5.0 and later (measured). Probed in
+# the recorder's own shell, where the line is that of this file. The
+# composed trap actions run the script's action by `eval` and set the line
+# first so that the action's lines are numbered as Bash numbers a trap
+# action's (see `_ct_compose_trap_action`).
+_ct_probe_line=$LINENO; builtin eval '_ct_probe=$LINENO'
+_ct_eval_shift=$(( _ct_probe - _ct_probe_line ))
+unset _ct_probe _ct_probe_line
+# The line `_ct_compose_trap_action`'s actions set before their `eval`, one
+# per condition (set by each handler).
+_ct_eval_line_DEBUG=0
+_ct_eval_line_ERR=0
+_ct_eval_line_RETURN=0
+_ct_eval_line_EXIT=0
+
+# ---------------------------------------------------------------------------
+# A failing `( ... )` subshell
+# ---------------------------------------------------------------------------
+# Bash runs no DEBUG trap in the parent shell for a `( ... )` (it runs them
+# for the subshell's own commands, in the subshell). What the parent's DEBUG
+# trap before the ERR action of a failing subshell, and the ERR action, see
+# of it depends on the release. Measured with an ERR action that prints
+# BASH_COMMAND and LINENO, after `x=1` and a failing `( exit 3 )` on the
+# next line, at the top level and inside a function:
+#
+# - Bash 5.0 and later: BASH_COMMAND is the subshell, `( exit 3 )`, and
+#   LINENO its line (that of its `)`), in a function too.
+# - Bash 4.3 and 4.4: the same, except that inside a function LINENO is the
+#   line the function's definition starts on.
+# - Bash 4.1 and 4.2: BASH_COMMAND stays the last simple command this shell
+#   ran (`x=1`), and LINENO is as on 4.3.
+# - Bash 4.0: BASH_COMMAND as on 4.1, and LINENO 1, because 4.0 numbers the
+#   lines of an ERR action from 1 (see `_ct_debug_trap`).
+#
+# The text came with bash-4.3-alpha, which prints a subshell's command for
+# BASH_COMMAND, and the line inside functions with bash-5.0-alpha.
+# See: https://tiswww.case.edu/php/chet/bash/CHANGES
+#
+# Both are probed here, rather than decided by version number, with the
+# probe's own DEBUG and ERR traps and a function whose failing subshell is
+# not its first command: `_ct_subshell_text_known` is whether the ERR
+# action names the subshell, and `_ct_subshell_line_known` whether LINENO
+# there is the line of the subshell. The ERR action reads both in its first
+# command, the one where every release still has the triggering command,
+# and keeps them only in the probe's own shell (the subshell runs it for
+# its own `false`, `errtrace` being on), the first time.
+#
+# This probe runs in the recorder's own shell, not in a command
+# substitution as the ones above: Bash 5.3 numbers the lines of a function
+# defined inside a command substitution one higher in an ERR action than
+# in the function itself, which would fail the line test. No trap of the
+# recorder's is set yet, and the probe's are removed again.
+_ct_probe_pid=$BASHPID
+_ct_probe_c=""
+_ct_probe_l=""
+_ct_probe_line=""
+# shellcheck disable=SC2016 # expanded by the probe's ERR action
+builtin trap '_ct_probe_x=$BASH_COMMAND _ct_probe_y=$LINENO; if [[ $BASHPID == "$_ct_probe_pid" && -z "$_ct_probe_c" ]]; then _ct_probe_c=$_ct_probe_x _ct_probe_l=$_ct_probe_y; fi' ERR
+builtin trap ':' DEBUG
+_ct_probe_f() {
+    :
+    _ct_probe_line=$LINENO; ( false )
+    :
+}
+_ct_probe_f
+builtin trap - DEBUG ERR
+unset -f _ct_probe_f
+_ct_subshell_text_known=0
+_ct_subshell_line_known=0
+[[ "$_ct_probe_c" == "( false )" ]] && _ct_subshell_text_known=1
+[[ "$_ct_probe_l" == "$_ct_probe_line" ]] && _ct_subshell_line_known=1
+unset _ct_probe_pid _ct_probe_c _ct_probe_l _ct_probe_line _ct_probe_x _ct_probe_y
+
+# Where the parent does not see the subshell's text or line, the subshell
+# tells it what it ran, and the parent finds the subshell in the source
+# (`_ct_resolve_subshell`). Every subshell does: the first DEBUG trap of a
+# subshell (`( ... )`, a command or process substitution, a pipeline
+# element, a background job) appends a record to `subshell.<BASHPID of the
+# shell that started it>` in the scratch directory: the starting shell's
+# step count at the moment the subshell was started (`_ct_step_count`,
+# which the subshell inherits), the line and the file of its first command,
+# and that command's text, each ended by a NUL byte. One small write,
+# without a fork. A record whose step count is the shell's current one is
+# from a subshell started after the last step that shell recorded; the
+# file is emptied when the shell records a step after it was written to.
+_ct_subshell_reports=0
+if (( ! _ct_subshell_text_known || ! _ct_subshell_line_known )); then
+    _ct_subshell_reports=1
+fi
+
+# How many STEP events this shell has written: a subshell inherits the
+# count of the moment it was started.
+_ct_step_count=0
+
+# The BASHPID of the shell whose records a subshell's first DEBUG trap
+# wrote, kept by the subshell for its own grandchildren started before that
+# trap ran (see `_ct_subshell_records`).
+_ct_report_parent=0
+
+# The fresh records of this shell's subshells (see `_ct_subshell_reports`)
+# for file $1: sets the arrays `_ct_rec_line` and `_ct_rec_cmd` and returns
+# 0 when there is at least one. Records from the file of the shell this
+# subshell was started from are read too: a subshell started by this one
+# before this one's first DEBUG trap ran wrote there.
+_ct_subshell_records() {
+    _ct_rec_line=() _ct_rec_cmd=()
+    local _ct_pid _ct_rf _ct_count _ct_line _ct_file _ct_cmd
+    for _ct_pid in "$BASHPID" "$_ct_report_parent"; do
+        (( _ct_pid )) || continue
+        _ct_rf="$_ct_scratch_dir/subshell.$_ct_pid"
+        [[ -s "$_ct_rf" ]] || continue
+        while IFS= read -r -d '' _ct_count && IFS= read -r -d '' _ct_line &&
+              IFS= read -r -d '' _ct_file && IFS= read -r -d '' _ct_cmd; do
+            [[ "$_ct_count" == "$_ct_step_count" && "$_ct_file" == "$1" ]] || continue
+            [[ "$_ct_line" == [1-9]* && "$_ct_line" != *[!0-9]* ]] || continue
+            _ct_rec_line+=("$_ct_line")
+            _ct_rec_cmd+=("$_ct_cmd")
+        done < "$_ct_rf" 2>/dev/null
+    done
+    (( ${#_ct_rec_line[@]} ))
+}
+
+# Set `_ct_reply` to the commands of the shell text $1 as the running Bash
+# prints them, each of their lines without its indentation and the lines
+# joined by one space, and return 0; return 1 when $1 does not parse.
+#
+# Bash prints a command in its own form when it prints a function
+# (`declare -f`): `(exit 3)` as `( exit 3 )`, `( a ;  b )` as `( a; b )`.
+# For a subshell of simple commands, pipelines and lists that is the text
+# Bash 4.3 and later give BASH_COMMAND; one that holds a compound command
+# (`if`, `for`, `case`, `{ }`) Bash prints over several lines both ways,
+# and with other line breaks in BASH_COMMAND than in `declare -f`. The text
+# is defined as a function body and printed, without a fork: the function
+# is written to a file of the scratch directory and read back, and removed
+# again. Nothing of $1 runs (`_ct_define_text`): the definition is nested
+# in one more function than $1 has `}` characters, so that no `}` in $1
+# can end the outermost definition and leave a command after it at the
+# top level; a text that does not parse defines nothing. For the script's
+# aliases, see `_ct_define_text`.
+# See: https://www.gnu.org/software/bash/manual/html_node/Shell-Functions.html
+# See: https://www.gnu.org/software/bash/manual/html_node/Aliases.html
+_ct_canonical_text() {
+    local _ct_n
+    _ct_define_text "$1" "${2:-0}" || return 1
+    _ct_n=$_ct_reply
+    local _ct_out="$_ct_scratch_dir/canon.$BASHPID" _ct_line _ct_k
+    { declare -f _ct_canon_0 >| "$_ct_out"; } 2>/dev/null || :
+    unset -f _ct_canon_0
+    local -a _ct_lines=()
+    { mapfile -t _ct_lines < "$_ct_out"; } 2>/dev/null || return 1
+    # Each function prints as a line with its name and one with `{`, and
+    # ends with a line `}`.
+    local _ct_last=$(( ${#_ct_lines[@]} - _ct_n ))
+    _ct_reply=""
+    for (( _ct_k = 2 * _ct_n; _ct_k < _ct_last; _ct_k++ )); do
+        _ct_line=${_ct_lines[_ct_k]}
+        _ct_line=${_ct_line#"${_ct_line%%[![:space:]]*}"}
+        _ct_line=${_ct_line%"${_ct_line##*[![:space:]]}"}
+        _ct_reply+="${_ct_reply:+ }$_ct_line"
+    done
+    [[ -n "$_ct_reply" ]]
+}
+
+# Define the shell text $1 as the body of the function `_ct_canon_0`,
+# nested in as many functions as `_ct_canonical_text` says, without running
+# any of it: sets `_ct_reply` to the number of functions and returns 0, or
+# returns 1, defining nothing, when $1 does not parse. With $2 set to 1,
+# aliases are never expanded.
+#
+# The script's aliases are expanded while the text is parsed, as Bash
+# expanded them in the commands the text is compared with
+# (BASH_COMMAND), unless one could make the parse run something: an alias
+# whose value holds a `}` could end the outermost definition and leave a
+# command after it at the top level, and an alias named `{`, `}` or like
+# one of the wrapping functions would change the wrapping itself. Then
+# expansion is off for the parse (`_ct_aliases_were_off`, see
+# `_ct_text_has_record`).
+_ct_aliases_were_off=0
+# Status 0 when no alias could make `_ct_define_text` run a part of its
+# text (see there).
+_ct_aliases_safe() {
+    local _ct_name
+    for _ct_name in ${BASH_ALIASES[@]+"${!BASH_ALIASES[@]}"}; do
+        case "$_ct_name" in
+            '{' | '}' | _ct_canon_*) return 1 ;;
+        esac
+        [[ "${BASH_ALIASES[$_ct_name]}" == *\}* ]] && return 1
+    done
+    return 0
+}
+
+_ct_define_text() {
+    local _ct_closers="${1//[!\}]/}" _ct_n _ct_k _ct_open="" _ct_close=""
+    local _ct_aliases_off=0 _ct_parsed=0
+    _ct_n=$(( ${#_ct_closers} + 1 ))
+    for (( _ct_k = 0; _ct_k < _ct_n; _ct_k++ )); do
+        _ct_open+="_ct_canon_${_ct_k}() {"$'\n'
+        _ct_close+=$'\n}'
+    done
+    unset -f _ct_canon_0 2>/dev/null
+    _ct_aliases_were_off=0
+    if builtin shopt -q expand_aliases && { (( ${2:-0} )) || ! _ct_aliases_safe; }; then
+        _ct_aliases_off=1
+        _ct_aliases_were_off=1
+        builtin shopt -u expand_aliases
+    fi
+    builtin eval "${_ct_open}${1}${_ct_close}" 2>/dev/null && _ct_parsed=1
+    (( _ct_aliases_off )) && builtin shopt -s expand_aliases
+    if (( ! _ct_parsed )) || ! declare -F _ct_canon_0 >/dev/null; then
+        unset -f _ct_canon_0 2>/dev/null
+        return 1
+    fi
+    _ct_reply=$_ct_n
+}
+
+# Status 0 when the text $1 holds the command text $2 as a whole command:
+# not followed or preceded by more of a word (`echo c` is not in
+# `echo caught`). The texts are Bash's printing of commands (see
+# `_ct_canonical_text`), where commands are separated by blanks, `;`, `|`,
+# `&`, parentheses or braces.
+_ct_text_has_command() {
+    local _ct_rest="$1" _ct_pre="" _ct_before _ct_after
+    [[ -n "$2" ]] || return 1
+    while [[ "$_ct_rest" == *"$2"* ]]; do
+        _ct_before=$_ct_pre${_ct_rest%%"$2"*}
+        _ct_after=${_ct_rest#*"$2"}
+        if [[ -z "$_ct_before" || "$_ct_before" == *[[:space:]\;\|\&\(\{\!] ]] &&
+           [[ -z "$_ct_after" || "$_ct_after" == [[:space:]\;\|\&\)\}]* ]]; then
+            return 0
+        fi
+        # On from the occurrence's second character.
+        _ct_pre=$_ct_before${2:0:1}
+        _ct_rest=${2:1}$_ct_after
+    done
+    return 1
+}
+
+# Scan the lines of `_ct_src_lines`, the first of which is line $1 of its
+# file, for the outermost `( ... )` subshells and for the `break` and
+# `continue` commands: sets the arrays `_ct_ss_first` and `_ct_ss_last` to
+# the lines of each subshell's `(` and `)`, and `_ct_ss_text` to its source
+# text, in source order; and `_ct_bk_line` and `_ct_bk_inloop` to the line
+# of each `break` or `continue` and whether it is inside a loop of the text
+# (1) or not (0). A subshell inside a command or process substitution, or
+# inside another subshell, is not listed: it is not a command of the shell
+# the text runs in; nor is a `break` or `continue` inside one. The scan
+# stops at the end of the first line after line $2 at which every
+# construct the scan opened is closed again, or after the last line.
+#
+# Bash's parser offers no way to find where a command is, so this is a
+# small scanner of the shell grammar, enough to tell a subshell's `(` and
+# its `)` from the other uses of parentheses: in quotes, in comments, in
+# here-documents, in `$(...)`, `<(...)`, `$((...))`, `((...))`, `[[...]]`,
+# an array value `a=(...)`, a function definition's `()` and a case
+# pattern's `)`.
+#
+# It reads one line at a time (`_ct_t`, the current line and its newline;
+# `_ct_i`, the position in it), so that every character it looks at costs
+# the length of its line, never that of the whole text: Bash finds the
+# character at an offset of a string by walking it, and a scan of the whole
+# text by offset would take time quadratic in its length.
+# See: https://www.gnu.org/software/bash/manual/html_node/Shell-Syntax.html
+_ct_find_subshells() {
+    local _ct_ln0="$1" _ct_stop="$2"
+    local _ct_li=-1 _ct_ln=$(( $1 - 1 )) _ct_t="" _ct_i=0 _ct_n=0
+    local _ct_c _ct_c2 _ct_cmdpos=1 _ct_word _ct_d _ct_q _ct_from _ct_fromli
+    # The open contexts, innermost last, `_ct_k` of them: `S` a subshell
+    # (its `(` at line index `_ct_sli` and column `_ct_scol` of the same
+    # index), `C` a command or process substitution, `Q` double quotes, `B`
+    # `[[ ]]`, `L` a loop, and `K:kw`, `K:pat` and `K:body` a case command
+    # before its `in`, in a pattern, and in an item's commands.
+    local -a _ct_stack=() _ct_sli=() _ct_scol=() _ct_heredocs=()
+    local _ct_top _ct_k=0 _ct_below _ct_loop _ct_j _ct_strip _ct_heredoc_unclosed=0
+    _ct_ss_first=() _ct_ss_last=() _ct_ss_text=() _ct_bk_line=() _ct_bk_inloop=()
+    while :; do
+        if (( _ct_i >= _ct_n )); then
+            _ct_next_line || break
+        fi
+        _ct_from=$_ct_i
+        _ct_fromli=$_ct_li
+        _ct_c=${_ct_t:_ct_i:1}
+        _ct_top=""
+        (( _ct_k )) && _ct_top=${_ct_stack[_ct_k - 1]}
+        if [[ "$_ct_top" == Q ]]; then
+            # Inside double quotes: only a substitution can open a command.
+            case "$_ct_c" in
+                '"') (( _ct_k--, ++_ct_i )) ;;
+                \\) (( _ct_i += 2 )) ;;
+                '`') _ct_skip_backquote ;;
+                '$')
+                    _ct_c2=${_ct_t:_ct_i+1:1}
+                    if [[ "$_ct_c2" == '(' && "${_ct_t:_ct_i+2:1}" == '(' ]]; then
+                        (( ++_ct_i ))
+                        _ct_skip_parens
+                    elif [[ "$_ct_c2" == '(' ]]; then
+                        _ct_stack[_ct_k++]=C
+                        (( _ct_i += 2 ))
+                        _ct_cmdpos=1
+                    elif [[ "$_ct_c2" == '{' ]]; then
+                        (( ++_ct_i ))
+                        _ct_skip_braces
+                    else
+                        (( ++_ct_i ))
+                    fi
+                    ;;
+                *) (( ++_ct_i )) ;;
+            esac
+            continue
+        fi
+        case "$_ct_c" in
+            $'\n')
+                (( ++_ct_i ))
+                [[ "$_ct_top" == K:pat ]] || _ct_cmdpos=1
+                if (( ${#_ct_heredocs[@]} )); then
+                    _ct_skip_heredocs
+                elif (( _ct_k == 0 && _ct_ln >= _ct_stop )); then
+                    break
+                fi
+                ;;
+            ' ' | $'\t') (( ++_ct_i )) ;;
+            '#')
+                # A comment: to the end of the line.
+                _ct_i=$(( _ct_n - 1 ))
+                ;;
+            ';')
+                (( ++_ct_i ))
+                if [[ "${_ct_t:_ct_i:1}" == [\;\&] ]]; then
+                    # `;;`, `;;&` or `;&`: the end of a case item.
+                    (( ++_ct_i ))
+                    [[ "${_ct_t:_ct_i:1}" == '&' ]] && (( ++_ct_i ))
+                    [[ "$_ct_top" == K:* ]] && _ct_stack[_ct_k - 1]=K:pat
+                fi
+                _ct_cmdpos=1
+                ;;
+            '&' | '|') (( ++_ct_i )); _ct_cmdpos=1 ;;
+            '(')
+                if [[ "$_ct_top" == K:pat || "$_ct_top" == B ]]; then
+                    (( ++_ct_i ))
+                elif [[ "${_ct_t:_ct_i+1:1}" == '(' ]]; then
+                    # `((`: an arithmetic command, or that of `for ((`.
+                    _ct_skip_parens
+                    _ct_cmdpos=0
+                elif (( _ct_cmdpos )); then
+                    _ct_sli[_ct_k]=$_ct_li
+                    _ct_scol[_ct_k]=$_ct_i
+                    _ct_stack[_ct_k++]=S
+                    (( ++_ct_i ))
+                else
+                    # The `()` of a function definition.
+                    (( ++_ct_i ))
+                    while [[ "${_ct_t:_ct_i:1}" == [[:blank:]] ]]; do (( ++_ct_i )); done
+                    [[ "${_ct_t:_ct_i:1}" == ')' ]] && (( ++_ct_i ))
+                    _ct_cmdpos=1
+                fi
+                ;;
+            ')')
+                (( ++_ct_i ))
+                if [[ "$_ct_top" == K:pat ]]; then
+                    _ct_stack[_ct_k - 1]=K:body
+                    _ct_cmdpos=1
+                elif [[ "$_ct_top" == S ]]; then
+                    (( _ct_k-- ))
+                    _ct_below=0
+                    for (( _ct_j = 0; _ct_j < _ct_k; _ct_j++ )); do
+                        [[ "${_ct_stack[_ct_j]}" == [SC] ]] && _ct_below=1
+                    done
+                    if (( ! _ct_below )); then
+                        _ct_ss_first+=($(( _ct_ln0 + _ct_sli[_ct_k] )))
+                        _ct_ss_last+=("$_ct_ln")
+                        _ct_span_text "${_ct_sli[_ct_k]}" "${_ct_scol[_ct_k]}" "$_ct_li" "$_ct_i"
+                        _ct_ss_text+=("$_ct_reply")
+                    fi
+                    _ct_cmdpos=0
+                elif [[ "$_ct_top" == C ]]; then
+                    (( _ct_k-- ))
+                    _ct_cmdpos=0
+                fi
+                ;;
+            '<' | '>')
+                _ct_c2=${_ct_t:_ct_i+1:1}
+                if [[ "$_ct_top" == B ]]; then
+                    (( ++_ct_i ))
+                elif [[ "$_ct_c2" == '(' ]]; then
+                    # A process substitution.
+                    _ct_stack[_ct_k++]=C
+                    (( _ct_i += 2 ))
+                    _ct_cmdpos=1
+                elif [[ "$_ct_c$_ct_c2" == '<<' && "${_ct_t:_ct_i+2:1}" != '<' ]]; then
+                    # A here-document: its body starts on the next line.
+                    (( _ct_i += 2 ))
+                    _ct_strip=0
+                    if [[ "${_ct_t:_ct_i:1}" == '-' ]]; then
+                        _ct_strip=1
+                        (( ++_ct_i ))
+                    fi
+                    while [[ "${_ct_t:_ct_i:1}" == [[:blank:]] ]]; do (( ++_ct_i )); done
+                    _ct_read_word
+                    _ct_q=${_ct_word//[\'\"\\]/}
+                    _ct_heredocs+=("$_ct_strip$_ct_q")
+                else
+                    (( ++_ct_i ))
+                    [[ "${_ct_t:_ct_i:1}" == [\<\>\&\|] ]] && (( ++_ct_i ))
+                fi
+                ;;
+            *)
+                _ct_read_word
+                if [[ "$_ct_top" == K:kw ]]; then
+                    [[ "$_ct_word" == 'in' ]] && _ct_stack[_ct_k - 1]=K:pat
+                elif [[ "$_ct_top" == K:pat ]]; then
+                    [[ "$_ct_word" == 'esac' ]] && { (( _ct_k-- )); _ct_cmdpos=0; }
+                elif [[ "$_ct_top" == B ]]; then
+                    [[ "$_ct_word" == ']]' ]] && { (( _ct_k-- )); _ct_cmdpos=0; }
+                elif (( _ct_cmdpos )) && [[ -n "$_ct_word" ]]; then
+                    case "$_ct_word" in
+                        'if' | 'then' | 'else' | 'elif' | 'do' | '!' | '{' | '}' | 'fi' | 'time' | 'builtin' | 'command') ;;
+                        'while' | 'until') _ct_stack[_ct_k++]=L ;;
+                        'for' | 'select') _ct_stack[_ct_k++]=L; _ct_cmdpos=0 ;;
+                        'done') [[ "$_ct_top" == L ]] && (( _ct_k-- )) ;;
+                        'break' | 'continue')
+                            _ct_below=0
+                            _ct_loop=0
+                            for (( _ct_j = 0; _ct_j < _ct_k; _ct_j++ )); do
+                                [[ "${_ct_stack[_ct_j]}" == [SC] ]] && _ct_below=1
+                                [[ "${_ct_stack[_ct_j]}" == L ]] && _ct_loop=1
+                            done
+                            if (( ! _ct_below )); then
+                                _ct_bk_line+=("$_ct_ln")
+                                _ct_bk_inloop+=("$_ct_loop")
+                            fi
+                            _ct_cmdpos=0
+                            ;;
+                        'case') _ct_stack[_ct_k++]=K:kw; _ct_cmdpos=0 ;;
+                        'esac')
+                            [[ "$_ct_top" == K:* ]] && (( _ct_k-- ))
+                            _ct_cmdpos=0
+                            ;;
+                        '[[') _ct_stack[_ct_k++]=B; _ct_cmdpos=0 ;;
+                        *) _ct_cmdpos=0 ;;
+                    esac
+                fi
+                ;;
+        esac
+        # Every branch moves on; a character none of them takes is skipped.
+        (( _ct_li > _ct_fromli || _ct_i > _ct_from )) || (( ++_ct_i ))
+    done
+    _ct_lex_open=0
+    (( _ct_k || ${#_ct_heredocs[@]} || _ct_heredoc_unclosed )) && _ct_lex_open=1
+    return 0
+}
+
+# Whether the last scan ended with a construct still open (see
+# `_ct_find_subshells`).
+_ct_lex_open=0
+
+# Make the next line of `_ct_src_lines` the current one of the scan (see
+# `_ct_find_subshells`); status 1 after the last.
+_ct_next_line() {
+    (( _ct_li + 1 < ${#_ct_src_lines[@]} )) || return 1
+    (( ++_ct_li, ++_ct_ln ))
+    _ct_t=${_ct_src_lines[_ct_li]}$'\n'
+    _ct_n=${#_ct_t}
+    _ct_i=0
+}
+
+# The source text from column $2 of line index $1 up to column $4 of line
+# index $3 of `_ct_src_lines`, into `_ct_reply`.
+_ct_span_text() {
+    if (( $1 == $3 )); then
+        _ct_reply=${_ct_src_lines[$1]:$2:$4 - $2}
+        return 0
+    fi
+    local _ct_x
+    _ct_reply=${_ct_src_lines[$1]:$2}
+    for (( _ct_x = $1 + 1; _ct_x < $3; _ct_x++ )); do
+        _ct_reply+=$'\n'${_ct_src_lines[_ct_x]}
+    done
+    _ct_reply+=$'\n'${_ct_src_lines[$3]:0:$4}
+}
+
+# The word at `_ct_i` of the current line, for `_ct_find_subshells`: into
+# `_ct_word`, its source text (empty when it goes on over more lines),
+# leaving `_ct_i` after it. A double quote or a `$(` in it is pushed for the
+# caller to go on with, and ends the word.
+_ct_read_word() {
+    local _ct_s=$_ct_i _ct_sl=$_ct_li _ct_ch _ct_nx
+    while :; do
+        if (( _ct_i >= _ct_n )); then
+            break
+        fi
+        _ct_ch=${_ct_t:_ct_i:1}
+        case "$_ct_ch" in
+            [[:blank:]] | $'\n' | ';' | '&' | '|' | '<' | '>' | ')') break ;;
+            '(')
+                # `a=(...)`, an extended pattern `@(...)`: part of the word.
+                if (( _ct_i > _ct_s )) && [[ "${_ct_t:_ct_i-1:1}" == [=@?*+!] ]]; then
+                    _ct_skip_parens
+                else
+                    break
+                fi
+                ;;
+            \\) (( _ct_i += 2 )) ;;
+            "'") (( ++_ct_i )); _ct_skip_to "'" ;;
+            '"') _ct_stack[_ct_k++]=Q; (( ++_ct_i )); break ;;
+            '`') _ct_skip_backquote ;;
+            '$')
+                _ct_nx=${_ct_t:_ct_i+1:1}
+                if [[ "$_ct_nx" == '(' && "${_ct_t:_ct_i+2:1}" == '(' ]]; then
+                    (( ++_ct_i ))
+                    _ct_skip_parens
+                elif [[ "$_ct_nx" == '(' ]]; then
+                    _ct_stack[_ct_k++]=C
+                    (( _ct_i += 2 ))
+                    _ct_cmdpos=1
+                    break
+                elif [[ "$_ct_nx" == '{' ]]; then
+                    (( ++_ct_i ))
+                    _ct_skip_braces
+                elif [[ "$_ct_nx" == "'" ]]; then
+                    (( _ct_i += 2 ))
+                    _ct_skip_to "'" escapes
+                else
+                    (( ++_ct_i ))
+                fi
+                ;;
+            *) (( ++_ct_i )) ;;
+        esac
+    done
+    if (( _ct_li == _ct_sl )); then
+        _ct_word=${_ct_t:_ct_s:_ct_i - _ct_s}
+    else
+        _ct_word=""
+    fi
+}
+
+# Move `_ct_i` past the next $1 (a single quote or a backquote), across
+# lines; with $2 set, a backslash escapes the character after it (see
+# `_ct_find_subshells`).
+_ct_skip_to() {
+    local _ct_rest _ct_pre
+    while :; do
+        _ct_rest=${_ct_t:_ct_i}
+        if [[ -n "${2-}" ]]; then
+            while :; do
+                _ct_pre=${_ct_rest%%[\\"$1"]*}
+                [[ "$_ct_pre" != "$_ct_rest" ]] || break
+                _ct_i=$(( _ct_i + ${#_ct_pre} ))
+                if [[ "${_ct_t:_ct_i:1}" == "$1" ]]; then
+                    (( ++_ct_i ))
+                    return 0
+                fi
+                (( _ct_i += 2 ))
+                _ct_rest=${_ct_t:_ct_i}
+            done
+        else
+            _ct_pre=${_ct_rest%%"$1"*}
+            if [[ "$_ct_pre" != "$_ct_rest" ]]; then
+                _ct_i=$(( _ct_i + ${#_ct_pre} + 1 ))
+                return 0
+            fi
+        fi
+        _ct_next_line || { _ct_i=$_ct_n; return 0; }
+    done
+}
+
+# Skip a backquoted command substitution at `_ct_i` (see
+# `_ct_find_subshells`).
+_ct_skip_backquote() {
+    (( ++_ct_i ))
+    _ct_skip_to '`' escapes
+}
+
+# Skip the balanced parentheses that start at `_ct_i` (an arithmetic
+# expansion or command, an array value, an extended pattern), with the
+# single quotes in them, across lines (see `_ct_find_subshells`).
+_ct_skip_parens() {
+    local _ct_depth=0 _ct_ch
+    while :; do
+        if (( _ct_i >= _ct_n )); then
+            _ct_next_line || return 0
+        fi
+        _ct_ch=${_ct_t:_ct_i:1}
+        case "$_ct_ch" in
+            '(') (( ++_ct_depth )) ;;
+            ')')
+                if (( --_ct_depth == 0 )); then
+                    (( ++_ct_i ))
+                    return 0
+                fi
+                ;;
+            \\) (( ++_ct_i )) ;;
+            "'") (( ++_ct_i )); _ct_skip_to "'"; continue ;;
+        esac
+        (( ++_ct_i ))
+    done
+}
+
+# Skip the braces of a parameter expansion that start at `_ct_i`, across
+# lines (see `_ct_find_subshells`).
+_ct_skip_braces() {
+    local _ct_depth=0 _ct_ch
+    while :; do
+        if (( _ct_i >= _ct_n )); then
+            _ct_next_line || return 0
+        fi
+        _ct_ch=${_ct_t:_ct_i:1}
+        case "$_ct_ch" in
+            '{') (( ++_ct_depth )) ;;
+            '}')
+                if (( --_ct_depth == 0 )); then
+                    (( ++_ct_i ))
+                    return 0
+                fi
+                ;;
+            \\) (( ++_ct_i )) ;;
+            "'") (( ++_ct_i )); _ct_skip_to "'"; continue ;;
+        esac
+        (( ++_ct_i ))
+    done
+}
+
+# After the newline of a line with here-document operators: skip their
+# bodies, each up to the line that is its delimiter (see
+# `_ct_find_subshells`).
+_ct_skip_heredocs() {
+    local _ct_h _ct_line _ct_found
+    for _ct_h in "${_ct_heredocs[@]}"; do
+        _ct_found=0
+        while _ct_next_line; do
+            _ct_line=${_ct_t%$'\n'}
+            if [[ "${_ct_h:0:1}" == 1 ]]; then
+                while [[ "$_ct_line" == $'\t'* ]]; do _ct_line=${_ct_line#$'\t'}; done
+            fi
+            if [[ "$_ct_line" == "${_ct_h:1}" ]]; then
+                _ct_found=1
+                break
+            fi
+        done
+        (( _ct_found )) || _ct_heredoc_unclosed=1
+    done
+    _ct_i=$_ct_n
+    _ct_heredocs=()
+}
+
+# Find the failing `( ... )` subshell whose ERR action is about to run in
+# this shell, in file $1 at FUNCNAME depth $2 (as the DEBUG trap counts it):
+# sets `_ct_resolved_line` to the line of its `)`, the line Bash 5.0 and
+# later give the step, and `_ct_resolved_text` to its text as this Bash
+# prints it (see `_ct_canonical_text`; its source text when it does not
+# parse alone), and returns 0. Returns 1 when no subshell of this shell
+# that ran since its last step fits, and the failure is then that of the
+# command the DEBUG trap saw last.
+#
+# The subshells that ran since this shell's last step reported their first
+# command (`_ct_subshell_records`). The source is scanned for its outermost
+# subshells
+# (`_ct_find_subshells`) from the line of the step last recorded at this
+# depth in this file, or from the first reported line when that is earlier
+# (a loop that went round), up to the end of the first line after the last
+# reported one at which every construct is closed again: usually the
+# reported line itself, so that the scan's cost is that of the subshell's
+# own lines (and of those between the step and the subshell), not of the
+# file; reading the rest of the file into `_ct_src_lines` is one builtin
+# that does not run per line of shell code. The failing one is the last of them
+# that spans the line of a record and whose text holds that record's
+# command: a subshell that fails runs the ERR action before any command
+# after it, so a later one in the source has not run, and a command
+# substitution's commands (`x=$(false)`) are not inside a subshell of this
+# shell. When BASH_COMMAND already names the subshell (Bash 4.3 and 4.4),
+# that text is kept.
+# Status 0 when the text $1, as `_ct_canonical_text` printed it last,
+# holds the command text $2, as BASH_COMMAND gives it (see
+# `_ct_text_has_command`). Where $1 was printed with aliases not expanded
+# (`_ct_aliases_were_off`), and $2 starts with an alias's value as Bash
+# prints it (BASH_COMMAND shows a command that starts with the alias that
+# way), $2 with the alias's name in its place is looked for as well.
+_ct_text_has_record() {
+    _ct_text_has_command "$1" "$2" && return 0
+    (( _ct_aliases_were_off )) || return 1
+    local _ct_name _ct_value _ct_text="$1"
+    for _ct_name in ${BASH_ALIASES[@]+"${!BASH_ALIASES[@]}"}; do
+        _ct_value=${BASH_ALIASES[$_ct_name]}
+        [[ -n "$_ct_value" ]] || continue
+        _ct_canonical_text "$_ct_value" 1 || continue
+        _ct_value=$_ct_reply
+        if [[ "$2" == "$_ct_value"* ]]; then
+            _ct_text_has_command "$_ct_text" "$_ct_name${2#"$_ct_value"}" && return 0
+        elif [[ "$_ct_value" == "$2"[\;\|\&\ ]* ]]; then
+            # An alias of more commands: $2 is its first.
+            _ct_text_has_command "$_ct_text" "$_ct_name" && return 0
+        fi
+    done
+    _ct_aliases_were_off=1
+    return 1
+}
+
+_ct_resolve_subshell() {
+    local -a _ct_rec_line=() _ct_rec_cmd=()
+    _ct_subshell_records "$1" || return 1
+    local _ct_abs="${_ct_absolute_paths[$1]-}"
+    [[ -n "$_ct_abs" && -r "$_ct_abs" ]] || return 1
+    local _ct_from=${_ct_rec_line[0]} _ct_to=${_ct_rec_line[0]} _ct_l _ct_k _ct_r
+    for _ct_l in "${_ct_rec_line[@]}"; do
+        (( _ct_l < _ct_from )) && _ct_from=$_ct_l
+        (( _ct_l > _ct_to )) && _ct_to=$_ct_l
+    done
+    if [[ "${_ct_depth_step_file[$2]-}" == "$1" ]] && (( ${_ct_depth_step_line[$2]:-0} > 0 &&
+          _ct_depth_step_line[$2] < _ct_from )); then
+        _ct_from=${_ct_depth_step_line[$2]}
+    fi
+    # Into locals of this function, the scan's results too: a variable of
+    # the shell's would be in every later step's `declare -p`, which every
+    # step reads (`_ct_capture_variables`).
+    local -a _ct_src_lines=() _ct_ss_first=() _ct_ss_last=() _ct_ss_text=() _ct_bk_line=() _ct_bk_inloop=()
+    { mapfile -t -s $(( _ct_from - 1 )) _ct_src_lines < "$_ct_abs"; } 2>/dev/null || return 1
+    (( ${#_ct_src_lines[@]} )) || return 1
+    local _ct_part _ct_rest
+    _ct_find_subshells "$_ct_from" "$_ct_to"
+    for (( _ct_k = ${#_ct_ss_text[@]} - 1; _ct_k >= 0; _ct_k-- )); do
+        for (( _ct_r = 0; _ct_r < ${#_ct_rec_line[@]}; _ct_r++ )); do
+            (( _ct_ss_first[_ct_k] <= _ct_rec_line[_ct_r] && _ct_rec_line[_ct_r] <= _ct_ss_last[_ct_k] )) || continue
+            if ! _ct_canonical_text "${_ct_ss_text[_ct_k]}"; then
+                # Not parsed alone: its source text, on one line.
+                _ct_reply=""
+                _ct_rest=${_ct_ss_text[_ct_k]}
+                while [[ -n "$_ct_rest" ]]; do
+                    _ct_part=${_ct_rest%%$'\n'*}
+                    [[ "$_ct_part" == "$_ct_rest" ]] && _ct_rest="" || _ct_rest=${_ct_rest#*$'\n'}
+                    _ct_part=${_ct_part#"${_ct_part%%[![:space:]]*}"}
+                    _ct_reply+="${_ct_reply:+ }$_ct_part"
+                done
+            fi
+            _ct_part=$_ct_reply
+            _ct_text_has_record "$_ct_part" "${_ct_rec_cmd[_ct_r]}" || continue
+            _ct_resolved_line=${_ct_ss_last[_ct_k]}
+            _ct_resolved_text=$_ct_part
+            return 0
+        done
+    done
+    return 1
+}
 
 # Set `_ct_trapped_cmd` to the command that triggered the trap whose action
 # the caller runs in (see `_ct_trap_action_keeps_command`).
@@ -725,14 +1535,14 @@ _ct_vars_ready() {
         # it: the events written there would be read back as names.
         if (( _ct_fd != _ct_events_fd )) && ! { : >&"$_ct_fd"; } 2>/dev/null; then
             if (( _ct_w < 0 )); then
-                eval "exec $_ct_fd>>\"\$_ct_vars_file\"" 2>/dev/null || break
+                eval "\\exec $_ct_fd>>\"\$_ct_vars_file\"" 2>/dev/null || break
                 _ct_w=$_ct_fd
             else
-                if eval "exec $_ct_fd<\"\$_ct_vars_file\"" 2>/dev/null; then
+                if eval "\\exec $_ct_fd<\"\$_ct_vars_file\"" 2>/dev/null; then
                     _ct_vars_wfd=$_ct_w
                     _ct_vars_rfd=$_ct_fd
                 else
-                    eval "exec $_ct_w>&-" 2>/dev/null
+                    eval "\\exec $_ct_w>&-" 2>/dev/null
                 fi
                 break
             fi
@@ -740,7 +1550,7 @@ _ct_vars_ready() {
         _ct_fd=$(( _ct_fd + 1 ))
     done
     if (( _ct_vars_rfd < 0 && _ct_w >= 0 )); then
-        eval "exec $_ct_w>&-" 2>/dev/null
+        eval "\\exec $_ct_w>&-" 2>/dev/null
     fi
     [[ -r "$_ct_vars_file" ]]
 }
@@ -750,7 +1560,7 @@ _ct_vars_ready() {
 _ct_vars_rotate() {
     _ct_vars_writes=0
     { : >| "$_ct_vars_file"; } 2>/dev/null || :
-    eval "exec $_ct_vars_rfd<\"\$_ct_vars_file\"" 2>/dev/null || _ct_vars_pid=-1
+    eval "\\exec $_ct_vars_rfd<\"\$_ct_vars_file\"" 2>/dev/null || _ct_vars_pid=-1
     return 0
 }
 
@@ -1344,7 +2154,7 @@ _ct_eval_status() {
         *'$('* | *'`'* | *'<('* | *'>('*) return 1 ;;
     esac
     local _ct_ev
-    _ct_ev=$(_ct_set_status "$_ct_es"; eval "printf '%s' $_ct_et" 2>/dev/null) || return 1
+    _ct_ev=$(\_ct_set_status "$_ct_es"; \builtin eval "\\printf '%s' $_ct_et" 2>/dev/null) || return 1
     if [[ "$_ct_ev" =~ $_ct_int_re ]]; then
         _ct_evaluated_status=$(( 10#${BASH_REMATCH[2]} ))
         if [[ -n "${BASH_REMATCH[1]}" ]]; then
@@ -1400,17 +2210,20 @@ _ct_frame_status() {
     fi
 }
 
-# Open a frame: depth $1, name $2, kind $3 (`f` or `s`).
+# Open a frame: depth $1, name $2, kind $3 (`f` or `s`), opened by the
+# caller's command $4.
 _ct_push_frame() {
     _ct_frame_depths+=("$1")
     _ct_frame_names+=("$2")
     _ct_frame_kinds+=("$3")
+    _ct_frame_cmds+=("$4")
 }
 
 # Close the innermost open frame with status $1.
 _ct_pop_frame() {
     local _ct_last=$(( ${#_ct_frame_depths[@]} - 1 ))
-    unset "_ct_frame_depths[$_ct_last]" "_ct_frame_names[$_ct_last]" "_ct_frame_kinds[$_ct_last]"
+    unset "_ct_frame_depths[$_ct_last]" "_ct_frame_names[$_ct_last]" "_ct_frame_kinds[$_ct_last]" \
+        "_ct_frame_cmds[$_ct_last]"
     _ct_deferred_pop=-1
     printf 'RETURN status=%d\n' "$1" >&"$_ct_events_fd"
 }
@@ -1435,6 +2248,7 @@ _ct_close_frames_deeper_than() {
 # ERR trap nor ends a `set -e` shell, and the list leaves `$?` at $1.
 _ct_subshell_exit_trap() {
     local _ct_code=$(( $1 & 255 ))
+    _ct_flush_pending
     while (( ${#_ct_frame_depths[@]} > _ct_subshell_base )); do
         _ct_pop_frame "$_ct_code"
     done
@@ -1461,7 +2275,120 @@ _ct_begin_subshell_exit() {
     fi
     # `builtin`: the script's view of `trap` is the shadow function below.
     # shellcheck disable=SC2064 # the chained action is expanded on purpose
-    builtin trap -- "_ct_subshell_exit_trap \"\$?\" && :${_ct_chain}" EXIT
+    builtin trap -- "\\_ct_subshell_exit_trap \"\$?\" && \\:${_ct_chain}" EXIT
+}
+
+# Record the step of command $3 at line $2 of the file whose quoted writer
+# form is $1 and whose BASH_SOURCE string is $5, at depth $4 (as the DEBUG
+# trap counts it): its WRITE event, if it prints, the STEP, and the
+# variables after it. With $6 set to `counted`, only what the shell keeps
+# about the step is updated, for a step a subshell has already written for
+# it (see `_ct_flush_pending`).
+_ct_emit_step() {
+    local _ct_written=1
+    if [[ -n "${6-}" ]]; then
+        _ct_written=0
+    else
+        if [[ "$3" == echo\ * || "$3" == printf\ * || "$3" == print\ * ]]; then
+            # Extract the content (approximate — just use the full command)
+            local _ct_qv
+            _ct_inline_quote "$3"
+            printf 'WRITE content=%s\n' "$_ct_qv" >&"$_ct_events_fd"
+        fi
+        printf 'STEP file=%s line=%d\n' "$1" "$2" >&"$_ct_events_fd"
+    fi
+    _ct_step_count=$(( _ct_step_count + 1 ))
+    _ct_depth_step_file[$4]=$5
+    _ct_depth_step_line[$4]=$2
+    _ct_depth_step_cmd[$4]=$3
+    _ct_returned_into=-1
+    # The subshells this shell started so far ran before this step.
+    if (( _ct_subshell_reports )) && [[ -s "$_ct_scratch_dir/subshell.$BASHPID" ]]; then
+        { : >| "$_ct_scratch_dir/subshell.$BASHPID"; } 2>/dev/null || :
+    fi
+    (( _ct_written )) && _ct_capture_variables
+    return 0
+}
+
+# The step a DEBUG trap held back (see `_ct_defer` in `_ct_debug_trap`):
+# the shell it belongs to (0 for none), whether it is recorded only when
+# the ERR handler finds a subshell, and its file, line, command and depth.
+_ct_pend_pid=0
+_ct_pend_quiet=0
+_ct_pend_file=""
+_ct_pend_file_q=""
+_ct_pend_line=0
+_ct_pend_cmd=""
+_ct_pend_depth=0
+# Whether the ERR handler records it as a repeat of the step last recorded
+# at its depth, and that step's line and command (see `_ct_alt` in
+# `_ct_debug_trap`).
+_ct_pend_alt=0
+_ct_pend_alt_line=0
+_ct_pend_alt_cmd=""
+# The subshell that has the EXIT action of `_ct_flush_pending`; 0 for none.
+_ct_pend_exit_trap=0
+
+# The step count when the shell `_ct_err_pid` last wrote an ERROR event
+# (see `_ct_alt` in `_ct_debug_trap`).
+_ct_err_step=-1
+_ct_err_pid=0
+
+# Record the step held back, as the DEBUG trap saw it: something other than
+# the ERR action of a failing subshell ran after that trap.
+#
+# A subshell started after the DEBUG trap held the step back shows that it
+# was a script command's: no ERR handler runs before a command of the
+# script does. So the subshell writes the step itself, before its own
+# events, which would otherwise come first, and notes it in
+# `flushed.<BASHPID>` of the scratch directory, with the step count it was
+# written at (`_ct_take_parents_pending`); the shell then only counts it.
+_ct_flush_pending() {
+    (( _ct_pend_pid )) || return 0
+    if (( _ct_pend_pid != BASHPID )); then
+        _ct_take_parents_pending
+        return 0
+    fi
+    if (( ! _ct_pend_quiet )); then
+        local _ct_mark="" _ct_how=""
+        { IFS= read -r _ct_mark < "$_ct_scratch_dir/flushed.$BASHPID"; } 2>/dev/null || :
+        [[ "$_ct_mark" == "$_ct_step_count" ]] && _ct_how=counted
+        _ct_emit_step "$_ct_pend_file_q" "$_ct_pend_line" "$_ct_pend_cmd" "$_ct_pend_depth" \
+            "$_ct_pend_file" "$_ct_how"
+    fi
+    _ct_drop_pending
+}
+
+# In the first DEBUG trap of a subshell: the step the shell that started it
+# held back, if any (see `_ct_flush_pending`), is written here, once for all
+# the subshells that shell starts before it records its next step; each of
+# them counts it, as the shell will.
+_ct_take_parents_pending() {
+    (( _ct_pend_pid && _ct_pend_pid != BASHPID )) || return 0
+    if (( ! _ct_pend_quiet )); then
+        local _ct_markf="$_ct_scratch_dir/flushed.$_ct_pend_pid" _ct_mark="" _ct_how=""
+        { IFS= read -r _ct_mark < "$_ct_markf"; } 2>/dev/null || :
+        if [[ "$_ct_mark" == "$_ct_step_count" ]]; then
+            _ct_how=counted
+        else
+            { printf '%s\n' "$_ct_step_count" >| "$_ct_markf"; } 2>/dev/null || :
+        fi
+        _ct_emit_step "$_ct_pend_file_q" "$_ct_pend_line" "$_ct_pend_cmd" "$_ct_pend_depth" \
+            "$_ct_pend_file" "$_ct_how"
+    fi
+    # Not this subshell's to record again.
+    _ct_pend_pid=0
+    _ct_pend_exit_trap=0
+}
+
+# Forget the step held back, and the EXIT action that would record it.
+_ct_drop_pending() {
+    _ct_pend_pid=0
+    if (( _ct_pend_exit_trap == BASHPID )); then
+        _ct_pend_exit_trap=0
+        builtin trap - EXIT
+    fi
+    return 0
 }
 
 # DEBUG trap handler — fires before each simple command
@@ -1471,6 +2398,9 @@ _ct_debug_trap() {
     # having closed it (see "Open frames"), and the `$?` the script's own
     # DEBUG action sees (see "Traps set by the script").
     local _ct_status=$?
+    # The line the DEBUG action puts back once this function has returned
+    # (see `_ct_recorder_handlers`).
+    _ct_trap_line_DEBUG=${BASH_LINENO[0]}
 
     # The script's DEBUG action runs only for a command this trap records;
     # every early return below leaves it off.
@@ -1516,19 +2446,76 @@ _ct_debug_trap() {
 
     [[ "$_ct_file" == "" ]] && return 0
 
+    # A script command: a step a DEBUG trap held back was not one before an
+    # ERR action.
+    (( _ct_pend_pid )) && _ct_flush_pending
+
     # A command of one of the script's own ERR or RETURN actions: Bash runs
     # the DEBUG trap before each of them. They are not script commands to
     # record (nor to hand to the script's DEBUG action: see
     # `_ct_begin_script_action`).
-    _ct_in_script_action_command "$_ct_depth" && return 0
+    _ct_in_script_action_command "$_ct_depth" "$_ct_file" "$_ct_line" && return 0
 
     # The command this DEBUG trap runs for. A leftover of the recorder's
     # last trap action means a trap action is starting, with no script
     # command run since (see `_ct_leftover_command`).
     local _ct_command="$BASH_COMMAND" _ct_action_start=0
-    if [[ "$_ct_command" == "$_ct_leftover_command" ]]; then
-        _ct_command=$_ct_debug_command
-        _ct_action_start=1
+    case "$_ct_command" in
+        "$_ct_debug_restore_command")
+            _ct_command=$_ct_debug_command
+            ;;
+        "$_ct_leftover_command")
+            _ct_command=$_ct_debug_command
+            _ct_action_start=1
+            # The line the last handler left behind is not the script's
+            # (see `_ct_lineno_lost`).
+            (( _ct_lineno_lost && _ct_handler_pid == BASHPID )) && _ct_line=$_ct_handler_line
+            ;;
+    esac
+
+    # The DEBUG trap before the ERR action of a failing `( ... )` (see "A
+    # failing `( ... )` subshell"). Where BASH_COMMAND names the subshell
+    # but LINENO may not be its line (Bash 4.3 and 4.4, in a function), the
+    # line is taken from the source. Where BASH_COMMAND does not name it
+    # (before 4.3), this DEBUG trap cannot tell whether it runs before an
+    # ERR action at all: BASH_COMMAND is the command before the subshell,
+    # or a leftover, or the recorder's script-load command when the
+    # subshell is the script's first command, as for a script command run
+    # after a subshell that failed without an ERR action (`( false ) ||
+    # x=1`). So when a subshell started since this shell's last step and
+    # `$?` is not 0, the step is held back (`_ct_defer`): the ERR handler
+    # that runs next, if any, records it at the subshell's line
+    # (`_ct_err_trap`), and anything else that runs records it as it is now
+    # (`_ct_flush_pending`).
+    local _ct_defer=0 _ct_defer_quiet=0 _ct_alt=0 _ct_rec_line _ct_rec_cmd
+    # None of this applies where every subshell is shown to its parent
+    # (Bash 5.0 and later) and no trap action starts.
+    if (( ! _ct_subshell_reports && ! _ct_action_start )); then
+        :
+    # A trap action right after an ERR action, with no step and no return
+    # since: the RETURN action of the function the failure was in, or a
+    # second ERR action for the same failure, that of a pipeline whose last
+    # element, a subshell, already ran its own (`false | ( exit 6 )`). Bash
+    # 4.3 and later show the subshell for the second one and its step
+    # repeats the first one's; before 4.3 the two cannot be told apart
+    # here, so the step is held back, and the ERR handler records it as
+    # that repeat (`_ct_pend_alt`).
+    elif (( ! _ct_subshell_text_known && _ct_action_start && _ct_err_step == _ct_step_count &&
+          _ct_err_pid == BASHPID && _ct_returned_into != _ct_depth )) &&
+       [[ -n "${_ct_depth_step_line[_ct_depth]+x}" && "${_ct_depth_step_file[_ct_depth]}" == "$_ct_file" ]]; then
+        _ct_defer=1
+        # Not when a subshell ran since: the second ERR action is its own.
+        if ! { (( _ct_subshell_reports )) && _ct_subshell_records "$_ct_file"; }; then
+            _ct_alt=1
+        fi
+    elif (( _ct_subshell_reports && _ct_subshell_text_known )); then
+        if [[ "$_ct_command" == "("* ]] && _ct_resolve_subshell "$_ct_file" "$_ct_depth"; then
+            _ct_line=$_ct_resolved_line
+        fi
+    elif (( _ct_subshell_reports && _ct_status != 0 )) &&
+         { (( _ct_depth <= _ct_prev_depth )) || [[ "$_ct_command" == "$_ct_load_command" ]]; } &&
+         _ct_subshell_records "$_ct_file"; then
+        _ct_defer=1
     fi
 
     # A trap action is not a script command. Bash runs the DEBUG trap before
@@ -1541,15 +2528,19 @@ _ct_debug_trap() {
     # command below: it is never a command of the script itself. Bash 4.0
     # gives another command there (see `_ct_exit_pending`).
     # See: https://www.gnu.org/software/bash/manual/html_node/Bash-Variables.html#index-BASH_005fCOMMAND
-    [[ "$_ct_command" == "$_ct_load_command" ]] && return 0
+    if [[ "$_ct_command" == "$_ct_load_command" ]]; then
+        (( _ct_defer )) || return 0
+        # Not a step of its own, unless the ERR handler finds the subshell.
+        _ct_defer_quiet=1
+    fi
 
     # The command a trap action that runs next was triggered by, for the
     # handlers (see `_ct_trap_action_keeps_command`). Taken before the
     # filters below, which may skip the DEBUG trap that comes before an ERR
     # action. Not the recorder's script-load command, which the filter
     # above leaves for a trap action whose triggering command is unknown:
-    # one after a failing `( ... )` on Bash 4.0, which runs no DEBUG trap
-    # for it in this shell nor sets BASH_COMMAND to it.
+    # one after a failing `( ... )` that is the script's first command, on
+    # Bash before 4.3, which the ERR handler names (see `_ct_defer` above).
     _ct_debug_command=$_ct_command
 
     (( _ct_in_return_trap )) && return 0
@@ -1591,19 +2582,28 @@ _ct_debug_trap() {
     # at line 1 and repeats the last command its frame ran on another line:
     # the condition of a loop that starts on line 1 and whose body ends with
     # the same command.
+    #
+    # A failing `( ... )` is the exception: its line is not that of the
+    # step last recorded here, and the ERR handler finds it (see `_ct_defer`
+    # above).
     # See: https://tiswww.case.edu/php/chet/bash/CHANGES (bash-4.0-release b,
     #      bash-4.1-alpha p)
-    if (( _ct_line == 1 )) && [[ -n "${_ct_depth_step_line[_ct_depth]+x}" ]] &&
+    if (( _ct_line == 1 && ! _ct_defer_quiet )) &&
+       [[ -n "${_ct_depth_step_line[_ct_depth]+x}" ]] &&
        (( _ct_depth_step_line[_ct_depth] != 1 )) &&
        [[ "$_ct_file" == "${_ct_depth_step_file[_ct_depth]}" ]]; then
         if (( _ct_action_start )); then
             # Only when a call returned into this depth just before is the
             # step last recorded here the command that failed. Otherwise it
-            # is not known (on Bash 4.0 a failing `( ... )` gets no DEBUG
-            # trap in this shell and leaves BASH_COMMAND as it was), and the
-            # trap is not recorded.
-            (( _ct_returned_into == _ct_depth )) || return 0
-            _ct_line=${_ct_depth_step_line[_ct_depth]}
+            # is not known, and the trap is not recorded, unless the ERR
+            # handler finds a subshell.
+            if (( _ct_returned_into == _ct_depth )); then
+                _ct_line=${_ct_depth_step_line[_ct_depth]}
+            elif (( _ct_defer )); then
+                _ct_defer_quiet=1
+            else
+                return 0
+            fi
         elif [[ "$_ct_command" == "${_ct_depth_step_cmd[_ct_depth]}" ]]; then
             _ct_line=${_ct_depth_step_line[_ct_depth]}
         fi
@@ -1621,6 +2621,7 @@ _ct_debug_trap() {
         _ct_native_path "$_ct_ap"
         _ct_inline_quote "$_ct_np"
         _ct_registered_paths["$_ct_file"]=$_ct_qv
+        _ct_absolute_paths["$_ct_file"]=$_ct_ap
         if [[ -z "${_ct_emitted_paths[$_ct_ap]+x}" ]]; then
             _ct_emitted_paths["$_ct_ap"]=1
             printf 'PATH file=%s\n' "$_ct_qv" >&"$_ct_events_fd"
@@ -1630,7 +2631,14 @@ _ct_debug_trap() {
 
     # The first DEBUG trap of a subshell: the frames already open belong to
     # the parent, which closes them; this subshell closes those it opens.
+    # Where the parent does not see a `( ... )`, the subshell tells it what
+    # it ran (see `_ct_subshell_reports`).
     if (( BASHPID != _ct_frames_pid )); then
+        if (( _ct_subshell_reports )); then
+            { printf '%s\0%s\0%s\0%s\0' "$_ct_step_count" "$_ct_line" "$_ct_file" "$_ct_command" \
+                >> "$_ct_scratch_dir/subshell.$_ct_frames_pid"; } 2>/dev/null || :
+            _ct_report_parent=$_ct_frames_pid
+        fi
         _ct_frames_pid=$BASHPID
         _ct_subshell_base=${#_ct_frame_depths[@]}
     fi
@@ -1752,30 +2760,14 @@ _ct_debug_trap() {
 
             # Emit CALL event (drains the ARG events staged above)
             printf 'CALL name=%s\n' "${_ct_registered_funcs[$_ct_func_name]}" >&"$_ct_events_fd"
-            if [[ "$_ct_func_name" == source ]]; then
-                _ct_push_frame "$_ct_depth" "$_ct_func_name" s
-            else
-                _ct_push_frame "$_ct_depth" "$_ct_func_name" f
-            fi
+            local _ct_kind=f
+            [[ "$_ct_func_name" == source ]] && _ct_kind=s
+            _ct_push_frame "$_ct_depth" "$_ct_func_name" "$_ct_kind" \
+                "${_ct_depth_step_cmd[_ct_depth - 1]-}"
         fi
     fi
 
     _ct_prev_depth=$_ct_depth
-
-    # Detect output commands from the command text
-    local _ct_cmd="$_ct_command"
-    if [[ "$_ct_cmd" == echo\ * ]] || [[ "$_ct_cmd" == printf\ * ]] || [[ "$_ct_cmd" == print\ * ]]; then
-        # Extract the content (approximate — just use the full command)
-        _ct_inline_quote "$_ct_cmd"
-        printf 'WRITE content=%s\n' "$_ct_qv" >&"$_ct_events_fd"
-    fi
-
-    # Emit step event
-    printf 'STEP file=%s line=%d\n' "$_ct_file_q" "$_ct_line" >&"$_ct_events_fd"
-    _ct_depth_step_file[_ct_depth]=$_ct_file
-    _ct_depth_step_line[_ct_depth]=$_ct_line
-    _ct_depth_step_cmd[_ct_depth]=$_ct_command
-    _ct_returned_into=-1
 
     # The script's `exit`, in the recorder's own shell: the next DEBUG trap
     # here is the one before the EXIT action (see `_ct_exit_pending`). Not
@@ -1786,14 +2778,34 @@ _ct_debug_trap() {
         _ct_exit_pending_cmd=$_ct_command
     fi
 
-    # Capture variables at this step
-    _ct_capture_variables
+    if (( _ct_defer )); then
+        _ct_pend_pid=$BASHPID
+        _ct_pend_quiet=$_ct_defer_quiet
+        _ct_pend_file=$_ct_file
+        _ct_pend_file_q=$_ct_file_q
+        _ct_pend_line=$_ct_line
+        _ct_pend_cmd=$_ct_command
+        _ct_pend_depth=$_ct_depth
+        _ct_pend_alt=$_ct_alt
+        _ct_pend_alt_line=${_ct_depth_step_line[_ct_depth]-0}
+        _ct_pend_alt_cmd=${_ct_depth_step_cmd[_ct_depth]-}
+        # A subshell can end right after the command, with no trap of the
+        # recorder's to record it; an EXIT action does, for as long as the
+        # step is held back, unless the subshell has one of its own.
+        if (( BASHPID != _ct_recorder_pid && _ct_exit_trap_pid != BASHPID )); then
+            builtin trap '\_ct_flush_pending' EXIT
+            _ct_pend_exit_trap=$BASHPID
+        fi
+    else
+        _ct_emit_step "$_ct_file_q" "$_ct_line" "$_ct_command" "$_ct_depth" "$_ct_file"
+    fi
 
     # A command the script's own DEBUG action runs for too. It runs after
     # this function returns, as the rest of the trap action, with `$?` set
     # back to `_ct_status` (see `_ct_compose_trap_action`).
     if [[ -n "${_ct_script_traps[DEBUG]:-}" ]]; then
         _ct_run_script_DEBUG=1
+        _ct_eval_line_DEBUG=$(( _ct_trap_line_DEBUG - _ct_eval_shift ))
         _ct_script_status_DEBUG=$_ct_status
         _ct_in_script_debug=1
         # Bash runs no DEBUG trap for the commands of the DEBUG action, nor
@@ -1812,6 +2824,8 @@ _ct_debug_trap() {
 # BASH_SOURCE[1] is the file where the failing command was executed.
 _ct_err_trap() {
     local _ct_status=$?
+    _ct_trap_line_ERR=${BASH_LINENO[0]}
+    _ct_script_status_ERR=$_ct_status
     local _ct_trapped_cmd
     _ct_trapped_command
     local _ct_cmd="$_ct_trapped_cmd"
@@ -1821,6 +2835,8 @@ _ct_err_trap() {
     # Skip errors from recorder internals
     [[ "$_ct_file" == "$_ct_recorder_file" ]] && return 0
     [[ -z "$_ct_file" ]] && return 0
+    _ct_handler_line=$_ct_trap_line_ERR
+    _ct_handler_pid=$BASHPID
 
     # From here on the failing command is the script's, so the script's own
     # ERR action runs, after this function returns, as the rest of the trap
@@ -1838,6 +2854,7 @@ _ct_err_trap() {
     # recorder.
     if (( _ct_in_script_action || _ct_in_script_debug )); then
         _ct_run_script_ERR=$_ct_has_script_action
+        _ct_eval_line_ERR=$(( _ct_trap_line_ERR - _ct_eval_shift ))
         return 0
     fi
 
@@ -1851,9 +2868,46 @@ _ct_err_trap() {
         _ct_cmd_hits=$(( _ct_cmd_hits - 1 ))
     fi
 
+    # The step the DEBUG trap held back for this ERR action (see `_ct_defer`
+    # in `_ct_debug_trap`): that of the failing subshell, at its line and
+    # with its text, when one ran since the last step; otherwise that of
+    # the command the DEBUG trap saw.
+    if (( _ct_pend_pid == BASHPID )); then
+        # The DEBUG trap is set aside meanwhile: Bash would run it before
+        # every command of the functions below, which read the source and
+        # every variable (`_ct_capture_variables`), and even with nothing to
+        # do for them (see `_ct_compose_trap_action`) that makes them about
+        # twice as slow. It is put back only when it is still the
+        # recorder's, so that one the script set behind the shadow `trap`
+        # stays.
+        local _ct_debug_aside=0
+        if _ct_trap_is_recorders DEBUG; then
+            _ct_debug_aside=1
+            builtin trap - DEBUG
+        fi
+        if _ct_resolve_subshell "$_ct_pend_file" "$_ct_pend_depth"; then
+            _ct_drop_pending
+            _ct_emit_step "$_ct_pend_file_q" "$_ct_resolved_line" "$_ct_resolved_text" \
+                "$_ct_pend_depth" "$_ct_pend_file"
+            _ct_cmd=$_ct_resolved_text
+            _ct_debug_command=$_ct_resolved_text
+        elif (( _ct_pend_alt )); then
+            _ct_drop_pending
+            _ct_emit_step "$_ct_pend_file_q" "$_ct_pend_alt_line" "$_ct_pend_alt_cmd" \
+                "$_ct_pend_depth" "$_ct_pend_file"
+            _ct_cmd=$_ct_pend_alt_cmd
+            _ct_debug_command=$_ct_pend_alt_cmd
+        else
+            _ct_flush_pending
+        fi
+        (( _ct_debug_aside )) && builtin trap -- "${_ct_installed_traps[DEBUG]}" DEBUG
+    fi
+
     local _ct_qv
     _ct_inline_quote "$_ct_cmd"
     printf 'ERROR cmd=%s status=%d\n' "$_ct_qv" "$_ct_status" >&"$_ct_events_fd"
+    _ct_err_step=$_ct_step_count
+    _ct_err_pid=$BASHPID
 
     # With `errexit` on, the shell exits right after this trap: bash runs the
     # ERR trap under exactly the conditions under which `set -e` exits. In a
@@ -1870,7 +2924,11 @@ _ct_err_trap() {
 
     if (( _ct_has_script_action )); then
         _ct_run_script_ERR=1
+        _ct_eval_line_ERR=$(( _ct_trap_line_ERR - _ct_eval_shift ))
         _ct_begin_script_action ERR
+    elif (( _ct_err_status_lost )); then
+        # The action is this handler alone; see `_ct_err_status_lost`.
+        _ct_set_status "$_ct_status" && :
     fi
     return 0
 }
@@ -1906,13 +2964,24 @@ _ct_err_trap() {
 #     function returning: close it.
 _ct_return_trap() {
     local _ct_status=$?
+    _ct_trap_line_RETURN=${BASH_LINENO[0]}
+    _ct_script_status_RETURN=$_ct_status
     # The script's RETURN action runs only for a return this function
     # accepts below; every early return leaves it off.
     _ct_run_script_RETURN=0
     # A recorder function returned (the recorder's own script-load `source`
     # also ends here, with the recorder as the file).
-    [[ "${BASH_SOURCE[1]-}" == "$_ct_recorder_file" ]] && return "$_ct_trap_done"
+    if [[ "${BASH_SOURCE[1]-}" == "$_ct_recorder_file" ]]; then
+        # See `_ct_err_status_lost`.
+        (( _ct_err_status_lost )) && _ct_set_status "$_ct_status" && :
+        return "$_ct_trap_done"
+    fi
     (( _ct_exit_emitted )) && return "$_ct_trap_done"
+    _ct_handler_line=$_ct_trap_line_RETURN
+    _ct_handler_pid=$BASHPID
+    # A function returning: a step a DEBUG trap held back was not one before
+    # an ERR action.
+    (( _ct_pend_pid )) && _ct_flush_pending
 
     # A `return` run by the script's ERR action (`trap '...; return 1' ERR`)
     # ends the action together with the function the error happened in; this
@@ -1935,6 +3004,7 @@ _ct_return_trap() {
     # function returning in a subshell that is exiting: not recorded.
     if (( _ct_in_script_action || _ct_in_script_debug || _ct_subshell_exiting )); then
         _ct_run_script_RETURN=$_ct_has_script_action
+        _ct_eval_line_RETURN=$(( _ct_trap_line_RETURN - _ct_eval_shift ))
         return "$_ct_trap_done"
     fi
     (( _ct_in_return_trap )) && return "$_ct_trap_done"
@@ -1950,6 +3020,18 @@ _ct_return_trap() {
     fi
 
     if [[ "$_ct_top_kind" == s ]] && (( _ct_top_depth == _ct_depth + 1 )); then
+        # The `source` command that opened the frame has now run, and is the
+        # command a trap action that comes next was triggered by: the ERR
+        # action of a file that returned non-zero names it, as Bash 4.3 and
+        # later do. Bash 4.0 to 4.2 leave BASH_COMMAND at the file's last
+        # command (`return 5`) instead (measured), which the DEBUG trap Bash
+        # ran before this action has also given the step it recorded at the
+        # caller's depth.
+        local _ct_opener=${_ct_frame_cmds[_ct_n - 1]-}
+        if [[ -n "$_ct_opener" ]]; then
+            _ct_debug_command=$_ct_opener
+            _ct_depth_step_cmd[_ct_depth]=$_ct_opener
+        fi
         _ct_frame_status "$_ct_top_depth" s "$_ct_status" ${1+"$@"}
         _ct_pop_frame "$_ct_frame_status_result"
         _ct_prev_depth=$_ct_depth
@@ -1975,6 +3057,7 @@ _ct_return_trap() {
 
     if (( _ct_has_script_action )); then
         _ct_run_script_RETURN=1
+        _ct_eval_line_RETURN=$(( _ct_trap_line_RETURN - _ct_eval_shift ))
         _ct_begin_script_action RETURN
     fi
     return "$_ct_trap_done"
@@ -1997,6 +3080,7 @@ _ct_stop_recording() {
     (( BASHPID == _ct_recorder_pid )) || return 0
     (( _ct_recording_stopped )) && return 0
     _ct_recording_stopped=1
+    _ct_flush_pending
 
     # Before the traps are removed: a trap of the recorder's that the script
     # replaced behind its back leaves a partial recording, which is said here.
@@ -2038,7 +3122,6 @@ _ct_emit_exit() {
     _ct_exit_emitted=1
     _ct_stop_recording
     printf 'EXIT code=%d\n' "$1" >&"$_ct_events_fd"
-    _ct_remove_scratch_dir
 }
 
 # Make $1 the status Bash saved on entering the trap that runs now, as it
@@ -2064,7 +3147,7 @@ _ct_emit_exit() {
 # See: https://pubs.opengroup.org/onlinepubs/9799919799/utilities/V3_chap02.html#exit
 _ct_restore_trap_status() {
     # shellcheck disable=SC2064 # $1 is meant to expand now; `\$?` later
-    builtin trap "if (( \$? == $1 )); then builtin trap - DEBUG; fi" DEBUG
+    builtin trap "(( \$? != $1 )) || \\builtin trap - DEBUG" DEBUG
     _ct_set_status "$1" && :
     :
     builtin trap - DEBUG
@@ -2075,6 +3158,7 @@ _ct_restore_trap_status() {
 # The script's own EXIT action, chained after this in the EXIT trap (see
 # "Traps set by the script"), runs with `$?` set back to $1.
 _ct_exit_trap() {
+    _ct_eval_line_EXIT=$(( BASH_LINENO[0] - _ct_eval_shift ))
     _ct_run_script_EXIT=1
     _ct_script_status_EXIT=$1
     (( BASHPID == _ct_recorder_pid )) || return 0
@@ -2098,7 +3182,7 @@ _ct_exit_trap() {
     #   `set -e` is on as the command fails. It is set whether or not
     #   `set -e` is on as the action starts, since the action can turn it
     #   on itself (`trap 'set -e; ...' EXIT`).
-    builtin trap '_ct_exit_action_failed "$?"' ERR
+    builtin trap '\_ct_exit_action_failed "$?"' ERR
     _ct_define_exit_function
 }
 
@@ -2149,7 +3233,7 @@ _ct_define_exit_function() {
         # arguments it refuses, and whether it then returns or exits) are
         # thereby the running Bash's own. `&& :` keeps a non-zero status
         # from ending a `set -e` shell (see `_ct_compose_trap_action`).
-        _ct_probe=$(_ct_set_status "$_ct_status" && :; builtin exit "$@" 2>&1; printf '\n_ct_exit_refused%d' "$?") && :
+        _ct_probe=$(\_ct_set_status "$_ct_status" && \:; \builtin exit "$@" 2>&1; \builtin printf '\n_ct_exit_refused%d' "$?") && :
         _ct_code=$?
         # The builtin's messages name the script's file and line. The action
         # of a trap that the recorder's own `exit` ran, after the script ran
@@ -2242,13 +3326,25 @@ fi
 # condition name; a condition the script has not trapped has no entry, and
 # one it ignores (`trap '' ERR`) has an empty action.
 declare -A _ct_script_traps=()
+# The script's ERR and RETURN actions as Bash prints them, and the lines
+# of them that hold a `break` or `continue` outside or inside a loop of
+# their own (see `_ct_install_trap`).
+declare -A _ct_script_trap_text=()
+declare -A _ct_script_trap_aliasoff=()
+declare -A _ct_script_trap_open=()
+declare -A _ct_script_trap_breaks_out=()
+declare -A _ct_script_trap_breaks_in=()
 
 # The recorder's handler for each condition it traps, and the full action it
 # installed last (handler plus the script's action), for comparing with what
 # Bash has at exit.
 # shellcheck disable=SC2016 # the actions are expanded when the traps run
 declare -A _ct_recorder_handlers=(
-    [DEBUG]='_ct_debug_trap'
+    # Each handler's name is quoted, so that no alias of the script's can
+    # stand for it (see `_ct_compose_trap_action`). Where Bash loses LINENO
+    # to the handler (`_ct_lineno_lost`), the DEBUG action also puts it back
+    # (see below).
+    [DEBUG]='\_ct_debug_trap'
     # "$@" hands the returning function's positional parameters to the
     # handler, for a `return` whose argument refers to them. It is spelled
     # ${1+"$@"} because bash before 4.4 reports an empty "$@" as an unbound
@@ -2256,13 +3352,36 @@ declare -A _ct_recorder_handlers=(
     # its first return (bash 4.0 prints "$@: unbound variable"; 4.4 and later
     # expand it to nothing).
     # See: https://tiswww.case.edu/php/chet/bash/CHANGES (bash-4.4, nounset)
-    [RETURN]='_ct_return_trap ${1+"$@"}'
-    [ERR]='_ct_err_trap'
+    [RETURN]='\_ct_return_trap ${1+"$@"}'
+    [ERR]='\_ct_err_trap'
     # `$?` in an EXIT trap is the status the shell is exiting with: the
     # argument of `exit`, or the status of the last command when omitted.
-    [EXIT]='_ct_exit_trap "$?"'
+    [EXIT]='\_ct_exit_trap "$?"'
 )
 declare -A _ct_installed_traps=()
+# What the composed action of each condition runs by `eval`: `$?` set back
+# and the script's action (see `_ct_compose_trap_action`).
+declare -A _ct_script_eval=()
+
+# Bash 4.1 and 4.2 leave LINENO at the last line a function ran once it
+# returns (`_ct_lineno_lost`), and a trap action that starts next, with no
+# command of the script run in between (the ERR action of a failing
+# command), would see a line of this file instead of the script's. There
+# the DEBUG action ends by putting LINENO back to the line it was at when
+# the handler was called: assigning LINENO sets the shell's line number,
+# and a DEBUG action of two commands keeps `$?`, PIPESTATUS and `pipefail`
+# as one of one command does (measured on 4.1 and 4.2). Elsewhere the
+# action stays the handler alone. The ERR and RETURN actions are kept to
+# the handler alone everywhere: on Bash 4.2 an ERR action of more than one
+# command sets the status of a pipeline whose last element ran its own
+# ERR action to that of the action's last command (`false | ( exit 6 );
+# echo $?` prints 0), so the line they lose is put back by the next DEBUG
+# trap instead (`_ct_handler_line`).
+# See: https://www.gnu.org/software/bash/manual/html_node/Bash-Variables.html#index-LINENO
+if (( _ct_lineno_lost )); then
+    # shellcheck disable=SC2016 # expanded when the trap runs
+    _ct_recorder_handlers[DEBUG]='\_ct_debug_trap; LINENO=$_ct_trap_line_DEBUG'
+fi
 
 # What the recorder runs after the script's action for a condition, when
 # the action runs off its end. For EXIT, the EXIT event, with the status
@@ -2270,7 +3389,7 @@ declare -A _ct_installed_traps=()
 # `_ct_emit_exit`).
 # shellcheck disable=SC2016 # expanded when the trap runs
 declare -A _ct_recorder_finishers=(
-    [EXIT]=$'\n_ct_emit_exit "$_ct_script_status_EXIT"'
+    [EXIT]=$'\n\\_ct_emit_exit "$_ct_script_status_EXIT"'
 )
 
 # Set by each handler: whether the script's action for its condition runs
@@ -2301,12 +3420,17 @@ _ct_exit_trap_pid=0
 # FUNCNAME depth its handler ran at, `_ct_script_action_cmd` the command
 # that triggered the trap (`_ct_trapped_command`; from Bash 5.1 Bash keeps it
 # as BASH_COMMAND for the whole action) and `_ct_script_action_pid` the
-# shell it runs in.
+# shell it runs in. `_ct_script_action_file` and the lines
+# `_ct_script_action_first` to `_ct_script_action_last` are where the
+# action's own commands run (see `_ct_in_script_action_command`).
 _ct_in_script_action=0
 _ct_script_action_owner=""
 _ct_script_action_depth=-1
 _ct_script_action_cmd=""
 _ct_script_action_pid=0
+_ct_script_action_file=""
+_ct_script_action_first=0
+_ct_script_action_last=0
 
 # Set while the script's DEBUG action runs. Bash runs no DEBUG or RETURN
 # trap inside a DEBUG action, but it runs the ERR trap.
@@ -2314,7 +3438,15 @@ _ct_in_script_debug=0
 
 # Start the script's action for condition $1: what runs until it ends is not
 # recorded. A nested action (ERR inside a RETURN action) leaves the outer
-# one in charge.
+# one in charge. Called by the handler (`_ct_err_trap`, `_ct_return_trap`)
+# that the trap action runs first.
+#
+# The lines the action's own commands run at are taken here, from the line
+# the action called the handler at: the script's action starts on that line
+# (see `_ct_compose_trap_action`), so its commands run at that line and at
+# the lines after it, one per line break of its text. That is the line of
+# the failing command for an ERR action, but line 1 on Bash 4.0, which
+# numbers the lines of an ERR action from 1 (see `_ct_debug_trap`).
 _ct_begin_script_action() {
     (( _ct_in_script_action )) && return 0
     _ct_in_script_action=1
@@ -2325,13 +3457,24 @@ _ct_begin_script_action() {
     _ct_trapped_command
     _ct_script_action_cmd="$_ct_trapped_cmd"
     _ct_script_action_pid=$BASHPID
+    # FUNCNAME[1] is the handler, FUNCNAME[2] the frame the action runs in.
+    _ct_script_action_file=${BASH_SOURCE[2]-}
+    _ct_script_action_first=${BASH_LINENO[1]-0}
+    local _ct_breaks="${_ct_script_traps[$1]-}"
+    _ct_breaks="${_ct_breaks//[!$'\n']/}"
+    _ct_script_action_last=$(( _ct_script_action_first + ${#_ct_breaks} ))
 }
 
 _ct_end_script_action() {
     _ct_in_script_action=0
+    _ct_action_leaving=0
+    _ct_loop_msg=x
     _ct_script_action_owner=""
     _ct_script_action_depth=-1
     _ct_script_action_cmd=""
+    _ct_script_action_file=""
+    _ct_script_action_first=0
+    _ct_script_action_last=0
 }
 
 # The last command of every composed trap action: the script's action for
@@ -2349,27 +3492,61 @@ _ct_script_action_end() {
     elif [[ "$_ct_script_action_owner" == "$1" ]]; then
         _ct_end_script_action
     fi
+    # The last command before the `return`, where Bash 4.2 takes `$?`
+    # after an ERR action from (see `_ct_err_status_lost`): the status the
+    # trap was entered with.
+    if (( _ct_err_status_lost )); then
+        local _ct_keep="_ct_script_status_$1"
+        _ct_set_status "${!_ct_keep}" && :
+    fi
     return "$_ct_trap_done"
 }
 
-# Whether the DEBUG trap that calls this, at FUNCNAME depth $1, runs for a
-# command of the script's ERR or RETURN action (status 0) rather than for a
-# script command (1).
+# Whether the DEBUG trap that calls this, for a command at FUNCNAME depth
+# $1, in file $2 at line $3, runs for a command of the script's ERR or
+# RETURN action (status 0) rather than for a script command (1).
 #
 # The action's own commands run at the depth its handler ran at, and the
 # functions it calls deeper. A command shallower than that runs after the
 # frame the action ran in has returned, so the action is over: a RETURN
 # action that ended without reaching `_ct_script_action_end`.
 #
-# Where BASH_COMMAND stays the command that triggered the action for the
-# whole action (`_ct_trap_action_keeps_command`), a different BASH_COMMAND
-# in the action's own shell also means the action ended without reaching
-# `_ct_script_action_end` (a `break` or `continue` in it): the flag is
-# stale, and the command is the script's. On a Bash where BASH_COMMAND
-# follows the action's commands, a different one is expected inside the
-# action and says nothing; there an ERR action left by `break` or
-# `continue` is taken to last until its frame returns, and the script's
-# commands until then are not recorded.
+# An action can also end without reaching `_ct_script_action_end` at its
+# own depth: `break` or `continue` in an ERR action leaves it for the
+# script's loop, and the command that runs next is the script's. Where
+# BASH_COMMAND stays the command that triggered the action for the whole
+# action (`_ct_trap_action_keeps_command`), a different BASH_COMMAND in the
+# action's own shell tells that the action ended.
+#
+# Before Bash 5.1 BASH_COMMAND names each command of the action instead,
+# from the second command of the trap action on (the first is the
+# recorder's handler). There a command at the action's depth is the
+# action's own when it is one of the recorder's (the prologue and the
+# epilogue of `_ct_compose_trap_action`), or when it runs where the
+# action's commands run and is one of them: in the action's file, from its
+# first line to the line of its last line break (see
+# `_ct_begin_script_action`), and found in the action's text as Bash
+# prints it (`_ct_script_trap_text`; BASH_COMMAND is printed the same way).
+# Any other command is the script's, and the action is over.
+#
+# A script command that is one of the action's own, in text, file, line
+# and depth, looks the same to a DEBUG trap of these releases (BASH_COMMAND,
+# LINENO, BASH_SOURCE and FUNCNAME are all it has). What tells it apart is
+# how the action ended. An action leaves by `break` or `continue` only when
+# it runs one and a loop of the script encloses it; so the action probes,
+# as it starts, whether a loop does (`_ct_loop_msg`, see
+# `_ct_compose_trap_action`), the action's text tells which of its lines
+# hold a `break` or `continue` outside a loop of its own
+# (`_ct_script_trap_breaks_out`, see `_ct_install_trap`), and the DEBUG trap
+# that runs for such a `break` or `continue` notes that the action is
+# leaving (`_ct_action_leaving`): the next command is the script's,
+# whatever its text. This does not cover a `break` or `continue` whose
+# count is an expansion (`break $n`), one on a line of the action that also
+# holds one inside the action's own loop, or one run by a function the
+# action calls (which leaves the action on Bash 4.0 to 4.3, where `break`
+# reaches the caller's loops); for those the text, line and depth above
+# decide, and a command of the script that matches all three right after
+# such an action is taken for the action's.
 #
 # A subshell the action started keeps the flag, and its commands are the
 # action's.
@@ -2377,17 +3554,94 @@ _ct_script_action_end() {
 _ct_in_script_action_command() {
     (( _ct_in_script_action )) || return 1
     (( BASHPID == _ct_script_action_pid )) || return 0
-    if (( $1 < _ct_script_action_depth )); then
+    if (( $1 < _ct_script_action_depth || _ct_action_leaving )); then
         _ct_end_script_action
         return 1
     fi
-    [[ "$BASH_COMMAND" == "$_ct_script_action_cmd" ]] && return 0
     if (( _ct_trap_action_keeps_command )); then
+        [[ "$BASH_COMMAND" == "$_ct_script_action_cmd" ]] && return 0
         _ct_end_script_action
         return 1
+    fi
+    (( $1 == _ct_script_action_depth )) || return 0
+    # shellcheck disable=SC2016 # the recorder's own command texts
+    case "$BASH_COMMAND" in
+        "\\_ct_script_action_end $_ct_script_action_owner" | '\_ct_set_status '* | '(( _ct_run_script_'* | \
+        'LINENO=$_ct_eval_line_'* | '\builtin eval "${_ct_script_eval['* | '_ct_loop_msg='*)
+            return 0
+            ;;
+    esac
+    local _ct_text="${_ct_script_trap_text[$_ct_script_action_owner]-}"
+    if [[ "$2" != "$_ct_script_action_file" ]] ||
+       (( $3 < _ct_script_action_first || $3 > _ct_script_action_last )) ||
+       { [[ -n "$_ct_text" ]] && ! _ct_action_has_command "$BASH_COMMAND"; }; then
+        _ct_end_script_action
+        return 1
+    fi
+    # A `break` or `continue` of the action, outside any loop of its own
+    # (`_ct_script_trap_breaks_out`, by line, where no line also holds one
+    # inside such a loop), with a count it accepts: when a loop of the
+    # script encloses the action (`_ct_loop_msg`, empty then), it leaves
+    # the action, and the next command is the script's.
+    local _ct_offset=" $(( $3 - _ct_script_action_first )) "
+    if [[ -z "$_ct_loop_msg" ]] && [[ "$BASH_COMMAND" =~ $_ct_loop_exit_re ]] &&
+       [[ "${_ct_script_trap_breaks_out[$_ct_script_action_owner]-}" == *"$_ct_offset"* &&
+          "${_ct_script_trap_breaks_in[$_ct_script_action_owner]-}" != *"$_ct_offset"* ]] &&
+       _ct_loop_count_leaves "${BASH_REMATCH[5]}"; then
+        _ct_action_leaving=1
     fi
     return 0
 }
+
+# Status 0 when `break` or `continue` with the count text $1 (as written,
+# unexpanded, as BASH_COMMAND shows it) leaves a loop: no count; a decimal
+# count of 1 or more; or a plain parameter (`$n`, `${n}`, quoted or not),
+# read here, whose value is such a count, or, unquoted, empty (the command
+# then has no count). Reading a parameter has no side effect. Any other
+# count (`$((n))`, `$(cmd)`, `${n:-2}`) is not expanded again, since that
+# could run a command twice; for it the text, lines and depth of the
+# action's commands decide (see above).
+_ct_loop_count_leaves() {
+    local _ct_count="$1" _ct_quoted=0 _ct_name
+    [[ -z "$_ct_count" ]] && return 0
+    if [[ "$_ct_count" == \"*\" ]]; then
+        _ct_quoted=1
+        _ct_count=${_ct_count:1:${#_ct_count}-2}
+    fi
+    if [[ "$_ct_count" =~ $_ct_count_param_re ]]; then
+        _ct_name=${BASH_REMATCH[2]}${BASH_REMATCH[3]}
+        _ct_count=${!_ct_name-}
+        if (( ! _ct_quoted )); then
+            # Word splitting of an unquoted value: blanks around it go.
+            _ct_count=${_ct_count#"${_ct_count%%[![:space:]]*}"}
+            _ct_count=${_ct_count%"${_ct_count##*[![:space:]]}"}
+            [[ -z "$_ct_count" ]] && return 0
+        fi
+    elif (( _ct_quoted )); then
+        return 1
+    fi
+    [[ -n "$_ct_count" && "$_ct_count" != *[!0-9]* ]] || return 1
+    (( 10#$_ct_count >= 1 ))
+}
+
+# Whether the script's action now running holds the command text $1 (see
+# `_ct_text_has_record`), with that action's text as it was printed.
+_ct_action_has_command() {
+    _ct_aliases_were_off=${_ct_script_trap_aliasoff[$_ct_script_action_owner]:-0}
+    _ct_text_has_record "${_ct_script_trap_text[$_ct_script_action_owner]}" "$1"
+}
+
+# A `break` or `continue` command, with no count or a decimal one
+# (`BASH_REMATCH[5]`).
+_ct_loop_exit_re='^((builtin|command)[[:space:]]+)?(break|continue)([[:space:]]+([^[:space:]]+))?[[:space:]]*$'
+# A count that is one plain parameter: `$name` or `${name}`.
+# shellcheck disable=SC2016 # a pattern of the unexpanded text
+_ct_count_param_re='^\$(\{([_[:alpha:]][_[:alnum:]]*)\}|([_[:alpha:]][_[:alnum:]]*))$'
+# Whether a loop of the script encloses the ERR or RETURN action that runs
+# (empty) or not (see `_ct_compose_trap_action`), and whether the action's
+# `break` or `continue` that runs now leaves it.
+_ct_loop_msg=x
+_ct_action_leaving=0
 
 # Set _ct_reply to $1 quoted for reuse as shell input, the way `trap -p` quotes
 # an action: in single quotes, with each `'` written `'\''`. The pattern and
@@ -2403,36 +3657,128 @@ _ct_sh_single_quote() {
 # when the script has an action for it, that action, run only when the
 # handler says so (`_ct_run_script_<cond>`).
 #
-# The script's action starts on the handler's line, so that `$LINENO` in its
-# first line is what Bash gives a trap action of its own. Before it, `$?` is
-# set back to the status the trap was entered with, by a function call
-# followed by `&& :`: a failing command that is not the last of an AND list
-# neither runs the ERR trap nor ends a `set -e` shell, and the list leaves
-# `$?` at that command's status.
-# See: https://www.gnu.org/software/bash/manual/html_node/The-Set-Builtin.html (-e)
-#
-# An action that does not parse would make the whole trap action fail to
-# parse when it runs, the recorder's handler with it. Such an action is run
-# through `eval` instead, which reports the same syntax error, each time,
-# without taking the handler down.
+# The action is a string Bash parses each time the trap runs, with the
+# script's aliases, and an alias applies to the first word of any command
+# in it, reserved words (`case`, `if`, `{`) and function names included: a
+# script with `alias case='...'` would otherwise run that alias's body every
+# time a recorder's trap runs. So every command word in it is quoted (a
+# quoted word is never an alias, and `\_ct_debug_trap` still calls the
+# function), and the condition is an arithmetic command, which is not a
+# word. With no reserved word, the script's action cannot be inlined in a
+# compound command; it is run by `eval` (`_ct_script_eval`), whose
+# commands run in the trap's own context, as an inlined action's do:
+# `$LINENO`, FUNCNAME and the positional parameters are the interrupted
+# function's, and `return`, `break` and `continue` act on it. Bash parses
+# the action with the script's aliases then, as it parses a trap action of
+# the script's. `eval` numbers its first line one higher than the current
+# one on Bash 4.0 to 4.4 and the same on 5.0 and later (`_ct_eval_shift`),
+# so the current line is set first to what makes the action's first line
+# the line Bash gives a trap action of its own (`_ct_eval_line_<cond>`, set
+# by the handler). Before the action, `$?` is set back to the status the
+# trap was entered with, by a function call followed by
+# `&& \_ct_set_status 0`: a failing command that is not the last of an AND
+# list neither runs the ERR trap nor ends a `set -e` shell, and the list
+# leaves `$?` at that command's status.
+# See: https://www.gnu.org/software/bash/manual/html_node/Aliases.html
+#      https://www.gnu.org/software/bash/manual/html_node/The-Set-Builtin.html (-e)
 _ct_compose_trap_action() {
     local _ct_sig="$1"
     local _ct_handler="${_ct_recorder_handlers[$_ct_sig]}"
     _ct_reply="$_ct_handler"
+    _ct_script_eval[$_ct_sig]=""
     [[ -n "${_ct_script_traps[$_ct_sig]:-}" ]] || return 0
-    local _ct_prologue="case \$_ct_run_script_${_ct_sig} in 1) _ct_set_status \"\$_ct_script_status_${_ct_sig}\" && :;"
-    local _ct_epilogue=$'\n;; esac\n'"_ct_script_action_end ${_ct_sig}${_ct_recorder_finishers[$_ct_sig]-}"
-    local _ct_composed="${_ct_handler}; ${_ct_prologue} ${_ct_script_traps[$_ct_sig]}${_ct_epilogue}"
-    if ( builtin eval "_ct_parse_probe() { ${_ct_composed}"$'\n}' ) >/dev/null 2>&1; then
-        _ct_reply="$_ct_composed"
-    else
-        _ct_reply="${_ct_handler}; ${_ct_prologue} builtin eval \"\${_ct_script_traps[${_ct_sig}]}\"${_ct_epilogue}"
+    # What `eval` runs: `$?` set back, then the script's action, on the
+    # same line, so that the action's lines are numbered as Bash numbers
+    # those of a trap action of the script's (see `_ct_eval_line`).
+    local _ct_prologue=""
+    # Whether a loop of the script encloses the action, where a `break` or
+    # `continue` of the action can leave it (see
+    # `_ct_in_script_action_command`): `break` reports "only meaningful in
+    # a loop" exactly when there is none, and run in a command substitution
+    # it breaks nothing of the action's own shell. Bash sets that for the
+    # action from the commands it interrupted, so it runs here, in the
+    # action, not in a function of the recorder's.
+    if (( ! _ct_trap_action_keeps_command )) && [[ -n "${_ct_script_trap_breaks_out[$_ct_sig]-}" ]]; then
+        # shellcheck disable=SC2016 # expanded when the trap runs
+        _ct_prologue+='_ct_loop_msg=$(\builtin break 2>&1); '
     fi
+    _ct_prologue+="\\_ct_set_status \"\$_ct_script_status_${_ct_sig}\" && \\_ct_set_status 0; "
+    # After the action, on a line of its own, a command that succeeds, so
+    # that `eval` returns 0: its failure would run the ERR action once more
+    # than without the recorder, where the trap action's last command
+    # failing runs it once (`eval` runs that one too). Not after an action
+    # whose last line goes on (a backslash at its end) or that leaves a
+    # here-document open (`_ct_script_trap_open`), where the line would be
+    # part of the action.
+    #
+    # An action that does not parse (`_ct_define_text`) Bash reports as it
+    # runs it, each time, as for a trap action of the script's, but under
+    # `eval`'s name ("eval: line N: syntax error") rather than the trap's
+    # ("error trap: line N"). Its `eval` then fails, and is followed by
+    # `|| \:`, so that this failure runs no ERR action, as the syntax error
+    # of a trap action runs none.
+    local _ct_epilog=$'\n\\_ct_set_status 0' _ct_orelse=""
+    local _ct_tailbs="${_ct_script_traps[$_ct_sig]##*[!\\]}"
+    if (( ${#_ct_tailbs} % 2 )) || (( ${_ct_script_trap_open[$_ct_sig]:-0} )); then
+        _ct_epilog=""
+    fi
+    if _ct_define_text "${_ct_script_traps[$_ct_sig]}" 1; then
+        unset -f _ct_canon_0
+    else
+        _ct_epilog=""
+        _ct_orelse=' || \:'
+    fi
+    _ct_script_eval[$_ct_sig]="${_ct_prologue}${_ct_script_traps[$_ct_sig]}${_ct_epilog}"
+    _ct_reply="${_ct_handler}; (( _ct_run_script_${_ct_sig} )) && LINENO=\$_ct_eval_line_${_ct_sig} && \\builtin eval \"\${_ct_script_eval[${_ct_sig}]}\"${_ct_orelse}; \\_ct_script_action_end ${_ct_sig}${_ct_recorder_finishers[$_ct_sig]-}"
 }
 
 # Install the recorder's trap for condition $1, with the script's action
 # for it if it has one.
 _ct_install_trap() {
+    # The script's action as Bash prints it, for telling its commands from
+    # the script's (see `_ct_in_script_action_command`); empty when there is
+    # none, or it does not parse.
+    _ct_script_trap_text[$1]=""
+    _ct_script_trap_breaks_out[$1]=""
+    _ct_script_trap_breaks_in[$1]=""
+    _ct_script_trap_open[$1]=0
+    if [[ -n "${_ct_script_traps[$1]:-}" ]]; then
+        # The DEBUG trap is set aside while the action is read: Bash would
+        # run it before every command of the functions that read it (see
+        # `_ct_err_trap`).
+        local _ct_debug_aside=0
+        if _ct_trap_is_recorders DEBUG; then
+            _ct_debug_aside=1
+            builtin trap - DEBUG
+        fi
+        # The action's own lines that hold a `break` or `continue` outside
+        # a loop of the action (one that leaves the action itself when a
+        # loop of the script encloses it), and those that hold one inside
+        # (see `_ct_in_script_action_command`), as offsets from its first
+        # line, each between spaces; and whether its text ends inside a
+        # construct (see `_ct_compose_trap_action`).
+        local -a _ct_src_lines=() _ct_ss_first=() _ct_ss_last=() _ct_ss_text=() _ct_bk_line=() _ct_bk_inloop=()
+        local _ct_rest=${_ct_script_traps[$1]} _ct_k
+        while :; do
+            _ct_src_lines+=("${_ct_rest%%$'\n'*}")
+            [[ "$_ct_rest" == *$'\n'* ]] || break
+            _ct_rest=${_ct_rest#*$'\n'}
+        done
+        _ct_find_subshells 0 "${#_ct_src_lines[@]}"
+        _ct_script_trap_open[$1]=$_ct_lex_open
+        for (( _ct_k = 0; _ct_k < ${#_ct_bk_line[@]}; _ct_k++ )); do
+            if (( _ct_bk_inloop[_ct_k] )); then
+                _ct_script_trap_breaks_in[$1]+=" ${_ct_bk_line[_ct_k]} "
+            else
+                _ct_script_trap_breaks_out[$1]+=" ${_ct_bk_line[_ct_k]} "
+            fi
+        done
+        if [[ "$1" == ERR || "$1" == RETURN ]] && _ct_canonical_text "${_ct_script_traps[$1]}"; then
+            _ct_script_trap_text[$1]=$_ct_reply
+            _ct_script_trap_aliasoff[$1]=$_ct_aliases_were_off
+        fi
+        (( _ct_debug_aside )) && builtin trap -- "${_ct_installed_traps[DEBUG]}" DEBUG
+    fi
     _ct_compose_trap_action "$1"
     _ct_installed_traps[$1]="$_ct_reply"
     builtin trap -- "$_ct_reply" "$1"
@@ -2444,7 +3790,7 @@ _ct_install_trap() {
 # here (`functrace`, `errtrace`).
 _ct_trap_action_of() {
     local _ct_line
-    _ct_line=$(builtin trap -p "$1")
+    _ct_line=$(\builtin trap -p "$1")
     [[ -n "$_ct_line" ]] || return 1
     # `trap -p` prints `trap -- 'action' NAME`, quoted for reuse as input.
     local -a _ct_words
@@ -2499,14 +3845,14 @@ _ct_print_script_trap() {
 # lines are cut from the two ends; the script's are printed in their place.
 _ct_print_all_traps() {
     local _ct_all _ct_line
-    _ct_all=$(builtin trap -p)
+    _ct_all=$(\builtin trap -p)
     if _ct_trap_is_recorders EXIT; then
-        _ct_line=$(builtin trap -p EXIT)
+        _ct_line=$(\builtin trap -p EXIT)
         _ct_all="${_ct_all#"$_ct_line"}"
         _ct_all="${_ct_all#$'\n'}"
         _ct_print_script_trap EXIT -p
     fi
-    _ct_line=$(builtin trap -p DEBUG ERR RETURN)
+    _ct_line=$(\builtin trap -p DEBUG ERR RETURN)
     if [[ -n "$_ct_line" && "$_ct_all" == *"$_ct_line" ]]; then
         _ct_all="${_ct_all%"$_ct_line"}"
         _ct_all="${_ct_all%$'\n'}"
@@ -2545,7 +3891,7 @@ _ct_builtin_trap() {
     builtin trap "$@" 2>/dev/null && return 0
     local _ct_rc=$? _ct_messages
     # shellcheck disable=SC2064 # the same arguments, for the message
-    _ct_messages=$(builtin trap "$@" 2>&1 >/dev/null)
+    _ct_messages=$(\builtin trap "$@" 2>&1 >/dev/null)
     _ct_print_builtin_messages "$_ct_messages" "${BASH_SOURCE[2]}: line ${BASH_LINENO[1]}: "
     return "$_ct_rc"
 }
@@ -2741,7 +4087,11 @@ _ct_exit_code=$?
 # the DEBUG trap for the EXIT trap's action with a call stack in which,
 # under the script's `set -u`, the trap fails on an unset `BASH_SOURCE`
 # element and ends the shell before the event is written.
-_ct_trap_is_recorders EXIT || _ct_emit_exit "$_ct_exit_code"
-_ct_stop_recording
+#
+# These lines are read after the script ran, so with its aliases: each
+# command word is quoted, as in the trap actions (see
+# `_ct_compose_trap_action`), so that no alias of the script's runs here.
+\_ct_trap_is_recorders EXIT || \_ct_emit_exit "$_ct_exit_code"
+\_ct_stop_recording
 
-exit "$_ct_exit_code"
+\exit "$_ct_exit_code"

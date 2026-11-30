@@ -876,10 +876,14 @@ chmod 644 "${OUT_DIR_T11S}/args.ct"
 # fails either (an event file on a full filesystem). The launcher always
 # hands it a fresh file from `mktemp`, so the recorder is run directly here,
 # with FD 3 on /dev/full, where every write fails with ENOSPC.
-# /dev/full is Linux-only; elsewhere this case is skipped by name.
+# /dev/full is Linux-only; elsewhere this case is skipped by name. As from
+# the launcher, the recorder is given a scratch directory, which this script
+# owns: the recorder makes none of its own.
 if [[ -c /dev/full ]]; then
   RUN_RC=0
-  bash "${REPO_ROOT}/bash-recorder/recorder.sh" "${ARGS_FIXTURE}" one \
+  mkdir -p "${WORK_DIR}/t11-scratch"
+  _CT_BASH_RECORDER_SCRATCH_DIR="${WORK_DIR}/t11-scratch" \
+    bash "${REPO_ROOT}/bash-recorder/recorder.sh" "${ARGS_FIXTURE}" one \
     3>/dev/full >"${WORK_DIR}/run.out" 2>"${WORK_DIR}/run.err" || RUN_RC=$?
   RUN_STDOUT="$(cat "${WORK_DIR}/run.out")"
   RUN_STDERR="$(cat "${WORK_DIR}/run.err")"
@@ -989,8 +993,11 @@ check_exit_action_fixtures() {
     "${shell}" -c 'set -o functrace -o errtrace; shopt -s extdebug; source "$1"' \
       bash "${fixture}" >/dev/null 2>&1 || native_rc=$?
     events="${WORK_DIR}/t13-${label}-${name}.events"
+    # The recorder's scratch directory, owned here as the launcher owns it.
+    mkdir -p "${WORK_DIR}/t13-scratch"
     rec_rc=0
-    "${shell}" "${REPO_ROOT}/bash-recorder/recorder.sh" "${fixture}" \
+    _CT_BASH_RECORDER_SCRATCH_DIR="${WORK_DIR}/t13-scratch" \
+      "${shell}" "${REPO_ROOT}/bash-recorder/recorder.sh" "${fixture}" \
       >/dev/null 2>&1 3>"${events}" || rec_rc=$?
     [[ "${rec_rc}" == "${native_rc}" ]] \
       || fail "T13 ${label} ${name}: the recorder exited ${rec_rc}, the script exits ${native_rc} without it"

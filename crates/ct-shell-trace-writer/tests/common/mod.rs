@@ -37,6 +37,10 @@ pub struct Shell {
     /// The launcher's environment variable that names the writer to run
     /// instead of looking it up (see `launcher_command`).
     pub writer_env: &'static str,
+    /// The environment variable by which the launcher hands the recorder
+    /// the scratch directory it owns, for a recorder that needs one (see
+    /// `run_recorder`); `None` for a recorder that needs none.
+    pub scratch_dir_env: Option<&'static str>,
 }
 
 pub const BASH: Shell = Shell {
@@ -46,6 +50,7 @@ pub const BASH: Shell = Shell {
     fixture_dir: "tests/fixtures/bash",
     fixture_ext: "sh",
     writer_env: "CODETRACER_BASH_RECORDER_TRACE_WRITER",
+    scratch_dir_env: Some("_CT_BASH_RECORDER_SCRATCH_DIR"),
 };
 
 pub const ZSH: Shell = Shell {
@@ -55,6 +60,7 @@ pub const ZSH: Shell = Shell {
     fixture_dir: "tests/fixtures/zsh",
     fixture_ext: "zsh",
     writer_env: "CODETRACER_ZSH_RECORDER_TRACE_WRITER",
+    scratch_dir_env: None,
 };
 
 pub fn repo_root() -> PathBuf {
@@ -90,17 +96,30 @@ pub fn run_recorder(shell: &Shell, script: &Path) -> RecorderRun {
     run_recorder_with_env(shell, script, &[])
 }
 
-/// `run_recorder` with the variables `env` added to the recorder's
-/// environment.
+/// `run_recorder`, with `env` added to the inherited environment.
+///
+/// The recorder is given what the launcher gives it. That includes, for a
+/// recorder that needs one (`Shell::scratch_dir_env`), a scratch directory
+/// that the harness owns and removes, as the launcher does: the recorder
+/// takes no directory of its own, because a script that `exec`s ends its shell before
+/// any cleanup of its could run. The directory is inside `dir`, so it goes
+/// when the `RecorderRun` is dropped. An entry of `env` for the same
+/// variable replaces it.
 pub fn run_recorder_with_env(shell: &Shell, script: &Path, env: &[(&str, &str)]) -> RecorderRun {
     let dir = TempDir::new().expect("failed to create temp dir");
     let events_file = dir.path().join("events.txt");
+    let mut command = Command::new("sh");
+    if let Some(var) = shell.scratch_dir_env {
+        let scratch = dir.path().join("scratch");
+        std::fs::create_dir(&scratch).expect("failed to create the scratch dir");
+        command.env(var, &scratch);
+    }
     // `sh -c` opens FD 3 on the event file and then execs the shell, so the
     // recorder sees the same descriptor layout the launcher gives it. The
     // recorder is run by its repository-relative path, from the repository
     // root: the launchers run it by an absolute path, so this covers the
     // other spelling the recorder must recognise as its own file.
-    let output = Command::new("sh")
+    let output = command
         .current_dir(repo_root())
         .args([
             "-c",
@@ -1133,6 +1152,19 @@ pub fn wire_errors(run: &RecorderRun) -> Vec<&String> {
     run.events
         .iter()
         .filter(|l| l.starts_with("ERROR "))
+        .collect()
+}
+
+/// The line of every `STEP` of a recorder run's raw event stream, in order.
+pub fn wire_step_lines(run: &RecorderRun) -> Vec<u64> {
+    run.events
+        .iter()
+        .filter(|e| e.starts_with("STEP "))
+        .map(|e| {
+            e.rsplit_once(" line=")
+                .and_then(|(_, line)| line.parse().ok())
+                .expect("STEP line")
+        })
         .collect()
 }
 
