@@ -1027,12 +1027,38 @@ fn test_bash_exit_action_exiting_from_a_function_sets_the_exit_code() {
 /// trap was entered with, as natively, and an `exit` that refuses its
 /// argument lets the action go on.
 ///
-/// Bash 4.0 instead exits at the `exit nonsense`, with 255 (see the
-/// fixture), and the recorder must pass that status through just the same.
+/// Only Bash 5.3 and later go on after the `exit nonsense`; older releases
+/// exit there (see the fixture), and the recorder must pass that status
+/// through just the same. [`plain_exit_status`] gives the status per release.
 #[test]
 fn test_bash_exit_action_plain_exit_keeps_the_trap_status() {
-    let status = if bash_version() == 400 { 255 } else { 5 };
+    let status = plain_exit_status(bash_version());
     common::check_exit_action_sets_exit_code(&common::BASH, "trap_exit_plain_exit", status, 7);
+}
+
+/// The status the fixture `trap_exit_plain_exit` exits with natively under
+/// the Bash release `version` (as [`bash_version`] gives it). An `exit`
+/// with a non-numeric argument in the EXIT action:
+///
+/// - Bash 5.3 and later: fails without exiting (in `exit_builtin`,
+///   `builtins/exit.def`, `get_exitstat` returns `EX_USAGE`, which is above
+///   `EX_SHERRBASE`, so the builtin returns), the action goes on, and its
+///   plain `exit` exits with the trap's status, 5. Measured with 5.3.3,
+///   5.3.9, 5.3.15 and 5.3.20.
+/// - Bash 4.1 to 5.2: exits there with 2. Measured with 4.4.23, 5.0.11,
+///   5.1.16, 5.2.15 and 5.2.37; 4.1 to 4.3 were not measured and are taken
+///   to match 4.4.
+/// - Bash 4.0 and earlier: exits there with 255. Measured with 3.2.0 and
+///   4.0.0.
+///
+/// Each was a nixpkgs build, run as [`common::native_output`] runs the
+/// fixture, on x86_64-linux.
+fn plain_exit_status(version: u32) -> i32 {
+    match version {
+        503.. => 5,
+        401..=502 => 2,
+        _ => 255,
+    }
 }
 
 /// Under `set -e`, a failing command of the EXIT action ends the shell with
