@@ -259,6 +259,16 @@ package codetracer_shell_recorders:
       "sed"
       "sort"
       "tr"
+      # ...and the ones the cross-repo gate's guard
+      # (``tests/verify-cross-repo-gate-rejects-skips.sh``) and the gate
+      # script it runs call besides those above.
+      "awk"
+      "cp"
+      "cut"
+      "date"
+      "du"
+      "env"
+      "tail"
 
   # The single shipping binary. ``name: "ct-shell-trace-writer"`` pins the
   # hyphenated on-disk artifact for the camelCase Nim identifier; the
@@ -428,6 +438,22 @@ package codetracer_shell_recorders:
       extraInputs = guardInputs & @["tests/test_zsh_recorder_cli.sh",
                                     ctPrintBinary])
 
+    # The cross-repo gate's guard runs ``scripts/run-cross-repo-tests.sh``
+    # against a stand-in cargo in a scratch workspace and asserts that a
+    # skipped, missing or uncompiled flow test fails the gate and that the
+    # gate's TEST-COUNTS line is right. It needs no cargo build, no sibling
+    # and no zsh, so it has no ``after``.
+    let crossRepoGateGuard = shRunner.shell(
+      command = "bash tests/verify-cross-repo-gate-rejects-skips.sh",
+      actionId = "codetracer-shell-recorders.verify-cross-repo-gate",
+      extraInputs = @["scripts/run-cross-repo-tests.sh",
+                      "tests/verify-cross-repo-gate-rejects-skips.sh"])
+    appendRegisteredActionToolIdentityRefs(crossRepoGateGuard.id, ["sh", "bash"])
+    when not defined(windows):
+      appendRegisteredActionToolIdentityRefs(crossRepoGateGuard.id,
+        ["awk", "cat", "chmod", "cp", "cut", "date", "dirname", "du", "env",
+         "grep", "mkdir", "mktemp", "rm", "sed", "tail", "tr"])
+
     # ---- Tools each edge runs -----------------------------------------
     #
     # Every cargo edge runs rustc and the C compiler, and the sibling
@@ -457,4 +483,5 @@ package codetracer_shell_recorders:
            "head", "ls", "mkdir", "mktemp", "rm", "sed", "sort", "tr"])
 
     discard collect("test", @[
-      testsRun.action, verifyCliGuard, bashCliGuard, zshCliGuard])
+      testsRun.action, verifyCliGuard, bashCliGuard, zshCliGuard,
+      crossRepoGateGuard])

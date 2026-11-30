@@ -12,6 +12,7 @@ test: build-ct-print
     cargo test
     just test-bash-4-0
     just verify-cli-convention
+    just verify-cross-repo-gate
     just test-bash-cli
     just test-zsh-cli
     just verify-ci-reaches-every-test-recipe
@@ -30,6 +31,13 @@ build-ct-print:
 # See tests/verify-cli-convention-no-silent-skip.sh for the assertion list.
 verify-cli-convention:
     bash tests/verify-cli-convention-no-silent-skip.sh
+
+# Verify the cross-repo gate (`just cross-test`) fails when codetracer's flow
+# tests skipped, ran no test or did not compile, gives cargo
+# CODETRACER_ALLOW_GRACEFUL_TEST_SKIPPING=false, and ends with a correct
+# TEST-COUNTS line. Needs no sibling and no build.
+verify-cross-repo-gate:
+    bash tests/verify-cross-repo-gate-rejects-skips.sh
 
 # The Bash recorder's cargo suite again, under Bash 4.0 (the spec's floor),
 # named by CT_TEST_BASH_4_0 from the Linux dev shell. Fails on Linux when
@@ -81,6 +89,7 @@ lint:
     just lint-rust
     just lint-nix
     just verify-cli-convention
+    just verify-cross-repo-gate
 
 # Run cross-repo integration tests against sibling codetracer repo
 cross-test *ARGS:
