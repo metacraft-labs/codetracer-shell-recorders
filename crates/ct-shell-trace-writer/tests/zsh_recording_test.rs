@@ -1363,6 +1363,296 @@ fn test_zsh_script_exit_trap_is_chained() {
     common::check_script_exit_trap(&common::ZSH);
 }
 
+// codetracer-pm issue
+// `2026-11-24-zsh-recorder-exit-event-keeps-the-old-code-when-the-scripts-exit-trap-calls-exit`:
+// the `EXIT` event carries the status the process exits with (spec
+// `Recording-Backends/Shell-Recorder.md`, "Script Exit"), also when the
+// script's own `EXIT` action changes it. Each fixture's native status is
+// checked first, so that it shows what it claims to.
+
+/// The issue's reproduction: the script runs off its end with status 0 and
+/// its EXIT action calls `exit 7`, so the process exits 7 and the `EXIT`
+/// event must say 7.
+#[test]
+fn test_zsh_exit_action_calling_exit_sets_the_exit_code() {
+    require_zsh!();
+    common::check_exit_action_sets_exit_code(&common::ZSH, "trap_exit_calls_exit", 7, 5);
+}
+
+/// The script exits from inside a function, and its EXIT action exits from
+/// inside a function of its own with an out-of-range status (303, so 47),
+/// after an `exit` in a subshell and in a command substitution of the
+/// action, which end only those. The action goes on after that function,
+/// as zsh runs it.
+#[test]
+fn test_zsh_exit_action_exiting_from_a_function_sets_the_exit_code() {
+    require_zsh!();
+    common::check_exit_action_sets_exit_code(
+        &common::ZSH,
+        "trap_exit_calls_exit_in_function",
+        47,
+        15,
+    );
+}
+
+/// An `exit` ends the action where it runs, through a loop and an `eval`,
+/// and the action's `trap` lists the action itself.
+#[test]
+fn test_zsh_exit_action_stops_at_its_exit() {
+    require_zsh!();
+    common::check_exit_action_sets_exit_code(&common::ZSH, "trap_exit_stops_after_exit", 6, 6);
+}
+
+/// `exit 1 2` is refused and the action goes on; `exit` without an argument
+/// exits with `$?`.
+#[test]
+fn test_zsh_exit_action_plain_exit_uses_the_last_status() {
+    require_zsh!();
+    common::check_exit_action_sets_exit_code(&common::ZSH, "trap_exit_plain_exit", 4, 6);
+}
+
+/// An argument that is not an arithmetic expression ends the action with
+/// status 0.
+#[test]
+fn test_zsh_exit_action_exit_with_a_bad_argument_exits_zero() {
+    require_zsh!();
+    common::check_exit_action_sets_exit_code(&common::ZSH, "trap_exit_bad_argument", 0, 6);
+}
+
+/// Under ERR_EXIT, the EXIT action of a script that a failing command ends
+/// calls `exit 9`.
+#[test]
+fn test_zsh_exit_action_after_errexit_calling_exit_sets_the_exit_code() {
+    require_zsh!();
+    common::check_exit_action_sets_exit_code(&common::ZSH, "trap_exit_errexit", 9, 7);
+}
+
+/// Under ERR_EXIT, a failing command of the EXIT action ends the shell with
+/// its own status.
+#[test]
+fn test_zsh_exit_action_failing_after_errexit_sets_the_exit_code() {
+    require_zsh!();
+    common::check_exit_action_sets_exit_code(
+        &common::ZSH,
+        "trap_exit_errexit_fails_in_action",
+        4,
+        6,
+    );
+}
+
+/// Under ERR_EXIT, an `exit` in a function the EXIT action calls sets the
+/// status, and the action goes on after it.
+#[test]
+fn test_zsh_exit_action_after_errexit_exiting_from_a_function_sets_the_exit_code() {
+    require_zsh!();
+    common::check_exit_action_sets_exit_code(&common::ZSH, "trap_exit_errexit_runs_off", 5, 9);
+}
+
+/// An EXIT action that turns ERR_EXIT on and fails ends the shell with the
+/// status it was exiting with, and the recording still ends with its
+/// `EXIT` event.
+#[test]
+fn test_zsh_exit_action_turning_errexit_on_keeps_the_exit_code() {
+    require_zsh!();
+    common::check_exit_action_sets_exit_code(&common::ZSH, "trap_exit_errexit_in_action", 2, 5);
+}
+
+/// After a ZERR trap, zsh runs the EXIT trap too early when a DEBUG trap is
+/// set, as the recorder's is: the script's EXIT action still runs at the
+/// exit, with the exit status.
+#[test]
+fn test_zsh_exit_action_after_a_zerr_runs_at_the_exit() {
+    require_zsh!();
+    common::check_exit_action_sets_exit_code(&common::ZSH, "trap_exit_after_zerr", 3, 9);
+}
+
+/// Under NO_UNSET, the recorder's own code around the EXIT action keeps
+/// working and the action's `exit 4` sets the status.
+#[test]
+fn test_zsh_exit_action_under_nounset_sets_the_exit_code() {
+    require_zsh!();
+    common::check_exit_action_sets_exit_code(&common::ZSH, "trap_exit_nounset", 4, 7);
+}
+
+/// Under NO_UNSET, an unset parameter in the EXIT action ends it with zsh's
+/// own message, naming the script's file and line.
+#[test]
+fn test_zsh_exit_action_unset_parameter_reports_as_natively() {
+    require_zsh!();
+    common::check_exit_action_sets_exit_code(&common::ZSH, "trap_exit_nounset_error", 3, 7);
+}
+
+/// The EXIT action runs before a `zshexit` function and the hooks of
+/// `zshexit_functions`, as zsh runs them.
+#[test]
+fn test_zsh_exit_action_runs_before_the_zshexit_hooks() {
+    require_zsh!();
+    common::check_exit_action_sets_exit_code(&common::ZSH, "trap_exit_zshexit_order", 3, 8);
+}
+
+/// Under ERR_EXIT, an EXIT action that calls `exit` in its own list runs
+/// the hooks of `zshexit_functions`, with that `exit`'s status.
+#[test]
+fn test_zsh_exit_action_after_errexit_runs_the_hooks() {
+    require_zsh!();
+    common::check_exit_action_sets_exit_code(&common::ZSH, "trap_exit_errexit_hooks", 16, 8);
+}
+
+/// `trap` in the EXIT action lists the EXIT trap the action set.
+#[test]
+fn test_zsh_exit_action_lists_the_trap_it_sets() {
+    require_zsh!();
+    common::check_exit_action_sets_exit_code(&common::ZSH, "trap_exit_listing_in_action", 0, 5);
+}
+
+/// `$LINENO` in the EXIT action, and zsh's messages there, name the line
+/// the exit began at.
+#[test]
+fn test_zsh_exit_action_lineno_is_the_line_of_the_exit() {
+    require_zsh!();
+    common::check_exit_action_sets_exit_code(&common::ZSH, "trap_exit_lineno", 5, 8);
+}
+
+/// An `exit` in an `always` block's try list in the EXIT action: the
+/// `always` block runs, the code after it does not.
+#[test]
+fn test_zsh_exit_action_runs_the_always_block_after_exit() {
+    require_zsh!();
+    common::check_exit_action_sets_exit_code(&common::ZSH, "trap_exit_always", 6, 5);
+}
+
+/// The same in a function the EXIT action calls.
+#[test]
+fn test_zsh_exit_action_runs_the_always_block_after_exit_in_a_function() {
+    require_zsh!();
+    common::check_exit_action_sets_exit_code(&common::ZSH, "trap_exit_always_in_function", 4, 9);
+}
+
+/// A `zshexit` the EXIT action defines runs after the action.
+#[test]
+fn test_zsh_exit_action_defining_zshexit_runs_it() {
+    require_zsh!();
+    common::check_exit_action_sets_exit_code(&common::ZSH, "trap_exit_zshexit_defined_in_action", 5, 4);
+}
+
+/// A script without a `zshexit` sees none, also after zsh ran the EXIT trap
+/// too early.
+#[test]
+fn test_zsh_exit_action_leaves_no_zshexit_of_the_recorder_visible() {
+    require_zsh!();
+    common::check_exit_action_sets_exit_code(&common::ZSH, "trap_exit_zshexit_hidden", 0, 9);
+}
+
+/// An `exit` in the script's `zshexit` sets the status the EXIT event says.
+#[test]
+fn test_zsh_exit_action_zshexit_calling_exit_sets_the_exit_code() {
+    require_zsh!();
+    common::check_exit_action_sets_exit_code(&common::ZSH, "trap_exit_zshexit_calls_exit", 9, 6);
+}
+
+/// An EXIT action that calls `zshexit` itself does not end the recording
+/// early.
+#[test]
+fn test_zsh_exit_action_calling_zshexit_keeps_the_exit_code() {
+    require_zsh!();
+    common::check_exit_action_sets_exit_code(&common::ZSH, "trap_exit_action_calls_zshexit", 15, 5);
+}
+
+/// The hooks that run are those the EXIT action leaves in
+/// `zshexit_functions`.
+#[test]
+fn test_zsh_exit_action_changing_the_hooks_runs_the_new_ones() {
+    require_zsh!();
+    common::check_exit_action_sets_exit_code(&common::ZSH, "trap_exit_hooks_changed_in_action", 6, 8);
+}
+
+/// An `exit` in a hook of `zshexit_functions` ends that hook only.
+#[test]
+fn test_zsh_exit_action_exit_in_a_hook_lets_the_next_hooks_run() {
+    require_zsh!();
+    common::check_exit_action_sets_exit_code(&common::ZSH, "trap_exit_hook_calls_exit", 9, 8);
+}
+
+/// An `exit` in an `always` block of the EXIT action ends that block.
+#[test]
+fn test_zsh_exit_action_exit_in_an_always_block_ends_it() {
+    require_zsh!();
+    common::check_exit_action_sets_exit_code(&common::ZSH, "trap_exit_exit_in_always", 6, 5);
+}
+
+/// `${name?message}` on an unset name in the EXIT action ends the shell with
+/// status 1, and no hook runs after it.
+#[test]
+fn test_zsh_exit_action_unset_parameter_error_exits_one() {
+    require_zsh!();
+    common::check_exit_action_sets_exit_code(&common::ZSH, "trap_exit_unset_parameter_error", 1, 7);
+}
+
+/// The same inside the try list of an `always` block of the action.
+#[test]
+fn test_zsh_exit_action_unset_parameter_error_in_an_always_block_exits_one() {
+    require_zsh!();
+    common::check_exit_action_sets_exit_code(
+        &common::ZSH,
+        "trap_exit_unset_parameter_error_in_always",
+        1,
+        5,
+    );
+}
+
+/// An error that does not end the shell ends the action and keeps the
+/// status; the hooks run with `$?` at 1.
+#[test]
+fn test_zsh_exit_action_other_error_keeps_the_exit_code() {
+    require_zsh!();
+    common::check_exit_action_sets_exit_code(&common::ZSH, "trap_exit_other_error", 2, 7);
+}
+
+/// Under KSH_ARRAYS, an `exit` in a function the EXIT action calls sets
+/// the status, and the recording is complete.
+#[test]
+fn test_zsh_exit_action_under_ksharrays_sets_the_exit_code() {
+    require_zsh!();
+    common::check_exit_action_sets_exit_code(&common::ZSH, "trap_exit_ksharrays", 6, 8);
+}
+
+/// Under KSH_ARRAYS, the script's own ZERR, DEBUG and function EXIT traps,
+/// `trap` and `trap -` behave natively.
+#[test]
+fn test_zsh_script_traps_under_ksharrays_behave_natively() {
+    require_zsh!();
+    common::check_exit_action_sets_exit_code(&common::ZSH, "trap_exit_ksharrays_script_traps", 0, 18);
+}
+
+/// `%x` and `%N` in the EXIT action name the script's file, as in the trap.
+#[test]
+fn test_zsh_exit_action_prompt_file_is_the_scripts() {
+    require_zsh!();
+    common::check_exit_action_sets_exit_code(&common::ZSH, "trap_exit_prompt_file", 0, 5);
+}
+
+/// The same for a script that runs off its end.
+#[test]
+fn test_zsh_exit_action_prompt_file_is_the_scripts_after_running_off_its_end() {
+    require_zsh!();
+    common::check_exit_action_sets_exit_code(&common::ZSH, "trap_exit_prompt_file_runoff", 0, 5);
+}
+
+/// No function named after the script is defined while the script runs,
+/// also after zsh ran the EXIT trap too early.
+#[test]
+fn test_zsh_exit_action_defines_no_function_mid_script() {
+    require_zsh!();
+    common::check_exit_action_sets_exit_code(&common::ZSH, "trap_exit_no_function_mid_script", 0, 15);
+}
+
+/// A TRAPEXIT function is the shell's EXIT action as well.
+#[test]
+fn test_zsh_exit_action_function_form_calling_exit_sets_the_exit_code() {
+    require_zsh!();
+    common::check_exit_action_sets_exit_code(&common::ZSH, "trap_exit_function_form", 6, 8);
+}
+
 /// `setopt localtraps` in a function when the script has no `DEBUG` or
 /// `ZERR` trap outside it: the function's traps are restored away when it
 /// returns (the script's handlers do not run for the commands after it),

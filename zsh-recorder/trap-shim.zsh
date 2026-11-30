@@ -20,9 +20,15 @@
 # See: https://zsh.sourceforge.io/Doc/Release/Shell-Builtin-Commands.html#index-trap
 
 [[ "$1" == --ct-trap ]] && shift
+# The first subscript of an array in the script's options: KSH_ARRAYS
+# makes it 0. The recorder's functions run in their own options; this file
+# runs in the script's.
+# See: https://zsh.sourceforge.io/Doc/Release/Options.html#index-KSHARRAYS
+_ct_shim_b=1
+[[ -o ksharrays ]] && _ct_shim_b=0
 # Where the script called `trap` ("<function or file>:<line>"), for the
 # builtin's error messages (`_ct_trap_report_error`).
-_ct_shim_caller="${functrace[1]}"
+_ct_shim_caller="${functrace[_ct_shim_b]}"
 _ct_trap_plan "$@"
 _ct_shim_rc=0
 case "$_ct_trap_mode" in
@@ -40,8 +46,8 @@ case "$_ct_trap_mode" in
         ;;
     apply)
         # Each operation is its argument count followed by its arguments.
-        _ct_shim_i=1
-        while (( _ct_shim_i <= ${#_ct_trap_ops} )); do
+        _ct_shim_i=$_ct_shim_b
+        while (( _ct_shim_i < ${#_ct_trap_ops[@]} + _ct_shim_b )); do
             _ct_shim_n=${_ct_trap_ops[_ct_shim_i]}
             builtin trap "${(@)_ct_trap_ops[_ct_shim_i+1,_ct_shim_i+_ct_shim_n]}" 2>/dev/null ||
                 _ct_trap_report_error "$_ct_shim_caller" "${(@)_ct_trap_ops[_ct_shim_i+1,_ct_shim_i+_ct_shim_n]}" ||

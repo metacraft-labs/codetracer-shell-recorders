@@ -547,5 +547,45 @@ fi
 chmod 755 "${OUT_DIR_T11S}"
 chmod 644 "${OUT_DIR_T11S}/args.ct"
 
+# ---------------------------------------------------------------------------
+# T12. The EXIT event carries the status the process exits with, also when
+# the script's EXIT action changes it with `exit` (codetracer-pm issue
+# `2026-11-24-zsh-recorder-exit-event-keeps-the-old-code-when-the-scripts-exit-trap-calls-exit.md`;
+# spec `Recording-Backends/Shell-Recorder.md`, "Script Exit"). Each
+# `trap_exit_*` fixture is compared with its own run without the recorder,
+# as `zsh <file>` (the recorder's shell runs a script file too; `zsh -c`
+# differs in the line and `$0` a script that runs off its end has): the
+# recorder must exit with that status, print the same standard output and
+# error (the script's path, which the recorder gives zsh in absolute form,
+# normalised), and end its event stream with exactly one
+# `EXIT code=<that status>`. The cargo tests check the rest of the
+# recording.
+# ---------------------------------------------------------------------------
+FIXTURES_ZSH="${REPO_ROOT}/tests/fixtures/zsh"
+for fixture in "${FIXTURES_ZSH}"/trap_exit_*.zsh; do
+  name="$(basename "${fixture}" .zsh)"
+  native_rc=0
+  (cd "${FIXTURES_ZSH}" && zsh "${name}.zsh") \
+    >"${WORK_DIR}/t12-${name}.native.out" 2>"${WORK_DIR}/t12-${name}.native.err" || native_rc=$?
+  events="${WORK_DIR}/t12-${name}.events"
+  rec_rc=0
+  (cd "${FIXTURES_ZSH}" && zsh "${REPO_ROOT}/zsh-recorder/recorder.zsh" "${name}.zsh") \
+    >"${WORK_DIR}/t12-${name}.rec.out" 2>"${WORK_DIR}/t12-${name}.rec.err" 3>"${events}" || rec_rc=$?
+  [[ "${rec_rc}" == "${native_rc}" ]] \
+    || fail "T12 ${name}: the recorder exited ${rec_rc}, the script exits ${native_rc} without it"
+  cmp -s "${WORK_DIR}/t12-${name}.native.out" "${WORK_DIR}/t12-${name}.rec.out" \
+    || fail "T12 ${name}: standard output differs from the run without the recorder: $(diff "${WORK_DIR}/t12-${name}.native.out" "${WORK_DIR}/t12-${name}.rec.out" | head -n 10)"
+  native_err="$(cat "${WORK_DIR}/t12-${name}.native.err")"
+  rec_err="$(cat "${WORK_DIR}/t12-${name}.rec.err")"
+  rec_err="${rec_err//"${fixture}"/"${name}.zsh"}"
+  [[ "${rec_err}" == "${native_err}" ]] \
+    || fail "T12 ${name}: standard error differs from the run without the recorder: native '${native_err}', recorded '${rec_err}'"
+  exits="$(grep -c '^EXIT ' "${events}" || true)"
+  last="$(tail -n 1 "${events}")"
+  [[ "${exits}" == 1 && "${last}" == "EXIT code=${native_rc}" ]] \
+    || fail "T12 ${name}: expected one EXIT event, code=${native_rc}, last; got ${exits}, last event '${last}'"
+  pass "T12 ${name}: exit ${native_rc}, EXIT code=${native_rc}"
+done
+
 echo ""
 echo "test_zsh_recorder_cli: ${PASS_COUNT} assertions passed"

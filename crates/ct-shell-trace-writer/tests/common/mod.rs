@@ -1051,6 +1051,25 @@ pub fn native_output(shell: &Shell, stem: &str) -> Output {
         .expect("failed to run the fixture natively")
 }
 
+/// The native run `check_exit_action_sets_exit_code` compares with. Bash:
+/// `native_output`. Zsh: the fixture run as a script file (`zsh <file>`),
+/// as the recorder's own shell runs one. What a zsh script's exit shows
+/// differs between that and `zsh -c 'source <file>'`: the `$?` the
+/// zshexit hooks see (the status the EXIT trap was entered with, or, after
+/// `-c`, the status an `exit` in the trap set) and the line and `$0` after
+/// the script ran off its end.
+pub fn native_exit_output(shell: &Shell, stem: &str) -> Output {
+    if shell.interpreter != "zsh" {
+        return native_output(shell, stem);
+    }
+    let fixture = shell.fixture(stem);
+    Command::new(shell.interpreter)
+        .current_dir(repo_root())
+        .arg(fixture.to_str().unwrap())
+        .output()
+        .expect("failed to run the fixture natively")
+}
+
 /// The text of every `Error` IO event of the trace in `out_dir`, in order.
 /// The reader gives an event as `{"kind": "Error", "data": [bytes...]}`,
 /// the text as its UTF-8 bytes.
@@ -1278,8 +1297,9 @@ pub fn check_script_exit_trap(shell: &Shell) {
     record_like_native(shell, "trap_exit");
 }
 
-/// codetracer-pm issue
-/// `2026-11-16-bash-recorder-exit-event-keeps-the-old-code-when-the-scripts-exit-trap-calls-exit`:
+/// codetracer-pm issues
+/// `2026-11-16-bash-recorder-exit-event-keeps-the-old-code-when-the-scripts-exit-trap-calls-exit`
+/// and `2026-11-24-zsh-recorder-exit-event-keeps-the-old-code-when-the-scripts-exit-trap-calls-exit`:
 /// the `EXIT` event carries the status the process exits with (spec
 /// `Recording-Backends/Shell-Recorder.md`, "Script Exit"), also when the
 /// script's own `EXIT` action changes it. For the fixture `stem`, whose
@@ -1296,7 +1316,7 @@ pub fn check_script_exit_trap(shell: &Shell) {
 ///   action is not recorded, so the last step is at `exit_line`, the line
 ///   of the command that started the exit (`assert_launcher_records`).
 pub fn check_exit_action_sets_exit_code(shell: &Shell, stem: &str, status: i32, exit_line: u64) {
-    let native = native_output(shell, stem);
+    let native = native_exit_output(shell, stem);
     assert_eq!(
         native.status.code(),
         Some(status),
@@ -1313,7 +1333,30 @@ pub fn check_exit_action_sets_exit_code(shell: &Shell, stem: &str, status: i32, 
         shell.interpreter,
         String::from_utf8_lossy(&output.stderr)
     );
+    // Its messages too (the shell's own, for the script's commands), with
+    // the one thing that must differ normalised: the path the script is
+    // named by.
+    assert_eq!(
+        normalize_fixture_path(&output.stderr, &shell.fixture(stem)),
+        normalize_fixture_path(&native.stderr, &shell.fixture(stem)),
+        "{} {stem}: the recorded script must report on standard error what it reports without the recorder",
+        shell.interpreter
+    );
     assert_launcher_records(shell, stem, status, exit_line);
+}
+
+/// `bytes` as text, with every spelling of the path of `fixture` (as
+/// given, and resolved) replaced by `<fixture>`.
+fn normalize_fixture_path(bytes: &[u8], fixture: &Path) -> String {
+    let mut text = String::from_utf8_lossy(bytes).into_owned();
+    let mut spellings = vec![fixture.to_string_lossy().into_owned()];
+    if let Ok(resolved) = fixture.canonicalize() {
+        spellings.push(resolved.to_string_lossy().into_owned());
+    }
+    for spelling in spellings {
+        text = text.replace(&spelling, "<fixture>");
+    }
+    text
 }
 
 /// codetracer-pm issue
