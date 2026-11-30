@@ -381,8 +381,11 @@ package codetracer_shell_recorders:
     # guard so the engine invalidates and re-runs each independently.
     #
     # Each guard internally runs ``cargo build --quiet`` to ensure the
-    # writer binary exists, then drives the launchers + writer through
-    # their user-visible CLI (``--help`` / ``--version`` / ``--format``
+    # writer binary exists and takes its path from cargo's build report
+    # (the bash and zsh guards name it to the launchers through
+    # ``CODETRACER_<SHELL>_RECORDER_TRACE_WRITER``, so they never record
+    # with the release binary below), then drives the launchers + writer
+    # through their user-visible CLI (``--help`` / ``--version`` / ``--format``
     # rejection / env-var fallbacks / ``ct print`` round-trip). The
     # inputs therefore cover the launcher dirs, the crate sources, the
     # ``VERSION`` file (the launchers' ``--version`` single source of
@@ -430,10 +433,10 @@ package codetracer_shell_recorders:
     # Every cargo edge runs rustc and the C compiler, and the sibling
     # ``codetracer_trace_writer_nim`` build script runs nim, nimble (which
     # may fetch with git), capnp and zstd. The test run spawns bash and zsh
-    # through the launchers, and the recording tests run ``cargo build``
-    # themselves. Each guard runs ``cargo build --quiet`` and drives the
-    # launchers through sh, bash and zsh, with jq and the POSIX utilities
-    # the scripts call.
+    # through the launchers, which record with the writer ``cargo test``
+    # built (the tests name it to them). Each guard runs
+    # ``cargo build --quiet`` and drives the launchers through sh, bash and
+    # zsh, with jq and the POSIX utilities the scripts call.
     let cargoEdges = @[traceWriterBuild, testsBuild.action, testsRun.action,
                        verifyCliGuard, bashCliGuard, zshCliGuard]
     for action in cargoEdges:

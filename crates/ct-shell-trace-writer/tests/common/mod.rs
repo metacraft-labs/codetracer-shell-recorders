@@ -34,6 +34,9 @@ pub struct Shell {
     pub launcher: &'static str,
     pub fixture_dir: &'static str,
     pub fixture_ext: &'static str,
+    /// The launcher's environment variable that names the writer to run
+    /// instead of looking it up (see `launcher_command`).
+    pub writer_env: &'static str,
 }
 
 pub const BASH: Shell = Shell {
@@ -42,6 +45,7 @@ pub const BASH: Shell = Shell {
     launcher: "bash-recorder/launcher.sh",
     fixture_dir: "tests/fixtures/bash",
     fixture_ext: "sh",
+    writer_env: "CODETRACER_BASH_RECORDER_TRACE_WRITER",
 };
 
 pub const ZSH: Shell = Shell {
@@ -50,9 +54,10 @@ pub const ZSH: Shell = Shell {
     launcher: "zsh-recorder/launcher.zsh",
     fixture_dir: "tests/fixtures/zsh",
     fixture_ext: "zsh",
+    writer_env: "CODETRACER_ZSH_RECORDER_TRACE_WRITER",
 };
 
-fn repo_root() -> PathBuf {
+pub fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .unwrap() // crates/
@@ -188,7 +193,7 @@ pub fn assert_last_step_line(shell: &Shell, stem: &str, run: &RecorderRun, line:
 pub fn write_trace(events_file: &Path, program: &Path) -> (TempDir, String) {
     let out = TempDir::new().expect("failed to create temp dir");
     let input = std::fs::File::open(events_file).expect("failed to open the event file");
-    let output: Output = Command::new(env!("CARGO_BIN_EXE_ct-shell-trace-writer"))
+    let output: Output = Command::new(built_writer())
         .args([
             "--out-dir",
             out.path().to_str().unwrap(),
@@ -203,22 +208,70 @@ pub fn write_trace(events_file: &Path, program: &Path) -> (TempDir, String) {
     (out, stderr)
 }
 
+/// The `ct-shell-trace-writer` cargo built for this test run, from the
+/// sources under test.
+pub fn built_writer() -> &'static Path {
+    Path::new(env!("CARGO_BIN_EXE_ct-shell-trace-writer"))
+}
+
+/// A command that runs `shell`'s launcher with the writer cargo built for
+/// this test run, and names that writer on the test's output.
+///
+/// The launcher is told the writer through `shell.writer_env` rather than
+/// left to find one. Its lookup prefers a writer on `PATH`, then a release
+/// build to a debug one, so a test that only rebuilt the debug profile
+/// would otherwise record with whatever release binary an earlier
+/// `just build` left in the tree (codetracer-pm issue
+/// `2026-11-15-shell-recorder-tests-run-a-leftover-release-writer-instead-of-the-one-they-just-built`).
+/// Every test that records through a launcher starts it here.
+pub fn launcher_command(shell: &Shell) -> Command {
+    let writer = built_writer();
+    eprintln!(
+        "{} launcher records with the ct-shell-trace-writer at {}",
+        shell.interpreter,
+        writer.display()
+    );
+    let mut command = Command::new(shell.interpreter);
+    command
+        .arg(launcher_root().join(shell.launcher))
+        .env(shell.writer_env, writer);
+    command
+}
+
+/// The environment variable that names another directory to take the
+/// launcher scripts from, in place of this checkout.
+///
+/// Only `leftover_writer_test.rs` sets it, in the child test it starts: it
+/// copies the launchers into a scratch tree whose `target/release` holds a
+/// stand-in writer, so that it can show the recording tests are not fooled
+/// by one, without putting a stand-in in this checkout's own `target/`.
+pub const LAUNCHER_ROOT_ENV: &str = "CT_TEST_LAUNCHER_ROOT";
+
+/// The directory holding `bash-recorder/` and `zsh-recorder/`: this
+/// checkout, unless `LAUNCHER_ROOT_ENV` names another.
+fn launcher_root() -> PathBuf {
+    match std::env::var_os(LAUNCHER_ROOT_ENV) {
+        Some(root) if !root.is_empty() => PathBuf::from(root),
+        _ => repo_root(),
+    }
+}
+
 /// Run the launcher on `script` and return its output directory and output.
 pub fn run_launcher(shell: &Shell, script: &Path) -> (TempDir, Output) {
     run_launcher_with_env(shell, script, &[])
 }
 
 /// Run the launcher on `script` with `env` added to the inherited
-/// environment, and return its output directory and output.
+/// environment, and return its output directory and output. The launcher
+/// records with the writer built for this test run (`launcher_command`).
 pub fn run_launcher_with_env(
     shell: &Shell,
     script: &Path,
     env: &[(&str, &str)],
 ) -> (TempDir, Output) {
     let out = TempDir::new().expect("failed to create temp dir");
-    let output = Command::new(shell.interpreter)
+    let output = launcher_command(shell)
         .args([
-            repo_root().join(shell.launcher).to_str().unwrap(),
             "--out-dir",
             out.path().to_str().unwrap(),
             script.to_str().unwrap(),
@@ -316,7 +369,7 @@ pub const STRING_VALUES: &[(&str, &str)] = &[
 /// built, and return the variables of its last step, after checking that
 /// the script itself saw the values.
 pub fn record_string_values(shell: &Shell) -> Vec<(String, ValueRecord)> {
-    let (out, output) = run_launcher_with_built_writer(shell, &shell.fixture("string_values"));
+    let (out, output) = run_launcher(shell, &shell.fixture("string_values"));
     assert!(
         output.status.success(),
         "{} string_values: the launcher failed: {}",
@@ -491,32 +544,6 @@ pub fn check_exit_codes(shell: &Shell) {
     );
 }
 
-/// Run the launcher on `script` with the directory of the
-/// `ct-shell-trace-writer` that cargo built for this test run first on
-/// `PATH`, and return its output directory and output.
-///
-/// The launchers look for the writer on `PATH` before any `target/`
-/// directory, and among those they prefer `target/release` to
-/// `target/debug`. A test that only rebuilt the debug profile would
-/// otherwise record with whatever release binary is left in the tree
-/// (codetracer-pm issue
-/// `2026-11-15-shell-recorder-tests-run-a-leftover-release-writer-instead-of-the-one-they-just-built`).
-pub fn run_launcher_with_built_writer(shell: &Shell, script: &Path) -> (TempDir, Output) {
-    let writer_dir = Path::new(env!("CARGO_BIN_EXE_ct-shell-trace-writer"))
-        .parent()
-        .expect("the writer binary has a parent directory")
-        .to_path_buf();
-    let inherited = std::env::var_os("PATH").unwrap_or_default();
-    let path =
-        std::env::join_paths(std::iter::once(writer_dir).chain(std::env::split_paths(&inherited)))
-            .expect("PATH entries must be joinable");
-    run_launcher_with_env(
-        shell,
-        script,
-        &[("PATH", path.to_str().expect("UTF-8 PATH"))],
-    )
-}
-
 /// Record the fixture `stem` through the launcher and assert the complete
 /// recording a launcher promises, whatever status the script ends with:
 ///
@@ -532,7 +559,7 @@ pub fn run_launcher_with_built_writer(shell: &Shell, script: &Path) -> (TempDir,
 pub fn assert_launcher_records(shell: &Shell, stem: &str, status: i32, exit_line: u64) {
     let fixture = shell.fixture(stem);
     let file_name = fixture.file_name().unwrap().to_str().unwrap().to_string();
-    let (out, output) = run_launcher_with_built_writer(shell, &fixture);
+    let (out, output) = run_launcher(shell, &fixture);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(
         output.status.code(),
@@ -706,7 +733,7 @@ pub fn last_step_depth(out_dir: &Path) -> u64 {
 /// Record `stem` through the launcher, assert it succeeded and that its
 /// output contains `expect_stdout`, and return the output directory.
 pub fn record_ok(shell: &Shell, stem: &str, expect_stdout: &str) -> TempDir {
-    let (out, output) = run_launcher_with_built_writer(shell, &shell.fixture(stem));
+    let (out, output) = run_launcher(shell, &shell.fixture(stem));
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
@@ -1122,7 +1149,7 @@ pub fn error_step_lines(run: &RecorderRun) -> Vec<u64> {
 /// the writer saw a complete stream, and return the output directory.
 pub fn record_like_native(shell: &Shell, stem: &str) -> TempDir {
     let native = native_stdout(shell, stem);
-    let (out, output) = run_launcher_with_built_writer(shell, &shell.fixture(stem));
+    let (out, output) = run_launcher(shell, &shell.fixture(stem));
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
@@ -1252,8 +1279,7 @@ pub fn check_script_trap_listing(shell: &Shell) {
 /// complete: the recorder warns on standard error and records an `Error`
 /// event saying so. The script itself is unaffected.
 pub fn check_replaced_trap_is_reported(shell: &Shell) {
-    let (out, output) =
-        run_launcher_with_built_writer(shell, &shell.fixture("trap_builtin_replaced"));
+    let (out, output) = run_launcher(shell, &shell.fixture("trap_builtin_replaced"));
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
@@ -1325,7 +1351,7 @@ pub fn check_exit_action_sets_exit_code(shell: &Shell, stem: &str, status: i32, 
         String::from_utf8_lossy(&native.stderr)
     );
     assert_recorder_exit(shell, stem, status);
-    let (_out, output) = run_launcher_with_built_writer(shell, &shell.fixture(stem));
+    let (_out, output) = run_launcher(shell, &shell.fixture(stem));
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&native.stdout),
@@ -1529,7 +1555,7 @@ pub fn assert_records_exact_paths(
         "main must be the first source"
     );
     let main_str = path_str(main);
-    let (out, output) = run_launcher_with_built_writer(shell, main);
+    let (out, output) = run_launcher(shell, main);
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
@@ -1985,7 +2011,7 @@ pub const DEFECT_BACKGROUND_JOBS_SHARE_A_FRAME: &str =
 fn check_two_calls_keep_their_frames(shell: &Shell, body: &str, failure: &str) {
     let dir = TempDir::new().expect("failed to create temp dir");
     let script = write_two_function_script(dir.path(), body);
-    let (out, output) = run_launcher_with_built_writer(shell, &script);
+    let (out, output) = run_launcher(shell, &script);
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     // Fixture: the launcher recorded, both functions ran, and the writer saw

@@ -38,15 +38,6 @@ macro_rules! require_zsh {
     };
 }
 
-fn launcher_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap() // crates/
-        .parent()
-        .unwrap() // repo root
-        .join("zsh-recorder/launcher.zsh")
-}
-
 fn fixture_path(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -57,33 +48,12 @@ fn fixture_path(name: &str) -> PathBuf {
         .join(name)
 }
 
-fn build_trace_writer() -> PathBuf {
-    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .to_path_buf();
-
-    let build_status = Command::new("cargo")
-        .args(["build"])
-        .current_dir(&repo_root)
-        .status()
-        .expect("Failed to build");
-    assert!(build_status.success(), "cargo build failed");
-
-    repo_root
-}
-
 /// Run the zsh recorder on a fixture and return (output_dir, stdout, stderr).
 fn record_fixture(fixture: &str) -> (TempDir, String, String) {
-    build_trace_writer();
-
     let output_dir = TempDir::new().expect("Failed to create temp dir");
 
-    let output = Command::new("zsh")
+    let output = common::launcher_command(&common::ZSH)
         .args([
-            launcher_path().to_str().unwrap(),
             "--out-dir",
             output_dir.path().to_str().unwrap(),
             fixture_path(fixture).to_str().unwrap(),
@@ -313,7 +283,6 @@ fn record_last_step_vars(
     shell: &common::Shell,
     script: &std::path::Path,
 ) -> Vec<(String, ValueRecord)> {
-    build_trace_writer();
     let home = TempDir::new().expect("failed to create temp dir");
     let (out, output) = common::run_launcher_with_env(shell, script, &inherited_env(&home));
     assert!(
@@ -542,7 +511,6 @@ fn test_zsh_output_capture() {
 #[test]
 fn test_zsh_exit_code() {
     require_zsh!();
-    build_trace_writer();
     // The script's exit code reaches the event stream and the trace however
     // the script ends: off its last line, with `exit 0`, `exit 3`, or `exit`
     // inside a function. See `common::check_exit_codes` for the claims.
@@ -727,24 +695,12 @@ fn cross_shell_fixture_path(name: &str) -> PathBuf {
         .join(name)
 }
 
-fn bash_launcher_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .join("bash-recorder/launcher.sh")
-}
-
 /// Run the bash recorder on a cross-shell fixture and return (output_dir, stdout, stderr).
 fn record_bash_fixture(fixture: &str) -> (TempDir, String, String) {
-    build_trace_writer();
-
     let output_dir = TempDir::new().expect("Failed to create temp dir");
 
-    let output = Command::new("bash")
+    let output = common::launcher_command(&common::BASH)
         .args([
-            bash_launcher_path().to_str().unwrap(),
             "--out-dir",
             output_dir.path().to_str().unwrap(),
             cross_shell_fixture_path(fixture).to_str().unwrap(),
@@ -767,13 +723,10 @@ fn record_bash_fixture(fixture: &str) -> (TempDir, String, String) {
 
 /// Run the zsh recorder on a cross-shell fixture and return (output_dir, stdout, stderr).
 fn record_zsh_cross_fixture(fixture: &str) -> (TempDir, String, String) {
-    build_trace_writer();
-
     let output_dir = TempDir::new().expect("Failed to create temp dir");
 
-    let output = Command::new("zsh")
+    let output = common::launcher_command(&common::ZSH)
         .args([
-            launcher_path().to_str().unwrap(),
             "--out-dir",
             output_dir.path().to_str().unwrap(),
             cross_shell_fixture_path(fixture).to_str().unwrap(),
@@ -1532,7 +1485,12 @@ fn test_zsh_exit_action_runs_the_always_block_after_exit_in_a_function() {
 #[test]
 fn test_zsh_exit_action_defining_zshexit_runs_it() {
     require_zsh!();
-    common::check_exit_action_sets_exit_code(&common::ZSH, "trap_exit_zshexit_defined_in_action", 5, 4);
+    common::check_exit_action_sets_exit_code(
+        &common::ZSH,
+        "trap_exit_zshexit_defined_in_action",
+        5,
+        4,
+    );
 }
 
 /// A script without a `zshexit` sees none, also after zsh ran the EXIT trap
@@ -1563,7 +1521,12 @@ fn test_zsh_exit_action_calling_zshexit_keeps_the_exit_code() {
 #[test]
 fn test_zsh_exit_action_changing_the_hooks_runs_the_new_ones() {
     require_zsh!();
-    common::check_exit_action_sets_exit_code(&common::ZSH, "trap_exit_hooks_changed_in_action", 6, 8);
+    common::check_exit_action_sets_exit_code(
+        &common::ZSH,
+        "trap_exit_hooks_changed_in_action",
+        6,
+        8,
+    );
 }
 
 /// An `exit` in a hook of `zshexit_functions` ends that hook only.
@@ -1621,7 +1584,12 @@ fn test_zsh_exit_action_under_ksharrays_sets_the_exit_code() {
 #[test]
 fn test_zsh_script_traps_under_ksharrays_behave_natively() {
     require_zsh!();
-    common::check_exit_action_sets_exit_code(&common::ZSH, "trap_exit_ksharrays_script_traps", 0, 18);
+    common::check_exit_action_sets_exit_code(
+        &common::ZSH,
+        "trap_exit_ksharrays_script_traps",
+        0,
+        18,
+    );
 }
 
 /// `%x` and `%N` in the EXIT action name the script's file, as in the trap.
@@ -1643,7 +1611,12 @@ fn test_zsh_exit_action_prompt_file_is_the_scripts_after_running_off_its_end() {
 #[test]
 fn test_zsh_exit_action_defines_no_function_mid_script() {
     require_zsh!();
-    common::check_exit_action_sets_exit_code(&common::ZSH, "trap_exit_no_function_mid_script", 0, 15);
+    common::check_exit_action_sets_exit_code(
+        &common::ZSH,
+        "trap_exit_no_function_mid_script",
+        0,
+        15,
+    );
 }
 
 /// A TRAPEXIT function is the shell's EXIT action as well.

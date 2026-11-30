@@ -359,27 +359,12 @@ EXIT code=3"#,
 // the wrong format.
 // ---------------------------------------------------------------------------
 
+/// The writer cargo built for this test run. Not a lookup in `target/`:
+/// with `CARGO_TARGET_DIR` set, `target/debug` holds whatever build was
+/// left there, not the one under test (codetracer-pm issue
+/// `2026-11-15-shell-recorder-tests-run-a-leftover-release-writer-instead-of-the-one-they-just-built`).
 fn locate_trace_writer_binary() -> std::path::PathBuf {
-    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    // The binary lives at <repo>/target/{debug,release}/ct-shell-trace-writer.
-    // We prefer the debug build because cargo test will have just produced it.
-    let workspace_root = manifest_dir
-        .parent()
-        .expect("crates/ parent")
-        .parent()
-        .expect("repo root");
-    for profile in ["debug", "release"] {
-        let candidate = workspace_root
-            .join("target")
-            .join(profile)
-            .join("ct-shell-trace-writer");
-        if candidate.exists() {
-            return candidate;
-        }
-    }
-    // Fall back to the bin specified by cargo for the integration target.
-    let env_bin = env!("CARGO_BIN_EXE_ct-shell-trace-writer");
-    std::path::PathBuf::from(env_bin)
+    std::path::PathBuf::from(env!("CARGO_BIN_EXE_ct-shell-trace-writer"))
 }
 
 #[test]

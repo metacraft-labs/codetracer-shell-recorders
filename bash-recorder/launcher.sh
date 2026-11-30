@@ -20,6 +20,12 @@
 #       When set to `1` or `true`, run the target script directly without
 #       recording — useful for short-circuiting the recorder in CI when
 #       the binary is on PATH but tracing is undesired.
+#   CODETRACER_BASH_RECORDER_TRACE_WRITER
+#       Path of the ct-shell-trace-writer to run. When set, it is used
+#       instead of looking the writer up, and it must name an executable
+#       file. A test sets it to the writer it has just built, so that the
+#       recording cannot use another build left on PATH or in a target
+#       directory.
 
 # ---------------------------------------------------------------------------
 # Bash version floor.
@@ -116,9 +122,11 @@ Output:
   on-disk representation.
 
 Environment variables:
-  CODETRACER_BASH_RECORDER_OUT_DIR    Default value for --out-dir.
-  CODETRACER_BASH_RECORDER_DISABLED   When set to \`1\` or \`true\`, run the
-                                      target script directly without recording.
+  CODETRACER_BASH_RECORDER_OUT_DIR       Default value for --out-dir.
+  CODETRACER_BASH_RECORDER_DISABLED      When set to \`1\` or \`true\`, run the
+                                         target script directly without recording.
+  CODETRACER_BASH_RECORDER_TRACE_WRITER  Path of the ct-shell-trace-writer to run,
+                                         instead of looking it up.
 HELP
 }
 
@@ -245,16 +253,42 @@ _ct_script_native="$(_ct_native_path "$_ct_script")"
 # Create output directory
 mkdir -p "$_ct_output_dir"
 
-# Find the trace-writer binary
-# Look for it in: PATH, Cargo's configured target dir, then the workspace target dirs.
+# Find the trace-writer binary.
+#
+# CODETRACER_BASH_RECORDER_TRACE_WRITER, when set, names it, and nothing is looked up. It
+# exists so that a caller which has just built the writer, such as this
+# repository's tests, can run exactly that build: the lookup below prefers a
+# writer on PATH, then a release build to a debug one, so a test that rebuilt
+# only the debug profile would otherwise record with whatever release binary
+# an earlier `just build` left behind (codetracer-pm issue
+# 2026-11-15-shell-recorder-tests-run-a-leftover-release-writer-instead-of-the-one-they-just-built).
+# A value that names no executable file is an error rather than a reason to
+# fall back to the lookup, which would bring that substitution back silently.
+#
+# Otherwise look for it in: PATH, Cargo's configured target dir, then the
+# workspace target dirs.
 _ct_trace_writer=""
+_ct_trace_writer_override="${CODETRACER_BASH_RECORDER_TRACE_WRITER:-}"
 _ct_cargo_target_dir="${CARGO_TARGET_DIR:-}"
 case "$_ct_cargo_target_dir" in
     "" | /* | [A-Za-z]:*) ;;
     *) _ct_cargo_target_dir="$_ct_script_dir/../$_ct_cargo_target_dir" ;;
 esac
 
-if command -v ct-shell-trace-writer >/dev/null 2>&1; then
+if [[ -n "$_ct_trace_writer_override" ]]; then
+    if [[ ! -f "$_ct_trace_writer_override" || ! -x "$_ct_trace_writer_override" ]]; then
+        echo "Error: CODETRACER_BASH_RECORDER_TRACE_WRITER=$_ct_trace_writer_override does not name an executable file" >&2
+        exit 1
+    fi
+    # A value with no directory part names a file in the current directory,
+    # which is what the test above checked. Run it as `./<value>`: invoked
+    # bare, the shell would look the name up on PATH and could run another
+    # writer.
+    case "$_ct_trace_writer_override" in
+        */* | *\\* | [A-Za-z]:*) _ct_trace_writer="$_ct_trace_writer_override" ;;
+        *) _ct_trace_writer="./$_ct_trace_writer_override" ;;
+    esac
+elif command -v ct-shell-trace-writer >/dev/null 2>&1; then
     _ct_trace_writer="ct-shell-trace-writer"
 elif [[ -n "$_ct_cargo_target_dir" && -x "$_ct_cargo_target_dir/release/ct-shell-trace-writer" ]]; then
     _ct_trace_writer="$_ct_cargo_target_dir/release/ct-shell-trace-writer"

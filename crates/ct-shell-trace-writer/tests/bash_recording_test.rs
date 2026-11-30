@@ -18,15 +18,6 @@ use common::{files_copy_path, recorded_form};
 /// CTFS magic bytes: 0xC0 0xDE 0x72 0xAC 0xE2
 const CTFS_MAGIC: &[u8] = &[0xC0, 0xDE, 0x72, 0xAC, 0xE2];
 
-fn launcher_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap() // crates/
-        .parent()
-        .unwrap() // repo root
-        .join("bash-recorder/launcher.sh")
-}
-
 fn fixture_path(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -37,33 +28,12 @@ fn fixture_path(name: &str) -> PathBuf {
         .join(name)
 }
 
-fn build_trace_writer() -> PathBuf {
-    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .to_path_buf();
-
-    let build_status = Command::new("cargo")
-        .args(["build"])
-        .current_dir(&repo_root)
-        .status()
-        .expect("Failed to build");
-    assert!(build_status.success(), "cargo build failed");
-
-    repo_root
-}
-
 /// Run the bash recorder on a fixture and return (output_dir, stdout, stderr).
 fn record_fixture(fixture: &str) -> (TempDir, String, String) {
-    build_trace_writer();
-
     let output_dir = TempDir::new().expect("Failed to create temp dir");
 
-    let output = Command::new("bash")
+    let output = common::launcher_command(&common::BASH)
         .args([
-            launcher_path().to_str().unwrap(),
             "--out-dir",
             output_dir.path().to_str().unwrap(),
             fixture_path(fixture).to_str().unwrap(),
@@ -188,14 +158,11 @@ fn test_bash_path_registration() {
 
 #[test]
 fn e2e_bash_basic_recording() {
-    build_trace_writer();
-
     let output_dir = TempDir::new().expect("Failed to create temp dir");
 
     // Record with default format (CTFS)
-    let output = Command::new("bash")
+    let output = common::launcher_command(&common::BASH)
         .args([
-            launcher_path().to_str().unwrap(),
             "--out-dir",
             output_dir.path().to_str().unwrap(),
             fixture_path("multiline.sh").to_str().unwrap(),
@@ -320,7 +287,6 @@ fn test_bash_nested_functions() {
 
 #[test]
 fn test_bash_exit_code() {
-    build_trace_writer();
     // The script's exit code reaches the event stream and the trace however
     // the script ends: off its last line, with `exit 0`, `exit 3`, or `exit`
     // inside a function. See `common::check_exit_codes` for the claims.
@@ -1175,11 +1141,9 @@ fn test_bash_records_function_in_script_whose_path_contains_a_space() {
 
 /// Run `bash <launcher> --out-dir <dir> <fixture> args...`.
 fn record_fixture_with_args(fixture: &str, args: &[&str]) -> (TempDir, String) {
-    build_trace_writer();
     let output_dir = TempDir::new().expect("Failed to create temp dir");
-    let output = Command::new("bash")
+    let output = common::launcher_command(&common::BASH)
         .args([
-            launcher_path().to_str().unwrap(),
             "--out-dir",
             output_dir.path().to_str().unwrap(),
             fixture_path(fixture).to_str().unwrap(),
@@ -1294,7 +1258,7 @@ fn test_bash_suite_runs_on_the_expected_bash() {
         "the recorder ran on Bash {version}, expected {expected}*"
     );
 
-    let (out, output) = common::run_launcher_with_built_writer(shell, &shell.fixture("exit_zero"));
+    let (out, output) = common::run_launcher(shell, &shell.fixture("exit_zero"));
     assert!(
         output.status.success(),
         "launcher failed: {}",
@@ -1322,21 +1286,10 @@ fn test_bash_suite_runs_on_the_expected_bash() {
 fn test_bash_script_that_execs_leaves_no_scratch_dir() {
     let shell = &common::BASH;
     let tmp = TempDir::new().expect("failed to create temp dir");
-    let writer_dir = PathBuf::from(env!("CARGO_BIN_EXE_ct-shell-trace-writer"))
-        .parent()
-        .expect("the writer binary has a parent directory")
-        .to_path_buf();
-    let inherited = std::env::var_os("PATH").unwrap_or_default();
-    let path =
-        std::env::join_paths(std::iter::once(writer_dir).chain(std::env::split_paths(&inherited)))
-            .expect("PATH entries must be joinable");
     let (_out, output) = common::run_launcher_with_env(
         shell,
         &shell.fixture("exec_replaces_shell"),
-        &[
-            ("PATH", path.to_str().expect("UTF-8 PATH")),
-            ("TMPDIR", tmp.path().to_str().expect("UTF-8 TMPDIR")),
-        ],
+        &[("TMPDIR", tmp.path().to_str().expect("UTF-8 TMPDIR"))],
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert_eq!(

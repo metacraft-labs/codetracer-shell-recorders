@@ -31,7 +31,7 @@ The recorder follows the CLI conventions shared by every CodeTracer recorder:
 | `--help`/`-h`       | Prints binary name + version, options, env vars, and `ct print` instructions   |
 | `--version`/`-V`    | Prints `codetracer-zsh-recorder <version>` from the top-level `VERSION` file   |
 | Output format       | CTFS-only — no `--format` flag; convert via `ct print` from the trace-format-nim repo |
-| Env vars            | `CODETRACER_ZSH_RECORDER_OUT_DIR`, `CODETRACER_ZSH_RECORDER_DISABLED`          |
+| Env vars            | `CODETRACER_ZSH_RECORDER_OUT_DIR`, `CODETRACER_ZSH_RECORDER_DISABLED`, `CODETRACER_ZSH_RECORDER_TRACE_WRITER`          |
 
 ## Output
 
@@ -60,3 +60,4 @@ Use `ct print --json|--summary|--follow <out-dir>/<script>.ct` from
 | ---------------------------------- | ------------------------------------------------------------------------ |
 | `CODETRACER_ZSH_RECORDER_OUT_DIR`  | Default value for `--out-dir`.                                           |
 | `CODETRACER_ZSH_RECORDER_DISABLED` | When set to `1`/`true`/`yes`, exec the target script directly with no recording. |
+| `CODETRACER_ZSH_RECORDER_TRACE_WRITER` | Path of the `ct-shell-trace-writer` to run. When set, it must name an executable file, and the launcher uses it instead of looking for the writer on `PATH`, under `$CARGO_TARGET_DIR` and in `target/` (release before debug). A caller that has just built the writer, such as this repository's tests, sets it so that the recording uses exactly that build. |

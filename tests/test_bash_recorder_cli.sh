@@ -69,8 +69,24 @@ done
 WORK_DIR="$(mktemp -d "${TMP_ROOT}/ct-bash-cli-XXXXXX")"
 trap 'rm -rf "${WORK_DIR}"' EXIT
 
-# Build the trace writer once up-front so the launcher can find it.
-( cd "${REPO_ROOT}" && cargo build --quiet )
+# Build the trace writer once up-front, and record with that build: name it
+# to the launcher through CODETRACER_BASH_RECORDER_TRACE_WRITER instead of
+# leaving it to the launcher's lookup, which prefers a writer on PATH and a
+# release build to this debug one, so it would otherwise run whatever an
+# earlier `just build` left in target/release (codetracer-pm issue
+# 2026-11-15-shell-recorder-tests-run-a-leftover-release-writer-instead-of-the-one-they-just-built).
+# Cargo's build report names the executable it built, wherever
+# CARGO_TARGET_DIR puts it. The variable is exported, so every launcher run
+# below, including those under another Bash or a changed PATH, inherits it.
+TRACE_WRITER="$(
+  cd "${REPO_ROOT}" &&
+    cargo build --quiet --message-format=json |
+    jq -r 'select(.reason == "compiler-artifact" and .target.name == "ct-shell-trace-writer" and .executable != null) | .executable'
+)"
+[[ -n "${TRACE_WRITER}" && -x "${TRACE_WRITER}" ]] \
+  || fail "cargo build reported no ct-shell-trace-writer executable (got '${TRACE_WRITER}')"
+export CODETRACER_BASH_RECORDER_TRACE_WRITER="${TRACE_WRITER}"
+echo "recording with the ct-shell-trace-writer at ${TRACE_WRITER}"
 
 # Fixture script — one fast-path command so the recorder does minimal work.
 # Used by T1-T5 (env-var fallbacks, format rejection, --help, --version).

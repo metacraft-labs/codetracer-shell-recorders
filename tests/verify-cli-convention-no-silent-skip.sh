@@ -40,18 +40,24 @@ ZSH_BIN="${REPO_ROOT}/zsh-recorder/codetracer-zsh-recorder"
 TRACE_BRIDGE_SRC="${REPO_ROOT}/crates/ct-shell-trace-writer/src/trace_bridge.rs"
 TRACE_MAIN_SRC="${REPO_ROOT}/crates/ct-shell-trace-writer/src/main.rs"
 
-# Locate the trace-writer binary for direct CLI assertions.  Build it if
-# the canonical debug target is missing — the verifier doubles as a smoke
-# test that the binary still builds.
-TRACE_WRITER="${REPO_ROOT}/target/debug/ct-shell-trace-writer"
-if [[ ! -x "${TRACE_WRITER}" ]]; then
-  TRACE_WRITER_RELEASE="${REPO_ROOT}/target/release/ct-shell-trace-writer"
-  if [[ -x "${TRACE_WRITER_RELEASE}" ]]; then
-    TRACE_WRITER="${TRACE_WRITER_RELEASE}"
-  else
-    ( cd "${REPO_ROOT}" && cargo build --quiet )
-  fi
+# Build the trace writer and assert on that build, never on a binary found
+# in target/: target/debug can be from another revision when
+# CARGO_TARGET_DIR points cargo elsewhere, and target/release from an
+# earlier `just build` (codetracer-pm issue
+# 2026-11-15-shell-recorder-tests-run-a-leftover-release-writer-instead-of-the-one-they-just-built).
+# Cargo's build report names the executable it built; the build is a no-op
+# when it is current, and the verifier doubles as a smoke test that the
+# binary still builds.
+TRACE_WRITER="$(
+  cd "${REPO_ROOT}" &&
+    cargo build --quiet --message-format=json |
+    jq -r 'select(.reason == "compiler-artifact" and .target.name == "ct-shell-trace-writer" and .executable != null) | .executable'
+)"
+if [[ -z "${TRACE_WRITER}" || ! -x "${TRACE_WRITER}" ]]; then
+  echo "ERROR: cargo build reported no ct-shell-trace-writer executable (got '${TRACE_WRITER}')" >&2
+  exit 1
 fi
+echo "checking the ct-shell-trace-writer at ${TRACE_WRITER}"
 
 for f in "${BASH_LAUNCHER}" "${BASH_BIN}" "${ZSH_LAUNCHER}" "${ZSH_BIN}" \
          "${TRACE_BRIDGE_SRC}" "${TRACE_MAIN_SRC}"; do
