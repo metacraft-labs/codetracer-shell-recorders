@@ -1640,6 +1640,37 @@ pub enum RelativeSource {
     DotDotThroughSymlink,
 }
 
+/// Create `link` as a symlink to the directory `target` (a path relative to
+/// the link's directory) for the `DotDotThroughSymlink` case, whose
+/// expectation is that the system resolves a `..` after `link` from the
+/// link's target, as POSIX path resolution does.
+///
+/// Returns `Err(reason)` on a host where that expectation does not hold, so
+/// the caller skips the case by name instead of asserting something false.
+#[cfg(unix)]
+fn symlink_dir_resolving_dot_dot(target: &str, link: &Path) -> Result<(), &'static str> {
+    std::os::unix::fs::symlink(target, link).expect("create the link");
+    Ok(())
+}
+
+/// On Windows the case's expectation cannot be computed the way it is on
+/// Unix. Win32 normalises a path lexically before it opens it, removing each
+/// `..` together with the component before it without consulting the file
+/// system
+/// (<https://learn.microsoft.com/en-us/dotnet/standard/io/file-path-formats#normalize-paths>).
+/// So this harness's own `std::fs` reads of `<proj>/a/link/../lib/...`, and
+/// the `canonicalize` in [`recorded_form`], reach `<proj>/a/lib/...`, the
+/// decoy, rather than the file the shell opened through the link. Creating
+/// the link would also need the symlink privilege, which a runner account
+/// does not reliably hold. The case is therefore skipped there by name.
+#[cfg(not(unix))]
+fn symlink_dir_resolving_dot_dot(_target: &str, _link: &Path) -> Result<(), &'static str> {
+    Err(
+        "Win32 folds `..` lexically before opening a path, so this harness \
+         cannot name the file a `..` after a symlinked directory reaches",
+    )
+}
+
 /// Record a main script `<proj>/main.<ext>` that sources
 /// `<proj>/lib/helpers.<ext>` the way `how` says and then calls its
 /// function, and assert that the recording names the sourced file by its
@@ -1666,7 +1697,13 @@ pub fn check_records_relatively_sourced_file(shell: &Shell, how: RelativeSource)
         RelativeSource::DotDotThroughSymlink => {
             std::fs::create_dir_all(proj.join("w")).expect("create the link target");
             std::fs::create_dir_all(proj.join("a")).expect("create the link's directory");
-            std::os::unix::fs::symlink("../w", proj.join("a/link")).expect("create the link");
+            if let Err(reason) = symlink_dir_resolving_dot_dot("../w", &proj.join("a/link")) {
+                eprintln!(
+                    "skipped: {} DotDotThroughSymlink relative-source case — {reason}",
+                    shell.interpreter
+                );
+                return;
+            }
             dir.write(
                 &format!("proj/a/lib/helpers.{ext}"),
                 "helper() {\n    echo \"decoy ran\"\n}\n",
