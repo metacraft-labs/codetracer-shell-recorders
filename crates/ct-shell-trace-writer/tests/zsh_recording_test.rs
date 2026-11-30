@@ -1296,9 +1296,12 @@ fn test_zsh_script_function_exit_trap_is_chained() {
 /// The `ERROR` lines are matched to the step before them rather than
 /// counted: zsh runs the ZERR trap once more in the caller of a function
 /// that returns non-zero when the function has an `EXIT` trap, and the
-/// recorder gives every function one, so the raw stream also has an
-/// `ERROR` for the call of `f` (which the script's own handler does not
-/// see; the standard-output comparison checks that).
+/// recorder gives every function one. Here the script's ZERR action ran
+/// for `f`'s last command, so the recorder's `EXIT` trap leaves that ZERR
+/// done and no `ERROR` is written for the call of `f`. Where the script has
+/// no ZERR action at all, the recorder's own ZERR trap still runs in the
+/// caller and the raw stream has an `ERROR` for the call (no handler of the
+/// script's sees it; the standard-output comparison checks that).
 #[test]
 fn test_zsh_script_local_traps_are_restored() {
     require_zsh!();
@@ -1308,6 +1311,120 @@ fn test_zsh_script_local_traps_are_restored() {
     lines.dedup();
     assert_eq!(lines, vec![8, 11], "stream:\n{}", run.events.join("\n"));
     common::record_like_native(shell, "trap_local");
+}
+
+// codetracer-pm issue
+// `2026-11-24-zsh-recorder-makes-err-return-leave-the-caller-of-a-function-whose-last-command-failed`:
+// zsh runs the ZERR trap, and applies ERR_RETURN and ERR_EXIT, once per
+// failing command; the caller of a function whose last command failed and
+// ran the script's ZERR trap neither runs it again nor returns. The
+// recorder's per-function EXIT trap must leave that so (Shell-Recorder.md
+// "Signal Handler Conflicts").
+
+/// Each caller shape of the fixture goes on after its call, as natively:
+/// a plain call, `return N`, a nested call, `eval`, a loop, `always`, a
+/// command substitution, a function whose own EXIT trap ends in a failure,
+/// and a call at the top level of the script.
+#[test]
+fn test_zsh_err_return_does_not_leave_the_caller_after_a_zerr() {
+    require_zsh!();
+    let shell = &common::ZSH;
+    let native = common::native_stdout(shell, "err_return_after_zerr");
+    assert!(
+        native.contains("k_plain goes on\n")
+            && native.contains("after k_chain\n")
+            && native.ends_with("top level goes on\n"),
+        "natively, the callers go on: {native:?}"
+    );
+    common::assert_stream_balanced(shell, "err_return_after_zerr");
+    common::record_like_native(shell, "err_return_after_zerr");
+}
+
+/// The same with ERR_RETURN set by the caller with LOCAL_OPTIONS, and with
+/// a function-form ZERR trap and a LOCAL_TRAPS one.
+#[test]
+fn test_zsh_local_err_return_does_not_leave_the_caller_after_a_zerr() {
+    require_zsh!();
+    let shell = &common::ZSH;
+    let native = common::native_stdout(shell, "err_return_after_zerr_local");
+    assert!(
+        native.contains("k_local goes on\n") && native.contains("k_local_traps goes on\n"),
+        "natively, the callers go on: {native:?}"
+    );
+    common::assert_stream_balanced(shell, "err_return_after_zerr_local");
+    common::record_like_native(shell, "err_return_after_zerr_local");
+}
+
+/// ERR_EXIT back on in the caller of a function that turned it off and
+/// whose last command failed: the shell does not exit, as natively.
+#[test]
+fn test_zsh_errexit_does_not_end_the_caller_after_a_zerr() {
+    require_zsh!();
+    let shell = &common::ZSH;
+    let native = common::native_stdout(shell, "errexit_after_zerr_in_noerrexit_function");
+    assert_eq!(native, "Z 1\nk goes on\nend\n", "native output");
+    common::assert_stream_balanced(shell, "errexit_after_zerr_in_noerrexit_function");
+    common::record_like_native(shell, "errexit_after_zerr_in_noerrexit_function");
+}
+
+/// ERR_EXIT ending the shell at a `return 3` inside nested functions:
+/// the recorded shell exits with status 3, as natively, though the
+/// recorder's per-function EXIT traps run on the way out.
+#[test]
+fn test_zsh_errexit_exit_status_survives_the_function_exit_traps() {
+    require_zsh!();
+    common::check_exit_action_sets_exit_code(
+        &common::ZSH,
+        "errexit_after_zerr_keeps_the_status",
+        3,
+        7,
+    );
+}
+
+/// A function with its own EXIT trap called on the left of `&&`: zsh
+/// suppresses ZERR and ERR_RETURN for the call and marks no failure done,
+/// whatever the trap's last command did, so the caller's caller returns.
+#[test]
+fn test_zsh_err_return_after_an_and_list_call_leaves_the_outer_caller() {
+    require_zsh!();
+    let shell = &common::ZSH;
+    let native = common::native_stdout(shell, "err_return_after_and_list_call");
+    assert!(
+        !native.contains("(wrong)") && native.ends_with("m3 returned: 1\n"),
+        "native output: {native:?}"
+    );
+    common::assert_stream_balanced(shell, "err_return_after_and_list_call");
+    common::record_like_native(shell, "err_return_after_and_list_call");
+}
+
+/// The same under ERR_EXIT: the shell exits with status 1 in the caller's
+/// caller, as natively.
+#[test]
+fn test_zsh_errexit_after_an_and_list_call_ends_the_shell() {
+    require_zsh!();
+    common::check_exit_action_sets_exit_code(&common::ZSH, "errexit_after_and_list_call", 1, 7);
+}
+
+/// Where zsh does apply ERR_RETURN in the caller (no ZERR trap, also above a
+/// function whose own EXIT trap ends in a failure; a function EXIT trap of
+/// the script's that ends in success; or a function whose last command ran
+/// no ZERR), the recorded script still returns there, and the
+/// script's handler runs for the caller's ZERR; a script EXIT trap that
+/// ends in a failure lets the caller go on.
+#[test]
+fn test_zsh_err_return_still_leaves_the_caller_where_zsh_applies_it() {
+    require_zsh!();
+    let shell = &common::ZSH;
+    let native = common::native_stdout(shell, "err_return_after_zerr_controls");
+    assert!(
+        !native.contains("(wrong)")
+            && native.contains("after k_outer: 1\n")
+            && native.contains("k_failing_exit_trap goes on\n")
+            && native.ends_with("Z 1\nafter k_genuine\nend\n"),
+        "native output: {native:?}"
+    );
+    common::assert_stream_balanced(shell, "err_return_after_zerr_controls");
+    common::record_like_native(shell, "err_return_after_zerr_controls");
 }
 
 #[test]

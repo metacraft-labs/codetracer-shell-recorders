@@ -312,14 +312,29 @@ _ct_function_returned() {
     # after this (see "Traps set by the script"), with the function's status.
     _ct_run_script_EXIT=1
     _ct_script_status_EXIT=$1
-    # zsh runs the ZERR trap once more, in the caller, for a function that
-    # returns non-zero and has an EXIT trap; every function has the
-    # recorder's. Without a script EXIT action for it (whose part of the
-    # trap resets this), that ZERR would not happen without the recorder.
-    if (( $1 != 0 )); then
-        _ct_zerr_echo_depth=$2
-    fi
+    # zsh runs the ZERR trap, and applies ERR_RETURN and ERR_EXIT, for a
+    # failing command only while its `donetrap` flag is clear (`execlist`,
+    # Src/exec.c). Running ZERR sets the flag, and the next command, or any
+    # trap's own commands, clear it. Every function has the recorder's EXIT
+    # trap, so without help the caller of a function that returns non-zero
+    # would treat the function's status as a fresh failure.
+    # - When the script's ZERR action ran for the function's last command
+    #   (`_ct_zerr_done`), the flag was set without the recorder and stays
+    #   set: the caller neither runs ZERR again nor returns under
+    #   ERR_RETURN. The trap ends with a failing command
+    #   (`_ct_function_trap_end`), which sets the flag again.
+    # - Otherwise the flag was clear without the recorder too, and the trap
+    #   leaves it clear: the caller's ZERR runs, and ERR_RETURN and ERR_EXIT
+    #   apply there, as they do without the recorder. When the script has a
+    #   ZERR action, that ZERR is the script's; without one, only the
+    #   recorder's trap sees it.
+    # A script EXIT action composed with this trap ends it instead, and its
+    # last command decides the flag (see `_ct_compose_trap`).
+    _ct_keep_zerr_done=0
     (( _ct_exit_emitted || _ct_subshell_closed )) && return 0
+    if (( $1 != 0 && _ct_zerr_done )); then
+        _ct_keep_zerr_done=1
+    fi
     local _ct_n=${#_ct_frame_depths}
     (( _ct_n > 0 )) || return 0
     [[ "${_ct_frame_kinds[-1]}" == f ]] || return 0
@@ -337,6 +352,95 @@ _ct_function_returned() {
     else
         printf 'RETURN status=%d\n' "$1" >&$_ct_events_fd
     fi
+}
+
+# The last command of the recorder's per-function EXIT trap when the
+# script set no EXIT action of its own for the function (see
+# `_ct_function_returned`). It fails when the ZERR flag must stay set, so
+# that zsh sets it again after the trap's other commands cleared it: the
+# `false` below is the last command of this function, and zsh marks the
+# ZERR done for it even inside a trap, where it runs no ZERR trap. That
+# marking also makes the trap's own list skip its check for this call, so
+# ERR_EXIT and ERR_RETURN, off here, are not applied by it either. The trap
+# leaves `$?` the function's status: zsh restores it after a trap that does
+# not `return`.
+# See: https://zsh.sourceforge.io/Doc/Release/Options.html#index-ERRRETURN
+_ct_function_trap_end() {
+    emulate -L zsh
+    (( _ct_keep_zerr_done )) || return 0
+    _ct_keep_zerr_done=0
+    false
+}
+
+# Whether the script has a ZERR action set now: zsh's listing shows a ZERR
+# trap that is not the recorder's, or the recorder's composed with a script
+# action (`: ct-script-trap`, see `_ct_compose_trap`). Returns 0 when it has.
+_ct_script_zerr_installed() {
+    emulate -L zsh
+    # A command substitution would do (zsh keeps ZERR in a subshell), at
+    # the cost of a fork; see `_ct_report_replaced_traps`.
+    if _ct_trap_listing_open; then
+        builtin trap >&$_ct_trap_fd
+        _ct_trap_listing_read
+    else
+        _ct_trap_set_listing "$(builtin trap)"
+    fi
+    local _ct_t_line _ct_t_action
+    local -a _ct_t_words
+    for _ct_t_line in "${_ct_trap_listing[@]}"; do
+        [[ "$_ct_t_line" == "trap -- "*" "(ZERR|ERR) ]] || continue
+        _ct_t_words=(${(z)_ct_t_line})
+        _ct_t_action="${(Q)_ct_t_words[3]}"
+        _ct_is_recorder_action ZERR "$_ct_t_action" || return 0
+        [[ "$_ct_t_action" == *$'\n: ct-script-trap '* ]] && return 0
+    done
+    return 1
+}
+
+# Whether ERR_EXIT would apply to a failing command here: zsh suppresses it
+# (and with it ZERR, and the marking of a failure as done) for the whole of
+# a command run on the left of `&&` or `||`, after `!`, or as a condition,
+# functions it calls and their EXIT traps included, by a flag the shell
+# keeps (`noerrexit`, Src/exec.c) and a subshell inherits. So a subshell
+# that turns ERR_EXIT on and runs a failing command ends with it exactly
+# where it applies. Sets `_ct_errexit_here` to 1 when it applies, else 0.
+# It must be called as a plain command, never as a condition (`if`, `&&`,
+# `||`, `!`), which would suppress ERR_EXIT for the probe itself; hence a
+# variable and not the status. A fork, so only for the rare case that needs
+# it (`_ct_note_exit_action_zerr`); the subshell runs no trap and no zshexit
+# hook (it ends without `exit`).
+_ct_probe_errexit() {
+    emulate -L zsh
+    ( builtin setopt errexit; false; true )
+    _ct_errexit_here=$(( $? != 0 ))
+}
+
+# The recorder's part of a function's EXIT trap composed with the script's
+# EXIT action, after `_ct_function_returned`, for the function's status $1.
+# The action's last command ends the trap and decides zsh's ZERR flag
+# after it, which the recorder cannot see. When the status is non-zero the
+# caller shows it: where the flag was left clear, the caller's ZERR runs
+# for that status and sets `_ct_zerr_done` anew; where it does not run, the
+# flag was left set. But zsh marks a failure done only where ERR_EXIT could
+# apply (`_ct_probe_errexit`) and while a ZERR trap is set; elsewhere the
+# caller runs no ZERR whatever the action did, and without a script ZERR
+# action a set flag is the recorder's doing (it keeps the caller from
+# applying ERR_RETURN, which is a known difference) and must not be kept
+# any further up. So the flag is taken as set only when ERR_EXIT could apply
+# here and the script has a ZERR action set as the trap runs (zsh has put
+# back the caller's traps under LOCAL_TRAPS by then, and decides with
+# those). The checks are made only for a non-zero status: for status 0 the
+# flag is never used.
+_ct_note_exit_action_zerr() {
+    emulate -L zsh
+    _ct_keep_zerr_done=0
+    _ct_zerr_done=0
+    (( $1 != 0 )) || return 0
+    _ct_script_zerr_installed || return 0
+    # A plain command (see `_ct_probe_errexit`).
+    _ct_probe_errexit
+    _ct_zerr_done=$_ct_errexit_here
+    return 0
 }
 
 # Close, in a subshell that exits with status $1, the frames it opened: the
@@ -1544,10 +1648,18 @@ _ct_zerr_exits=0
 _ct_ignore_next_zerr=0
 _ct_unfunction_name=""
 
-# The funcstack depth of a caller whose next ZERR is caused only by the
-# recorder's per-function EXIT trap (see `_ct_function_returned`), or -1.
-_ct_zerr_echo_depth=-1
-_ct_zerr_echo=0
+# Set by the ZERR trap when the failure is the recorder's own (a skipped
+# definition, see the DEBUG trap): neither recorded nor the script's.
+_ct_zerr_ignored=0
+
+# Whether zsh's ZERR flag would be set without the recorder: the script's
+# ZERR action ran for the last command, and no command has started since
+# (the DEBUG trap clears it, and a ZERR the script's action does not run
+# for leaves it clear). `_ct_keep_zerr_done` passes the decision of
+# `_ct_function_returned` to `_ct_function_trap_end`.
+_ct_zerr_done=0
+_ct_keep_zerr_done=0
+_ct_errexit_here=0
 
 # State of the shim and of the trap listing. Declared here, global, so that
 # the shim's assignments, which run in the scope of whatever function the
@@ -1565,7 +1677,11 @@ _ct_trap_fd=""
 
 # The per-function EXIT trap the DEBUG trap sets with each CALL (see "Open
 # frames"). Its first word is how the recorder recognises it as its own.
+# `_ct_fn_exit_action` is the recorder's part, which runs before a script
+# EXIT action composed with it; `_ct_fn_exit_trap` is the whole trap without
+# one, which ends with `_ct_function_trap_end` (see `_ct_compose_trap`).
 _ct_fn_exit_action='_ct_function_returned $? ${#funcstack[@]}'
+_ct_fn_exit_trap="${_ct_fn_exit_action}"$'\n_ct_function_trap_end'
 
 # Whether file $1 is the recorder's own, the shim, or no file at all: no
 # command there is a script command.
@@ -1648,6 +1764,10 @@ _ct_recorder_trap_suffix() {
         # script that runs with LOCAL_OPTIONS.
         DEBUG) _ct_reply=$'\n(( _ct_skip_next_command )) && { _ct_skip_next_command=0; setopt errexit; }' ;;
         ZERR | ERR) _ct_reply=$'\n_ct_zerr_finish' ;;
+        # Only without a script action (`_ct_compose_trap`): a script action
+        # ends the trap with its own last command, whose status decides
+        # zsh's ZERR flag as it does without the recorder.
+        EXIT) _ct_reply=$'\n_ct_function_trap_end' ;;
         *) _ct_reply="" ;;
     esac
 }
@@ -1711,8 +1831,18 @@ if (( _ct_exit_via_errexit )); then builtin exit \"\$_ct_zerr_status\"; fi"
     else
         _ct_t_body="${_ct_script_trap_src[$_ct_t_id]}"
     fi
-    # A script EXIT action makes the extra ZERR in the caller genuine.
-    [[ "$_ct_t_key" == EXIT ]] && _ct_t_prefix+=$'\n_ct_zerr_echo_depth=-1'
+    # A script EXIT action's last command, not the recorder's, ends the
+    # trap, and so decides zsh's ZERR flag after it: the recorder's suffix
+    # is left out, and `_ct_function_returned` keeps nothing for it (see
+    # `_ct_note_exit_action_zerr`).
+    if [[ "$_ct_t_key" == EXIT ]]; then
+        _ct_t_prefix+=$'\n_ct_note_exit_action_zerr "$_ct_script_status_EXIT"'
+        _ct_reply=""
+    fi
+    # Only with a script ZERR action does zsh mark the ZERR done for a
+    # failing command; the recorder's part says whether this ZERR is one
+    # the script's action runs for (see `_ct_zerr_done`).
+    [[ "$_ct_t_key" == ZERR ]] && _ct_t_prefix+=$'\n_ct_zerr_done=$_ct_run_script_ZERR'
     _ct_reply="${_ct_t_prefix}
 : ct-script-trap ${_ct_t_id}
 case \$_ct_run_script_${_ct_t_key} in
@@ -2103,6 +2233,8 @@ _ct_debug_action='
         unsetopt ksharrays
     fi
     _ct_run_script_DEBUG=0
+    # A command starts: zsh clears its ZERR flag (see `_ct_zerr_done`).
+    _ct_zerr_done=0
     # Guard against re-entry
     if (( _ct_in_trap )); then
         :
@@ -2114,9 +2246,6 @@ _ct_debug_action='
         _ct_line=$LINENO
         _ct_cmd="$ZSH_DEBUG_CMD"
         _ct_ignore_next_zerr=0
-        # A ZERR at the call site that only the recorder'\''s per-function
-        # EXIT trap causes is the one right after the return, before this.
-        _ct_zerr_echo_depth=-1
         # zsh reconstructs the script'\''s `trap` as the alias expanded it:
         # show it as the `trap` the script wrote, here, in the ZERR trap'\''s
         # report and to the script'\''s own DEBUG action.
@@ -2257,7 +2386,7 @@ _ct_debug_action='
                 if [[ "${zsh_eval_context[-2]}" == shfunc ]]; then
                     _ct_frame_depths+=($_ct_depth)
                     _ct_frame_kinds+=(f)
-                    builtin trap -- "$_ct_fn_exit_action" EXIT
+                    builtin trap -- "$_ct_fn_exit_trap" EXIT
                 else
                     _ct_frame_depths+=($_ct_depth)
                     _ct_frame_kinds+=(s)
@@ -2377,20 +2506,17 @@ _ct_zerr_action='
     fi
     _ct_run_script_ZERR=0
     _ct_zerr_exits=0
-    # See `_ct_zerr_echo_depth`: this ZERR exists only because of the
-    # recorder, so the script'\''s ZERR action does not run for it.
-    _ct_zerr_echo=0
-    if (( _ct_zerr_echo_depth == ${#funcstack} )); then
-        _ct_zerr_echo=1
-    fi
-    _ct_zerr_echo_depth=-1
+    # Set again below, after the script'\''s action when it has one
+    # (see `_ct_zerr_done`).
+    _ct_zerr_done=0
     # The ZERR a skipped definition causes: neither recorded nor the
     # script'\''s (see the DEBUG trap).
+    _ct_zerr_ignored=0
     if (( _ct_ignore_next_zerr )); then
         _ct_ignore_next_zerr=0
-        _ct_zerr_echo=2
+        _ct_zerr_ignored=1
     fi
-    if (( ! _ct_in_trap && _ct_zerr_echo != 2 )); then
+    if (( ! _ct_in_trap && ! _ct_zerr_ignored )); then
         _ct_in_trap=1
         _ct_zerr_depth=${#funcstack}
 
@@ -2409,7 +2535,7 @@ _ct_zerr_action='
             _ct_last_error_status=$_ct_zerr_status
             _ct_had_error=1
             # A failure of the script: its own ZERR action runs for it.
-            (( _ct_zerr_echo )) || _ct_run_script_ZERR=1
+            _ct_run_script_ZERR=1
             _ct_script_status_ZERR=$_ct_zerr_status
             # With ERR_EXIT set, the shell exits right after this trap, and
             # does not run the zshexit hooks (an errexit exit is not a
