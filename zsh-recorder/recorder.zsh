@@ -60,13 +60,15 @@ exec {_ct_events_fd}>&3 3>&-
 # $1. Avoids subshell $() which interacts badly with the DEBUG trap.
 #
 # The writer ends an unquoted value at the first whitespace and reads a
-# double-quoted value with `\"` and `\\` escapes (`parse_key_values` in
+# double-quoted value with `\"`, `\\` and `\n` escapes (`parse_key_values` in
 # crates/ct-shell-trace-writer/src/wire_protocol.rs). Every free-form value
 # an event carries goes through here: variable and argument values, command
 # texts, and every path and function name, which may hold a space, a tab, a
 # `"` or a `\` like any other string (zsh accepts any function name, and
-# names a sourced file's frame after its path). A newline cannot be carried
-# by this line protocol at all, quoted or not.
+# names a sourced file's frame after its path). A newline, which would end
+# the event line, is written as the two characters `\n` inside the quotes;
+# `\` is escaped first, so a backslash followed by `n` in the value arrives
+# as `\\n` and is not read as a newline.
 #
 # A path or a function name, which every STEP and CALL repeats, is quoted
 # once, when it is registered, and read back from `_ct_registered_paths` /
@@ -78,6 +80,7 @@ _ct_inline_quote() {
     if [[ "$_ct_qv" == *[[:space:]\"\\]* ]]; then
         _ct_qv="${_ct_qv//\\/\\\\}"
         _ct_qv="${_ct_qv//\"/\\\"}"
+        _ct_qv="${_ct_qv//$'\n'/\\n}"
         _ct_qv="\"$_ct_qv\""
     fi
 }
@@ -563,15 +566,30 @@ _ct_capture_variables() {
             _ct_type_flag="F"
         fi
 
-        # Extract and clean value
+        # The value, from the text `typeset -p` printed after the `=`.
         local _ct_value=""
         if (( _ct_has_value )); then
-            _ct_value="$_ct_raw_value"
-            # Remove surrounding quotes if present
-            if [[ "$_ct_value" == \'*\' ]]; then
-                _ct_value="${_ct_value:1:${#_ct_value}-2}"
-            elif [[ "$_ct_value" == \"*\" ]]; then
-                _ct_value="${_ct_value:1:${#_ct_value}-2}"
+            if [[ "$_ct_type_flag" == [aA] ]]; then
+                # An array is recorded as its printed text (the trace bridge
+                # stores it as a String), with one pair of outer quotes
+                # removed if it has them.
+                _ct_value="$_ct_raw_value"
+                if [[ "$_ct_value" == \'*\' ]]; then
+                    _ct_value="${_ct_value:1:${#_ct_value}-2}"
+                elif [[ "$_ct_value" == \"*\" ]]; then
+                    _ct_value="${_ct_value:1:${#_ct_value}-2}"
+                fi
+            else
+                # Any other parameter: the printed text with its quoting
+                # removed as zsh removes it (the `(Q)` flag), which undoes
+                # every form `typeset -p` prints, `'...'` with `'\''` for a
+                # single quote, `$'...'` with `\n`, `\C-M` or `\M-\C-@`
+                # for control and high bytes, and a bare word. The value is
+                # the variable's, byte for byte, and it is the text as
+                # assigned, not as `$name` expands: `typeset -Z5 z=42` is
+                # recorded as `42`, not `00042`.
+                # See: https://zsh.sourceforge.io/Doc/Release/Expansion.html#Parameter-Expansion-Flags
+                _ct_value="${(Q)_ct_raw_value}"
             fi
         fi
 

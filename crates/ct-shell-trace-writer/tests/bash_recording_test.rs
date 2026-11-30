@@ -370,6 +370,21 @@ fn test_bash_scalar_variable_capture() {
     );
 }
 
+// Issue `2026-11-15-shell-recorders-record-string-values-in-declare-p-quoting-instead-of-the-value`:
+// the recorder took a value from its `declare -p` text and stripped one
+// pair of outer quotes, so the trace held Bash's escapes (`say \"hi\"`,
+// `cost \$5`, `C:\\dir`, `$'line1\nline2'`). Spec
+// `Recording-Backends/Shell-Recorder.md`, "Variable Capture": the value of
+// a scalar is read from the variable, and the recorded string is the
+// variable's value, byte for byte. Under Bash 4.0 (`just test-bash-4-0`)
+// `declare -p` prints a value with a newline across lines; the
+// continuation lines must neither cut the value nor be read as
+// declarations of their own.
+#[test]
+fn test_bash_string_values_are_recorded_exactly() {
+    common::check_string_values_are_recorded_exactly(&common::BASH);
+}
+
 #[test]
 fn test_bash_array_variable_capture() {
     let (output_dir, _stdout, _stderr) = record_fixture("variables.sh");

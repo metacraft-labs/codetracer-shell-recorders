@@ -9,11 +9,46 @@
 // every value, including the paths (`START program=`, `PATH file=`,
 // `FUNC file=`, `STEP file=`) and function names (`FUNC name=`,
 // `CALL name=`) the recorders emit: a path or a name may contain any of
-// these characters. A newline cannot be carried, quoted or not: the
-// protocol is one event per line.
+// these characters. The protocol is one event per line, so a newline in a
+// value (a variable's value, a multi-line command text) is written as \n
+// inside the quotes; the recorders escape `\` first, so a backslash
+// followed by `n` in a value arrives as \\n and stays two characters. Any
+// other character after a backslash is kept together with the backslash.
+//
+// The stream is bytes, not text: a value is sent as the shell holds it, and
+// a shell value need not be UTF-8 (`$'\x80'`). `read_event_line` decodes
+// each line with every invalid UTF-8 sequence replaced by U+FFFD, the form
+// a trace String can hold, so such a value does not end the stream.
 
 use std::collections::HashMap;
 use std::fmt;
+use std::io::{self, BufRead};
+
+/// Read the next event line from `reader` into `buf`, and return it without
+/// its line terminator (`\n`, or `\r\n`, as `BufRead::lines` strips), or
+/// `None` at the end of the stream.
+///
+/// Unlike `BufRead::lines`, a line that is not valid UTF-8 is not an error:
+/// each invalid sequence is replaced by U+FFFD (`String::from_utf8_lossy`).
+/// The recorders send values as the shell holds them, and one invalid byte
+/// in a variable's value must not end the recording.
+/// See: https://doc.rust-lang.org/std/string/struct.String.html#method.from_utf8_lossy
+pub fn read_event_line<R: BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+) -> io::Result<Option<String>> {
+    buf.clear();
+    if reader.read_until(b'\n', buf)? == 0 {
+        return Ok(None);
+    }
+    if buf.last() == Some(&b'\n') {
+        buf.pop();
+        if buf.last() == Some(&b'\r') {
+            buf.pop();
+        }
+    }
+    Ok(Some(String::from_utf8_lossy(buf).into_owned()))
+}
 
 /// All event types that can appear in the wire protocol.
 #[derive(Debug, Clone, PartialEq)]
@@ -103,7 +138,9 @@ impl std::error::Error for ParseError {}
 /// Parse a sequence of `key=value` pairs from the remainder of a line.
 ///
 /// Values may be unquoted (no spaces) or double-quoted (spaces allowed).
-/// Inside quoted values, `\"` produces a literal `"` and `\\` produces `\`.
+/// Inside quoted values, `\"` produces a literal `"`, `\\` produces `\` and
+/// `\n` produces a newline; any other backslash is kept with the character
+/// after it.
 pub fn parse_key_values(rest: &str) -> Result<HashMap<String, String>, ParseError> {
     let mut map = HashMap::new();
     let chars: Vec<char> = rest.chars().collect();
@@ -154,6 +191,10 @@ pub fn parse_key_values(rest: &str) -> Result<HashMap<String, String>, ParseErro
                         }
                         '\\' => {
                             value.push('\\');
+                            i += 2;
+                        }
+                        'n' => {
+                            value.push('\n');
                             i += 2;
                         }
                         other => {
@@ -575,6 +616,92 @@ mod tests {
                 type_flag: "s".to_string(),
             }
         );
+    }
+
+    // Codetracer-pm issue
+    // `2026-11-15-shell-recorders-record-string-values-in-declare-p-quoting-instead-of-the-value`:
+    // a value with a newline must reach the trace, and the line protocol
+    // cannot carry a raw one. Spec `Recording-Backends/Shell-Recorder.md`,
+    // "Wire Protocol (FD 3)", "Value Quoting": a newline is written `\n`
+    // inside the double quotes.
+    #[test]
+    fn test_parse_quoted_newline_escape() {
+        let event = parse_line(r#"VAR name=multi value="line1\nline2" type=s"#).unwrap();
+        assert_eq!(
+            event,
+            WireEvent::Var {
+                name: "multi".to_string(),
+                value: "line1\nline2".to_string(),
+                type_flag: "s".to_string(),
+            }
+        );
+
+        // A command text over several lines, and newlines at either end.
+        assert_eq!(
+            parse_line(r#"ERROR cmd="\nfalse\n&& true\n" status=1"#).unwrap(),
+            WireEvent::Error {
+                cmd: "\nfalse\n&& true\n".to_string(),
+                status: 1,
+            }
+        );
+    }
+
+    // The recorders escape `\` before they escape a newline, so `\\n` on
+    // the wire is a backslash followed by the letter `n`, never a newline;
+    // and `\\` followed by `\n` is a backslash and then a newline.
+    #[test]
+    fn test_parse_escaped_backslash_before_n_is_not_a_newline() {
+        assert_eq!(
+            parse_line(r#"WRITE content="C:\\new\\name""#).unwrap(),
+            WireEvent::Write {
+                content: r"C:\new\name".to_string(),
+            }
+        );
+        assert_eq!(
+            parse_line(r#"WRITE content="end\\\nnext""#).unwrap(),
+            WireEvent::Write {
+                content: "end\\\nnext".to_string(),
+            }
+        );
+        // An escape the protocol does not define keeps its backslash.
+        assert_eq!(
+            parse_line(r#"WRITE content="tab\there""#).unwrap(),
+            WireEvent::Write {
+                content: r"tab\there".to_string(),
+            }
+        );
+    }
+
+    // A value that is not UTF-8 reaches the writer as raw bytes now that the
+    // recorders send a variable's value instead of the shell's `$'...'`
+    // spelling of it. The line is decoded lossily, and the lines after it
+    // are still read.
+    #[test]
+    fn test_read_event_line_replaces_invalid_utf8_and_goes_on() {
+        let input: &[u8] =
+            b"VAR name=c value=\x80\xff type=s\nSTEP file=/a.sh line=2\r\nEXIT code=0";
+        let mut reader = io::BufReader::new(input);
+        let mut buf = Vec::new();
+        let first = read_event_line(&mut reader, &mut buf).unwrap().unwrap();
+        assert_eq!(first, "VAR name=c value=\u{FFFD}\u{FFFD} type=s");
+        assert_eq!(
+            parse_line(&first).unwrap(),
+            WireEvent::Var {
+                name: "c".to_string(),
+                value: "\u{FFFD}\u{FFFD}".to_string(),
+                type_flag: "s".to_string(),
+            }
+        );
+        assert_eq!(
+            read_event_line(&mut reader, &mut buf).unwrap().as_deref(),
+            Some("STEP file=/a.sh line=2")
+        );
+        // The last line needs no terminator.
+        assert_eq!(
+            read_event_line(&mut reader, &mut buf).unwrap().as_deref(),
+            Some("EXIT code=0")
+        );
+        assert_eq!(read_event_line(&mut reader, &mut buf).unwrap(), None);
     }
 
     #[test]

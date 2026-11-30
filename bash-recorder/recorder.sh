@@ -160,12 +160,14 @@ _ct_remove_scratch_dir() {
 # Quote a value for the wire protocol, without a subshell: sets `_ct_qv`.
 #
 # The writer ends an unquoted value at the first whitespace and reads a
-# double-quoted value with `\"` and `\\` escapes (`parse_key_values` in
+# double-quoted value with `\"`, `\\` and `\n` escapes (`parse_key_values` in
 # crates/ct-shell-trace-writer/src/wire_protocol.rs). Every free-form value
 # an event carries goes through here: variable and argument values, command
 # texts, and every path and function name, which may hold a space, a tab, a
-# `"` or a `\` like any other string. A newline cannot be carried by this
-# line protocol at all, quoted or not.
+# `"` or a `\` like any other string. A newline, which would end the event
+# line, is written as the two characters `\n` inside the quotes; `\` is
+# escaped first, so a backslash followed by `n` in the value arrives as
+# `\\n` and is not read as a newline.
 #
 # It runs inside the DEBUG trap, so it sets a variable instead of printing
 # into a `$(...)` that would fork each time (and, before Bash 5.1, break the
@@ -179,6 +181,7 @@ _ct_inline_quote() {
     if [[ "$_ct_qv" == *[[:space:]\"\\]* ]]; then
         _ct_qv="${_ct_qv//\\/\\\\}"
         _ct_qv="${_ct_qv//\"/\\\"}"
+        _ct_qv="${_ct_qv//$'\n'/\\n}"
         _ct_qv="\"$_ct_qv\""
     fi
 }
@@ -560,21 +563,62 @@ _ct_trapped_command() {
     fi
 }
 
-# Snapshot all variable names that exist BEFORE the target script runs.
-# Any variable not in this set was created by the user script and should be captured.
-declare -A _ct_baseline_vars
-while IFS= read -r _ct_baseline_line; do
-    if [[ "$_ct_baseline_line" =~ ^declare\ +[-[:alpha:]]+\ +([_[:alpha:]][_[:alnum:]]*)= ]] ||
-       [[ "$_ct_baseline_line" =~ ^declare\ +[-[:alpha:]]+\ +([_[:alpha:]][_[:alnum:]]*) ]]; then
-        _ct_baseline_vars["${BASH_REMATCH[1]}"]=1
-    fi
-done <<< "$(declare -p 2>/dev/null)"
-# Also add BASH_REMATCH itself to baseline since the regex above created/modified it
-_ct_baseline_vars["BASH_REMATCH"]=1
+# Whether `declare -p` prints a value holding a newline across lines.
+#
+# Bash 5.2 and later print such a value in `$'...'` form, so every
+# declaration is one line: `declare -- multi=$'line1\nline2'`, and an array
+# `declare -a arr=([0]="x" [1]=$'y\nz')`. Bash 4.0 prints it inside double
+# quotes with the newline itself, so the declaration goes on over the
+# following lines: `declare -- multi="line1` and then `line2"`, and an array
+# `declare -a arr='([0]="x" [1]="y` and then `z")'`; so do 4.2 and 4.3.
+# Bash 4.4 to 5.1 print a scalar that way and an array's elements in
+# `$'...'` form. A line that continues a value can look like a declaration
+# of its own (a value `$'x\ndeclare -- phantom="y"'`), and must not be read
+# as one, or the script would be recorded with a variable it never set (see
+# `_ct_capture_variables`).
+#
+# Probed once, here, rather than decided by version number: a probe
+# variable holding a newline is printed to a file of the scratch directory
+# and read back (no `$(...)`, as in `_ct_capture_variables`). It is unset
+# again before the variable baseline below is taken.
+_ct_decl_multiline=0
+_ct_decl_probe=$'a\nb'
+_ct_decl_probe_lines=0
+if { declare -p _ct_decl_probe >| "$_ct_scratch_dir/decl-probe"; } 2>/dev/null; then
+    while IFS= read -r _ct_decl_probe_line; do
+        _ct_decl_probe_lines=$(( _ct_decl_probe_lines + 1 ))
+    done < "$_ct_scratch_dir/decl-probe"
+    (( _ct_decl_probe_lines > 1 )) && _ct_decl_multiline=1
+fi
+unset _ct_decl_probe _ct_decl_probe_line _ct_decl_probe_lines
+
+# A line that starts a declaration: the flags, the name, the `=` if a
+# value follows, and how the value starts: a `"` with the character after
+# it, if any (none: the line may end with the opening quote), or the `'(` of
+# an array in the wrapper. One match per line gives everything
+# `_ct_capture_variables` needs to know before the end of the line.
+_ct_decl_re='^declare +([-[:alpha:]]+) +([_[:alpha:]][_[:alnum:]]*)(=("(.)?|'"'"'\()?)?'
+
+# Status 0 when $1, a line of `declare -p` that ends with `\"`, ends a value
+# in double quotes there: when an even number of backslashes comes before
+# its last `"` (see `_ct_capture_variables`). Called only for such a line,
+# which is rare; it runs no regular expression, so the caller's
+# BASH_REMATCH is kept.
+_ct_decl_closing_quote() {
+    local _ct_t="${1%\"}" _ct_n=0
+    while [[ "$_ct_t" == *\\ ]]; do
+        _ct_t="${_ct_t%\\}"
+        _ct_n=$(( _ct_n + 1 ))
+    done
+    (( _ct_n % 2 == 0 ))
+}
 
 # Capture all user-visible variables and emit VAR events.
 # Called after each STEP event to record variable state.
-# Only captures variables NOT in the baseline snapshot (i.e., user-created variables).
+# Only captures variables NOT in the baseline snapshot (i.e., user-created
+# variables). Called once with `baseline` before the script runs, it takes
+# that snapshot instead (`_ct_baseline_vars`, below): the baseline and every
+# step read the same declarations the same way.
 #
 # `declare -p` is written to a file of the scratch directory and read back,
 # rather than captured with `$(declare -p)`, because the DEBUG trap must not
@@ -603,26 +647,106 @@ _ct_baseline_vars["BASH_REMATCH"]=1
 # snapshot of every subshell the script started (each command substitution
 # leaves one, of the size of the whole `declare -p`) does not stay in the
 # directory until the recording ends.
+#
+# Reading the declarations. Each line that starts a declaration gives the
+# flags and the name; the value of a scalar is read from the variable
+# itself, and the text after the `=` is used only for an array or a
+# nameref (flag `a`, `A` or `n`). In the multi-line mode of
+# `_ct_decl_multiline`, `_ct_decl_open` is nonzero while a declaration goes
+# on over the following lines: 1 for a value in double quotes that is not
+# closed yet, 2 for an array in the `'(...)'` wrapper that is not closed
+# yet. A line read while it is nonzero continues that declaration and is
+# never read as a declaration of its own.
+#
+# Inside the double quotes Bash escapes `"`, `\`, `$` and `` ` `` with a
+# backslash, and prints a newline as itself. So the only `"` not preceded
+# by an escaping backslash are the opening and the closing quote, and a
+# value is closed by a line that ends with a `"` after an even number of
+# backslashes (a lone backslash at the end of a line cannot be an escape,
+# since a backslash itself is printed `\\`). The opening quote follows the
+# `=`, so a count of the backslashes before the closing one stops there.
+# See: https://www.gnu.org/software/bash/manual/html_node/Double-Quotes.html
+# The elements of an array in the wrapper are in double quotes too, and a
+# single quote inside the wrapper is printed `'\''`, so the wrapper's own
+# closing `)'` is the only place where a line can end with `)` and a single
+# quote: `)'\''` ends with two single quotes.
+#
+# Every line of every step goes through this loop, so it runs as few
+# commands per line as it can: under the recorder's `extdebug` and
+# `functrace` each command, and each function call, costs, and a parser
+# called per line made a recording under Bash 4.0 take about twice as long
+# as before. The usual line takes one match of `_ct_decl_re` and, in the
+# multi-line mode, one suffix match for where it ends; only a line that
+# ends with `\"` calls `_ct_decl_closing_quote`. Never a scan of the line:
+# a scan by pattern substitution (`${text//[!\"]/}`) takes Bash 4.0 more
+# than a minute for a value of 20 kB.
 _ct_capture_variables() {
     local _ct_vars_file="$_ct_scratch_dir/vars.$BASHPID"
     { declare -p >| "$_ct_vars_file"; } 2>/dev/null || return 0
     [[ -r "$_ct_vars_file" ]] || return 0
 
-    local _ct_decl_line
+    local _ct_baseline=0
+    [[ "${1-}" == baseline ]] && _ct_baseline=1
+    # An array whose declaration goes on over several lines is emitted once
+    # its last line has been read: `_ct_pending_name` names it, and
+    # `_ct_pending_text` holds its text so far.
+    local _ct_decl_line _ct_pending_name="" _ct_pending_text="" _ct_pending_type=""
+    local _ct_flags _ct_varname _ct_type_flag _ct_value _ct_decl_open=0
     while IFS= read -r _ct_decl_line; do
-        # Skip empty lines
-        [[ -z "$_ct_decl_line" ]] && continue
+        if (( _ct_decl_open )); then
+            # A line that continues the declaration before it: is it the
+            # last one?
+            if (( _ct_decl_open == 2 )); then
+                [[ "$_ct_decl_line" == *\)\' ]] && _ct_decl_open=0
+            elif [[ "$_ct_decl_line" == \" || "$_ct_decl_line" == *[!\\]\" ]] ||
+                 { [[ "$_ct_decl_line" == *\" ]] && _ct_decl_closing_quote "$_ct_decl_line"; }; then
+                _ct_decl_open=0
+            fi
+            # It completes a pending array.
+            if [[ -n "$_ct_pending_name" ]]; then
+                _ct_pending_text+=$'\n'"$_ct_decl_line"
+                if (( ! _ct_decl_open )); then
+                    _ct_emit_array_var "$_ct_pending_name" "$_ct_pending_text" "$_ct_pending_type"
+                    _ct_pending_name=""
+                fi
+            fi
+            continue
+        fi
+        [[ "$_ct_decl_line" =~ $_ct_decl_re ]] || continue
+        if (( _ct_decl_multiline )); then
+            # Does the declaration go on over the following lines? The usual
+            # line, a value in double quotes that it closes, takes one match.
+            case "${BASH_REMATCH[4]}" in
+                \"?)
+                    [[ "$_ct_decl_line" == *[!\\]\" ]] ||
+                        { [[ "$_ct_decl_line" == *\" ]] && _ct_decl_closing_quote "$_ct_decl_line"; } ||
+                        _ct_decl_open=1
+                    ;;
+                \")
+                    # The line may end with the opening quote, so that the
+                    # value starts with a newline. (`.` in `_ct_decl_re`
+                    # matches no byte that is not a character of the locale,
+                    # so the comparison tells this from a value that starts
+                    # with one.)
+                    if [[ "$_ct_decl_line" == "${BASH_REMATCH[0]}" ]]; then
+                        _ct_decl_open=1
+                    else
+                        [[ "$_ct_decl_line" == *[!\\]\" ]] ||
+                            { [[ "$_ct_decl_line" == *\" ]] && _ct_decl_closing_quote "$_ct_decl_line"; } ||
+                            _ct_decl_open=1
+                    fi
+                    ;;
+                \'\()
+                    [[ "$_ct_decl_line" == *\)\' ]] || _ct_decl_open=2
+                    ;;
+            esac
+        fi
+        # Nothing below runs a regular expression until the next line, so
+        # BASH_REMATCH still holds this line's match where it is read.
+        _ct_varname="${BASH_REMATCH[2]}"
 
-        # Pattern: declare [-flags] name="value" or declare [-flags] name
-        local _ct_flags=""
-        local _ct_varname=""
-        if [[ "$_ct_decl_line" =~ ^declare\ +([-[:alpha:]]+)\ +([_[:alpha:]][_[:alnum:]]*)= ]]; then
-            _ct_flags="${BASH_REMATCH[1]}"
-            _ct_varname="${BASH_REMATCH[2]}"
-        elif [[ "$_ct_decl_line" =~ ^declare\ +([-[:alpha:]]+)\ +([_[:alpha:]][_[:alnum:]]*) ]]; then
-            _ct_flags="${BASH_REMATCH[1]}"
-            _ct_varname="${BASH_REMATCH[2]}"
-        else
+        if (( _ct_baseline )); then
+            _ct_baseline_vars["$_ct_varname"]=1
             continue
         fi
 
@@ -636,7 +760,8 @@ _ct_capture_variables() {
         [[ "$_ct_varname" == READLINE_* ]] && continue
 
         # Determine type flag from declare flags
-        local _ct_type_flag="s"
+        _ct_flags="${BASH_REMATCH[1]}"
+        _ct_type_flag="s"
         if [[ "$_ct_flags" == *A* ]]; then
             _ct_type_flag="A"
         elif [[ "$_ct_flags" == *a* ]]; then
@@ -645,24 +770,80 @@ _ct_capture_variables() {
             _ct_type_flag="i"
         fi
 
-        # Extract value: everything after the first =
-        local _ct_value=""
-        if [[ "$_ct_decl_line" =~ ^declare\ +[-[:alpha:]]+\ +[_[:alpha:]][_[:alnum:]]*=(.*) ]]; then
-            _ct_value="${BASH_REMATCH[1]}"
-            # Remove surrounding quotes if present
-            if [[ "$_ct_value" == \"*\" ]]; then
-                _ct_value="${_ct_value:1:${#_ct_value}-2}"
-            elif [[ "$_ct_value" == \'*\' ]]; then
-                _ct_value="${_ct_value:1:${#_ct_value}-2}"
+        # The text after the `=`, for an array or a nameref (empty when
+        # there is none, as for `declare -a arr`).
+        _ct_value=""
+        if [[ -n "${BASH_REMATCH[3]}" && "$_ct_flags" == *[aAn]* ]]; then
+            _ct_value="${_ct_decl_line:${#BASH_REMATCH[0]}-${#BASH_REMATCH[4]}}"
+        fi
+
+        if [[ "$_ct_type_flag" == [aA] ]]; then
+            # An array is recorded as its declaration text (the trace bridge
+            # stores it as a String). One that goes on over more lines is
+            # completed from them first.
+            if (( _ct_decl_open )); then
+                _ct_pending_name=$_ct_varname
+                _ct_pending_text=$_ct_value
+                _ct_pending_type=$_ct_type_flag
+            else
+                _ct_emit_array_var "$_ct_varname" "$_ct_value" "$_ct_type_flag"
             fi
+            continue
+        fi
+
+        if [[ "$_ct_flags" == *n* ]]; then
+            # A nameref is recorded as the name it refers to, which is its
+            # declaration text: a variable name needs no escapes.
+            _ct_strip_outer_quotes "$_ct_value"
+            _ct_value=$_ct_sv
+        else
+            # A scalar: the value is read from the variable itself, not
+            # undone from Bash's quoting of it, which escapes `"`, `\`, `$`
+            # and `` ` `` and prints control characters in `$'...'` form
+            # (Bash 5.2 and later) or a newline across lines (before 5.2).
+            # The default keeps a declared but unset variable
+            # (`declare -- x`, no `=`) from failing under the script's
+            # `set -u`.
+            _ct_value=${!_ct_varname-}
         fi
 
         # Emit VAR event with quoted value
         _ct_inline_quote "$_ct_value"
         printf 'VAR name=%s value=%s type=%s\n' "$_ct_varname" "$_ct_qv" "$_ct_type_flag" >&"$_ct_events_fd"
     done < "$_ct_vars_file"
+    # A declaration the file ended inside of (it cannot be, unless the file
+    # was cut short) is emitted with the text that was read.
+    if [[ -n "$_ct_pending_name" ]]; then
+        _ct_emit_array_var "$_ct_pending_name" "$_ct_pending_text" "$_ct_pending_type"
+    fi
     { : >| "$_ct_vars_file"; } 2>/dev/null
     return 0
+}
+
+# Snapshot all variable names that exist BEFORE the target script runs.
+# Any variable not in this set was created by the user script and should be captured.
+declare -A _ct_baseline_vars
+_ct_capture_variables baseline
+# Also add BASH_REMATCH itself to baseline since the regex above created/modified it
+_ct_baseline_vars["BASH_REMATCH"]=1
+
+# Remove one pair of quotes around $1, double or single, if it has them:
+# sets `_ct_sv`.
+_ct_strip_outer_quotes() {
+    _ct_sv="$1"
+    if [[ "$_ct_sv" == \"*\" || "$_ct_sv" == \'*\' ]]; then
+        _ct_sv="${_ct_sv:1:${#_ct_sv}-2}"
+    fi
+}
+
+# Emit the VAR event of the array $1, of type $3 (`a` or `A`), from $2, the
+# text after the `=` of its declaration. The text is recorded with its outer
+# quotes removed: `([0]="x" [1]="y")`, or, from the `'(...)'` form of Bash
+# 4.0, the same with the elements as that Bash prints them.
+_ct_emit_array_var() {
+    _ct_strip_outer_quotes "$2"
+    _ct_inline_quote "$_ct_sv"
+    printf 'VAR name=%s value=%s type=%s\n' "$1" "$_ct_qv" "$3" >&"$_ct_events_fd"
 }
 
 # ---------------------------------------------------------------------------

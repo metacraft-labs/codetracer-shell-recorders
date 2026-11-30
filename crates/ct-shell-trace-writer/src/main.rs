@@ -1,5 +1,5 @@
 use std::fs;
-use std::io::{self, BufRead};
+use std::io;
 use std::path::PathBuf;
 use std::process;
 
@@ -141,12 +141,14 @@ fn main() {
     let mut bridge = TraceBridge::new(&cli.output_dir, &cli.program, &cli.args);
 
     let stdin = io::stdin();
-    let reader = stdin.lock();
+    let mut reader = stdin.lock();
     let mut got_exit = false;
+    let mut buf = Vec::new();
 
-    for (line_number, line_result) in reader.lines().enumerate() {
-        let line = match line_result {
-            Ok(l) => l,
+    for line_number in 0.. {
+        let line = match wire_protocol::read_event_line(&mut reader, &mut buf) {
+            Ok(Some(l)) => l,
+            Ok(None) => break,
             Err(e) => {
                 eprintln!(
                     "ct-shell-trace-writer: error reading stdin at line {}: {}",

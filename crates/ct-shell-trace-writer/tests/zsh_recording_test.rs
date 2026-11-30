@@ -270,6 +270,19 @@ fn test_zsh_variable_capture() {
     );
 }
 
+// Issue `2026-11-15-shell-recorders-record-string-values-in-declare-p-quoting-instead-of-the-value`:
+// the recorder took a value from its `typeset -p` text and stripped one
+// pair of outer quotes, so a value zsh prints in `$'...'` form (a newline,
+// a carriage return) was recorded as that spelling. Spec
+// `Recording-Backends/Shell-Recorder.md`, "Variable Capture": the value is
+// the printed value text with its quoting removed as zsh removes it, and
+// the recorded string is the variable's value, byte for byte.
+#[test]
+fn test_zsh_string_values_are_recorded_exactly() {
+    require_zsh!();
+    common::check_string_values_are_recorded_exactly(&common::ZSH);
+}
+
 /// Environment for the exported-variable tests: an inherited `HOME` the test
 /// controls, so that "HOME is not recorded" is a claim about a variable that
 /// really is in the script's environment, and one more inherited variable
@@ -1128,6 +1141,37 @@ fn e2e_cross_shell_exported_variables() {
     );
     assert_no_inherited_vars(&bash_vars, "bash exported.sh");
     assert_no_inherited_vars(&zsh_vars, "zsh exported.zsh");
+}
+
+// Issue `2026-11-15-shell-recorders-record-string-values-in-declare-p-quoting-instead-of-the-value`,
+// spec `CLI/recorders/shell.md` "Rules": both shells produce interchangeable
+// traces, and `Recording-Backends/Shell-Recorder.md` "Variable Capture":
+// the recorded string is identical across shells. The same script records
+// the same variables with the same texts in both.
+#[test]
+fn e2e_cross_shell_string_values() {
+    require_zsh!();
+    let bash_vars = common::record_string_values(&common::BASH);
+    let zsh_vars = common::record_string_values(&common::ZSH);
+
+    assert_eq!(
+        common::var_names(&zsh_vars),
+        common::var_names(&bash_vars),
+        "zsh and bash must record the same variables at the last step"
+    );
+    // The texts, not the whole records: a type id is a number each trace
+    // assigns in its own registration order.
+    let text = |vars: &[(String, ValueRecord)], name: &str| match common::var(vars, name) {
+        Some(ValueRecord::String { text, .. }) => text.clone(),
+        other => panic!("{name}: expected a String, got {other:?}"),
+    };
+    for (name, _) in common::STRING_VALUES {
+        assert_eq!(
+            text(&zsh_vars, name),
+            text(&bash_vars, name),
+            "zsh and bash must record the same text for {name}"
+        );
+    }
 }
 
 // ============================================================================

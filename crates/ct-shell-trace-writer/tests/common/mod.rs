@@ -278,6 +278,103 @@ pub fn assert_string(value: Option<&ValueRecord>, expected: &str, what: &str) {
     }
 }
 
+// ============================================================================
+// String values
+// ============================================================================
+//
+// Codetracer-pm issue
+// `2026-11-15-shell-recorders-record-string-values-in-declare-p-quoting-instead-of-the-value`:
+// the recorders took a value from the text `declare -p` (Bash) or
+// `typeset -p` (Zsh) prints and stripped one pair of outer quotes, so the
+// trace held the shell's quoting (`say \"hi\"`, `cost \$5`, `C:\\dir`,
+// `$'line1\nline2'`) instead of the value. Spec
+// `Recording-Backends/Shell-Recorder.md`, "Variable Capture": the recorded
+// string is the variable's value, byte for byte, and the same in both
+// shells; `CLI/recorders/shell.md`, "Rules": both shells produce
+// interchangeable traces.
+
+/// The string variables of the `string_values` fixtures, with their values.
+/// The first five are the issue's; the others are further characters the
+/// shells quote, a value whose second line looks like a declaration, and
+/// two bytes that are not UTF-8, which a trace String holds as U+FFFD each
+/// (`read_event_line` in wire_protocol.rs).
+pub const STRING_VALUES: &[(&str, &str)] = &[
+    ("quoted", "say \"hi\""),
+    ("dollar", "cost $5"),
+    ("back", "C:\\dir"),
+    ("tick", "a`b"),
+    ("multi", "line1\nline2"),
+    ("bait", "x\ndeclare -- phantom=\"injected\""),
+    ("cr", "a\rb"),
+    ("apos", "it's"),
+    ("empty", ""),
+    ("trail", "end\\"),
+    ("high", "\u{FFFD}\u{FFFD}"),
+];
+
+/// Record `shell`'s `string_values` fixture with the writer this test run
+/// built, and return the variables of its last step, after checking that
+/// the script itself saw the values.
+pub fn record_string_values(shell: &Shell) -> Vec<(String, ValueRecord)> {
+    let (out, output) = run_launcher_with_built_writer(shell, &shell.fixture("string_values"));
+    assert!(
+        output.status.success(),
+        "{} string_values: the launcher failed: {}",
+        shell.interpreter,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "say \"hi\"|cost $5|C:\\dir|a`b|11\n",
+        "{} string_values: the script's own output",
+        shell.interpreter
+    );
+    last_step_vars(out.path())
+}
+
+/// Assert that every variable of the `string_values` fixture is recorded as
+/// a String whose text is exactly its value, and that no other variable is
+/// recorded: in particular no `phantom` made from the second line of a
+/// value. The array `lines` is recorded as its declaration text (see
+/// `value_record_for_flag` in trace_bridge.rs), which must be complete: it
+/// holds the text after its element's newline.
+pub fn check_string_values_are_recorded_exactly(shell: &Shell) {
+    let vars = record_string_values(shell);
+    // Every mismatch is reported, not only the first.
+    let mut wrong: Vec<String> = STRING_VALUES
+        .iter()
+        .filter_map(|(name, value)| match var(&vars, name) {
+            Some(ValueRecord::String { text, .. }) if text == value => None,
+            other => Some(format!("{name}: expected String {value:?}, got {other:?}")),
+        })
+        .collect();
+    let mut expected: Vec<String> = STRING_VALUES
+        .iter()
+        .map(|(name, _)| name.to_string())
+        .chain(std::iter::once("lines".to_string()))
+        .collect();
+    expected.sort();
+    if var_names(&vars) != expected {
+        wrong.push(format!(
+            "recorded variables: expected {expected:?}, got {:?}",
+            var_names(&vars)
+        ));
+    }
+    match var(&vars, "lines") {
+        Some(ValueRecord::String { text, .. }) if text.contains("phantom=") => {}
+        other => wrong.push(format!(
+            "lines: expected its whole declaration text, with the element's \
+             second line, got {other:?}"
+        )),
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} string_values, at the last step:\n{}",
+        shell.interpreter,
+        wrong.join("\n")
+    );
+}
+
 /// Every call in the trace, in call-key order, as (function name, decoded
 /// return value). A frame that finalisation closed because no `RETURN` or
 /// `EXIT` event reached it decodes to a non-`Int` value (`Void`).
