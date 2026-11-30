@@ -15,6 +15,13 @@ codetracer-zsh-recorder --help
 codetracer-zsh-recorder --version
 ```
 
+Recording needs an open-files limit (`ulimit -n`) of at least 17: zsh puts
+its own descriptors at 10 or above, and the recording takes up to four of them
+on top of the script's. Under a lower limit `codetracer-zsh-recorder` exits 1
+with a message naming the limit and runs nothing; with
+`CODETRACER_ZSH_RECORDER_DISABLED` set it runs the script as usual.
+`--help` and `--version` need a limit of 13.
+
 The recorder follows the CLI conventions shared by every CodeTracer recorder:
 
 | Convention          | Compliance                                                                     |

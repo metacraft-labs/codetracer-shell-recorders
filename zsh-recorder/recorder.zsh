@@ -49,12 +49,29 @@ _ct_target_script="${_ct_target_script:a}"
 # the spec names. The variable carries the `_ct_` prefix, so the variable
 # capture skips it like the recorder's other state.
 # See: https://zsh.sourceforge.io/Doc/Release/Redirection.html (Opening file descriptors in variables)
-if ! { : >&3 } 2>/dev/null; then
-    echo "recorder.zsh: FD 3 is not open; run the recorder through launcher.zsh" >&2
+#
+# The move is checked: a non-interactive zsh does not exit when a
+# redirection on `exec` fails, it returns non-zero and carries on, so the
+# script would run with no event channel and the writer would get an empty
+# stream. Spec `CLI/recorders/shell.md`, "Rules": the recording fails rather
+# than letting the script run unrecorded. It fails when FD 3 is not open (the
+# recorder was not started by launcher.zsh), and when no descriptor of 10 or
+# above is free under the open-files limit; codetracer-zsh-recorder refuses
+# such a limit before zsh starts, so the second is left to a recorder started
+# otherwise. zsh's own diagnostic, printed just before ours, says which
+# ("3: bad file descriptor", "3: too many open files").
+#
+# No separate probe of FD 3 comes first, because one (`{ : >&3 } 2>/dev/null`)
+# needs free descriptors of 10 or above itself, to save FD 1 and FD 2 in, and
+# would report FD 3 closed whenever those are missing. For the same reason the
+# message is written with `print -u2`, which writes to FD 2 directly, and not
+# with `echo ... >&2`.
+# See: https://zsh.sourceforge.io/Doc/Release/Shell-Builtin-Commands.html#index-exec
+typeset -i _ct_events_fd
+if ! exec {_ct_events_fd}>&3 3>&-; then
+    print -u2 -r -- "recorder.zsh: cannot move the event stream from FD 3 to a descriptor of 10 or above (FD 3 is not open, or no descriptor of 10 or above is free under the open-files limit); the script was not run. Run the recorder through codetracer-zsh-recorder."
     exit 1
 fi
-typeset -i _ct_events_fd
-exec {_ct_events_fd}>&3 3>&-
 
 # Quote a value for the wire protocol: sets `_ct_qv` to the quoted form of
 # $1. Avoids subshell $() which interacts badly with the DEBUG trap.
@@ -157,10 +174,19 @@ _ct_native_path "$_ct_target_script"
 _ct_target_script_native="$_ct_np"
 
 # Emit START event
+#
+# The write is checked for the same reason as the move above: a failed
+# `printf` (the event file's filesystem is full, say) does not stop zsh, and
+# the script would run with no START, so unrecorded. Stopping here also keeps
+# the launcher's reading of an empty event file true: the recorder stopped
+# before the script ran (launcher.zsh, after the trace writer).
 _ct_inline_quote "$_ct_target_script_native"
 _ct_target_script_q=$_ct_qv
 _ct_inline_quote "$ZSH_VERSION"
-printf 'START program=%s shell=zsh shell_version=%s\n' "$_ct_target_script_q" "$_ct_qv" >&$_ct_events_fd
+if ! printf 'START program=%s shell=zsh shell_version=%s\n' "$_ct_target_script_q" "$_ct_qv" >&$_ct_events_fd; then
+    print -u2 -r -- "recorder.zsh: cannot write the START event to FD $_ct_events_fd; the script was not run"
+    exit 1
+fi
 
 # Register the main script path
 printf 'PATH file=%s\n' "$_ct_target_script_q" >&$_ct_events_fd

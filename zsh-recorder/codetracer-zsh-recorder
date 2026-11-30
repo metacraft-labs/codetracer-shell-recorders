@@ -1,4 +1,78 @@
 #!/usr/bin/env bash
 # Wrapper script that provides a standard binary name for the zsh recorder.
 # The ct binary finds this via PATH using findTool("codetracer-zsh-recorder").
+#
+# It also refuses an open-files limit too low to record under, before zsh
+# starts. Zsh keeps descriptors 0-9 for the script and puts every descriptor
+# of its own (the file it is reading, each pipe of a `$(...)`, the copy of a
+# descriptor a redirection saves) at 10 or above, and the recording takes
+# several of those on top of the script's own: the launcher's and the
+# recorder's script files, the event channel, and the pipes and saved
+# descriptors of the recorder's traps. Under a limit that leaves too few,
+# the launcher's own commands fail with messages about its internals, or the
+# recorder's traps fail and take the script's standard output with them,
+# while the run still exits 0 (codetracer-pm issue
+# `2026-11-24-zsh-recorder-under-a-low-open-files-limit-fails-silently-or-breaks-the-scripts-output`).
+# Spec `CLI/recorders/shell.md`, "Rules": below this limit the recording fails
+# with a message naming the limit, before the script runs.
+#
+# The check is made here, in Bash, because zsh cannot read the limit without
+# one of the descriptors that are missing: `$(ulimit -n)` needs a pipe at 10
+# or above. Bash places its pipes at the lowest free descriptors.
+# See: https://zsh.sourceforge.io/Doc/Release/Redirection.html
+#
+# The minimum is the lowest limit under which every Zsh fixture of
+# tests/fixtures/zsh records exactly as it does without a limit; the same
+# fixtures run unrecorded (`zsh <fixture>`) need 13, so the recording takes up
+# to four descriptors more than the script does. tests/test_zsh_recorder_cli.sh (T13)
+# checks both that the limit suffices and that one below it is refused.
+_ct_min_open_files=17
+
+# `--help` and `--version` record nothing, and spec
+# `Recorder-CLI-Conventions.md` §2 has them "always work", so they are held
+# only to the limit launcher.zsh needs to print them: below 13 its `$(...)`
+# for the version has no descriptor and the text comes out without the
+# version, with exit 0.
+_ct_min_open_files_info=13
+
+# _ct_asks_for_info ARGS... -- succeeds when launcher.zsh would answer ARGS
+# with its help or version text: a `--help`/`-h`/`--version`/`-V` among the
+# options before the script, read the way launcher.zsh's "Argument parsing"
+# loop reads them (an option's value is not an option).
+_ct_asks_for_info() {
+    while (( $# > 0 )); do
+        case "$1" in
+            --help | -h | --version | -V) return 0 ;;
+            --out-dir | -o)
+                (( $# >= 2 )) || return 1
+                shift 2
+                ;;
+            *) return 1 ;;
+        esac
+    done
+    return 1
+}
+
+# A run with recording disabled executes the script directly (launcher.zsh,
+# "CODETRACER_ZSH_RECORDER_DISABLED short-circuit"), so it needs no more
+# descriptors than the script does and is not refused. The values are the
+# ones launcher.zsh accepts.
+case "${CODETRACER_ZSH_RECORDER_DISABLED:-}" in
+    1 | true | TRUE | yes | YES) ;;
+    *)
+        _ct_open_files="$(ulimit -n)"
+        if [[ "$_ct_open_files" =~ ^[0-9]+$ ]]; then
+            if _ct_asks_for_info "$@"; then
+                if (( _ct_open_files < _ct_min_open_files_info )); then
+                    echo "codetracer-zsh-recorder: the open-files limit (ulimit -n) is $_ct_open_files, and printing the help or the version needs at least $_ct_min_open_files_info (raise it with 'ulimit -n $_ct_min_open_files_info')" >&2
+                    exit 1
+                fi
+            elif (( _ct_open_files < _ct_min_open_files )); then
+                echo "codetracer-zsh-recorder: the open-files limit (ulimit -n) is $_ct_open_files, and recording a Zsh script needs at least $_ct_min_open_files (raise it with 'ulimit -n $_ct_min_open_files'); nothing was run" >&2
+                exit 1
+            fi
+        fi
+        ;;
+esac
+
 exec "$(dirname "$0")/launcher.zsh" "$@"

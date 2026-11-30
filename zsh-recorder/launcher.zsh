@@ -26,21 +26,22 @@ set -eo pipefail
 _ct_script_dir="${0:A:h}"
 _ct_repo_root="${_ct_script_dir:h}"
 
-_ct_resolve_zsh() {
-    if [[ -n "${CODETRACER_ZSH:-}" ]]; then
-        printf '%s\n' "$CODETRACER_ZSH"
-    elif (( ${+commands[zsh]} )); then
-        printf '%s\n' "$commands[zsh]"
-    elif [[ -x "/proc/$$/exe" ]]; then
-        printf '%s\n' "/proc/$$/exe"
-    elif [[ -n "${SHELL:-}" && "${SHELL:t}" == "zsh" && -x "$SHELL" ]]; then
-        printf '%s\n' "$SHELL"
-    else
-        printf '%s\n' "zsh"
-    fi
-}
-
-_ct_zsh="$(_ct_resolve_zsh)"
+# The zsh that runs the recorder (or, with recording disabled, the script).
+# Assigned directly rather than through `$(...)`: a command substitution
+# needs a pipe at descriptors of 10 or above, and the disabled short-circuit
+# below must work under any open-files limit the script itself runs under
+# (codetracer-zsh-recorder checks the limit only for a recording).
+if [[ -n "${CODETRACER_ZSH:-}" ]]; then
+    _ct_zsh="$CODETRACER_ZSH"
+elif (( ${+commands[zsh]} )); then
+    _ct_zsh="$commands[zsh]"
+elif [[ -x "/proc/$$/exe" ]]; then
+    _ct_zsh="/proc/$$/exe"
+elif [[ -n "${SHELL:-}" && "${SHELL:t}" == "zsh" && -x "$SHELL" ]]; then
+    _ct_zsh="$SHELL"
+else
+    _ct_zsh="zsh"
+fi
 
 # ---------------------------------------------------------------------------
 # Version + help
@@ -334,6 +335,18 @@ fi
 # codetracer-trace-format `codetracer_trace_writer_ffi/src/writer.rs`).
 # https://doc.rust-lang.org/std/path/struct.Path.html#method.file_stem
 # `-f` rather than `-e`: a directory of that name is not a trace.
+#
+# An empty event file means the recorder stopped during its own setup (the
+# move of its event channel off FD 3 failed, or the START write did), before
+# it sourced the script, which it does only after a START it has checked was
+# written. The status is then the recorder's, not the script's, and the
+# recorder has already said why on stderr; reporting it as the script's would
+# point the reader at a script that never ran.
+#
+# The message is written with `print -u2`, which writes to FD 2 directly:
+# `echo ... >&2` needs a free descriptor of 10 or above to save FD 1 in, and
+# when descriptors are short it fails, and the launcher exits 1 saying
+# nothing.
 _ct_trace_base="${_ct_script_native##*/}"
 _ct_trace_stem="${_ct_trace_base%.*}"
 [[ -n "$_ct_trace_stem" ]] || _ct_trace_stem="$_ct_trace_base"
@@ -344,10 +357,12 @@ if (( _ct_writer_status != 0 )) || [[ ! -f "$_ct_trace_file" ]]; then
     else
         _ct_message="Error: recording failed: the trace writer finished without writing $_ct_trace_file"
     fi
-    if (( _ct_exit_code != 0 )); then
+    if [[ ! -s "$_ct_events_file" ]]; then
+        _ct_message+=" (the recorder stopped with status $_ct_exit_code before the script ran)"
+    elif (( _ct_exit_code != 0 )); then
         _ct_message+=" (the script exited with status $_ct_exit_code)"
     fi
-    echo "$_ct_message" >&2
+    print -u2 -r -- "$_ct_message"
     exit 1
 fi
 

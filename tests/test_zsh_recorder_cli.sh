@@ -478,8 +478,8 @@ done
 # named `<script>.ct` in the output directory: it cannot create the
 # container and exits 1, and a stale `args.ct` in a read-only output
 # directory must not pass for this run's trace. (The bash test's second
-# trigger, an open-files limit, does not reach the writer here: zsh refuses
-# the descriptor itself and the launcher stops earlier.)
+# trigger, an open-files limit, does not reach the writer here:
+# codetracer-zsh-recorder refuses such a limit before zsh starts; see T13.)
 # ---------------------------------------------------------------------------
 
 FAIL3_FIXTURE="${WORK_DIR}/args3.zsh"
@@ -586,6 +586,200 @@ for fixture in "${FIXTURES_ZSH}"/trap_exit_*.zsh; do
     || fail "T12 ${name}: expected one EXIT event, code=${native_rc}, last; got ${exits}, last event '${last}'"
   pass "T12 ${name}: exit ${native_rc}, EXIT code=${native_rc}"
 done
+
+# ---------------------------------------------------------------------------
+# T13. Under an open-files limit too low to record under, the recording fails
+# before the script runs, with exit 1 and a message naming the limit; at the
+# lowest limit the recorder accepts, every Zsh fixture records exactly as it
+# does without a limit. Spec `CLI/recorders/shell.md`, "Rules" ("The
+# open-files limit"); codetracer-pm issue
+# `2026-11-24-zsh-recorder-under-a-low-open-files-limit-fails-silently-or-breaks-the-scripts-output`.
+#
+# Before the fix, `echo "args: $*"` run as `ulimit -n N && exec
+# codetracer-zsh-recorder ...` exited 1 with messages about the launcher's
+# internal lines at 12, exited 1 saying nothing at 13, and at 14 exited 0
+# with a trace while the script's own `echo` failed ("cannot duplicate fd 1")
+# and the recorder warned about traps the script never replaced.
+#
+# The runs go through codetracer-zsh-recorder ($BIN), the installed entry
+# point, which is where the limit is checked: zsh cannot read the limit
+# without one of the descriptors that are missing. The limit is set in a
+# subshell so that it binds only the run.
+# ---------------------------------------------------------------------------
+
+# run_bin_limited <limit> <out-dir> [args...] -- runs `$BIN --out-dir <out-dir>
+# args...` under `ulimit -n <limit>`. Sets RUN_RC, RUN_STDOUT and RUN_STDERR.
+run_bin_limited() {
+  local limit="$1" out_dir="$2"
+  shift 2
+  RUN_RC=0
+  ( ulimit -n "${limit}" && exec "${BIN}" --out-dir "${out_dir}" "$@" ) \
+    </dev/null >"${WORK_DIR}/run.out" 2>"${WORK_DIR}/run.err" || RUN_RC=$?
+  RUN_STDOUT="$(cat "${WORK_DIR}/run.out")"
+  RUN_STDERR="$(cat "${WORK_DIR}/run.err")"
+}
+
+# The minimum is read from the refusal itself, so that the boundary checks
+# below follow the recorder's constant rather than a copy of it.
+run_bin_limited 11 "${WORK_DIR}/t13-probe" "${ARGS_FIXTURE}" one
+T13_MIN="$(sed -n 's/.*needs at least \([0-9][0-9]*\) .*/\1/p' <<< "${RUN_STDERR}")"
+[[ "${T13_MIN}" =~ ^[0-9]+$ ]] \
+  || fail "T13: under 'ulimit -n 11' the recorder must refuse and name the limit it needs; rc ${RUN_RC}; stdout: ${RUN_STDOUT}; stderr: ${RUN_STDERR}"
+# The minimum must lie above every limit the issue observed failing at (11
+# to 14; and 15, where only the simplest script records).
+(( T13_MIN > 15 )) \
+  || fail "T13: the minimum open-files limit ${T13_MIN} is one the issue observed failing at"
+
+for limit in $(seq 11 $((T13_MIN - 1))); do
+  label="T13 ulimit -n ${limit}"
+  out="${WORK_DIR}/t13-limit-${limit}"
+  run_bin_limited "${limit}" "${out}" "${ARGS_FIXTURE}" one
+  [[ "${RUN_RC}" == "1" ]] \
+    || fail "${label}: the recorder must exit 1, got ${RUN_RC}; stdout: ${RUN_STDOUT}; stderr: ${RUN_STDERR}"
+  [[ -z "${RUN_STDOUT}" ]] \
+    || fail "${label}: the script must not run; stdout: ${RUN_STDOUT}"
+  # Exactly the one message: nothing about the launcher's internals.
+  expected="codetracer-zsh-recorder: the open-files limit (ulimit -n) is ${limit}, and recording a Zsh script needs at least ${T13_MIN} (raise it with 'ulimit -n ${T13_MIN}'); nothing was run"
+  [[ "${RUN_STDERR}" == "${expected}" ]] \
+    || fail "${label}: stderr must be exactly the open-files-limit message; got: ${RUN_STDERR}"
+  [[ ! -e "${out}" ]] \
+    || fail "${label}: nothing may be written for a run that was refused: $(ls -A "${out}")"
+  pass "${label}: exit 1, script not run, stderr names the limit"
+done
+
+# A run with recording disabled executes the script directly and needs no
+# more descriptors than the script, so it is not refused.
+RUN_RC=0
+( ulimit -n 11 && CODETRACER_ZSH_RECORDER_DISABLED=1 exec "${BIN}" "${ARGS_FIXTURE}" one ) \
+  </dev/null >"${WORK_DIR}/run.out" 2>"${WORK_DIR}/run.err" || RUN_RC=$?
+[[ "${RUN_RC}" == "0" && "$(cat "${WORK_DIR}/run.out")" == "args: one" ]] \
+  || fail "T13 disabled under 'ulimit -n 11': the script must run; rc ${RUN_RC}; stdout: $(cat "${WORK_DIR}/run.out"); stderr: $(cat "${WORK_DIR}/run.err")"
+pass "T13 disabled under 'ulimit -n 11': the script runs unrecorded"
+
+# `--help` and `--version` record nothing and must always work (spec
+# `Recorder-CLI-Conventions.md` §2), so a limit below the recording minimum
+# does not refuse them: from the limit the launcher needs to print them up,
+# they print exactly what they print without a limit, and below it they are
+# refused with a message naming that limit, never answered without the
+# version. That limit is read from the refusal at 11, like the minimum.
+for flag in --help --version; do
+  "${BIN}" "${flag}" >"${WORK_DIR}/t13-info.ref" </dev/null \
+    || fail "T13 ${flag}: fails without a limit"
+  run_bin_limited 11 "${WORK_DIR}/t13-info" "${flag}"
+  T13_INFO_MIN="$(sed -n 's/.*printing the help or the version needs at least \([0-9][0-9]*\) .*/\1/p' <<< "${RUN_STDERR}")"
+  [[ "${T13_INFO_MIN}" =~ ^[0-9]+$ && "${T13_INFO_MIN}" -lt "${T13_MIN}" ]] \
+    || fail "T13 ${flag} under 'ulimit -n 11': must be refused with the limit printing it needs, below ${T13_MIN}; rc ${RUN_RC}; stdout: ${RUN_STDOUT}; stderr: ${RUN_STDERR}"
+  for limit in $(seq 11 $((T13_MIN - 1))); do
+    label="T13 ${flag} under 'ulimit -n ${limit}'"
+    run_bin_limited "${limit}" "${WORK_DIR}/t13-info" "${flag}"
+    if (( limit >= T13_INFO_MIN )); then
+      [[ "${RUN_RC}" == "0" && -z "${RUN_STDERR}" ]] \
+        || fail "${label}: must exit 0 with nothing on stderr; rc ${RUN_RC}; stderr: ${RUN_STDERR}"
+      cmp -s "${WORK_DIR}/run.out" "${WORK_DIR}/t13-info.ref" \
+        || fail "${label}: output differs from the run without a limit: ${RUN_STDOUT}"
+      pass "${label}: printed as without a limit"
+    else
+      expected="codetracer-zsh-recorder: the open-files limit (ulimit -n) is ${limit}, and printing the help or the version needs at least ${T13_INFO_MIN} (raise it with 'ulimit -n ${T13_INFO_MIN}')"
+      [[ "${RUN_RC}" == "1" && -z "${RUN_STDOUT}" && "${RUN_STDERR}" == "${expected}" ]] \
+        || fail "${label}: must exit 1 with only the open-files-limit message; rc ${RUN_RC}; stdout: ${RUN_STDOUT}; stderr: ${RUN_STDERR}"
+      pass "${label}: refused, stderr names the limit"
+    fi
+  done
+done
+
+# At the minimum, every fixture records as it does without a limit: the same
+# exit status, standard output and standard error, and the same decoded
+# trace. The fixtures run from their own directory, as the cargo tests run
+# them, with no arguments and no input.
+t13_count=0
+for fixture in "${FIXTURES_ZSH}"/*.zsh; do
+  name="$(basename "${fixture}" .zsh)"
+  for mode in free limited; do
+    out="${WORK_DIR}/t13-${mode}-${name}"
+    rc=0
+    if [[ "${mode}" == limited ]]; then
+      ( cd "${FIXTURES_ZSH}" && ulimit -n "${T13_MIN}" && exec "${BIN}" --out-dir "${out}" "${fixture}" ) \
+        </dev/null >"${out}.out" 2>"${out}.err" || rc=$?
+    else
+      ( cd "${FIXTURES_ZSH}" && exec "${BIN}" --out-dir "${out}" "${fixture}" ) \
+        </dev/null >"${out}.out" 2>"${out}.err" || rc=$?
+    fi
+    echo "${rc}" > "${out}.rc"
+    [[ -f "${out}/${name}.ct" ]] \
+      || fail "T13 ${name} (${mode}): no trace written; rc ${rc}; stderr: $(cat "${out}.err")"
+    run_ct_print --full --strip-paths "${out}/${name}.ct" > "${out}.trace.json" \
+      || fail "T13 ${name} (${mode}): ct-print could not decode the trace"
+  done
+  free="${WORK_DIR}/t13-free-${name}"
+  limited="${WORK_DIR}/t13-limited-${name}"
+  for part in rc out err trace.json; do
+    # The output directory differs between the runs and may appear in the
+    # recorder's own messages; it is the only difference allowed.
+    if ! diff <(sed "s#${free}#OUT#g" "${free}.${part}") \
+              <(sed "s#${limited}#OUT#g" "${limited}.${part}") >"${WORK_DIR}/t13.diff"; then
+      fail "T13 ${name} under 'ulimit -n ${T13_MIN}': ${part} differs from the run without a limit: $(head -20 "${WORK_DIR}/t13.diff")"
+    fi
+  done
+  t13_count=$((t13_count + 1))
+done
+(( t13_count > 0 )) || fail "T13: no Zsh fixtures found in ${FIXTURES_ZSH}"
+pass "T13 ulimit -n ${T13_MIN}: all ${t13_count} Zsh fixtures record as they do without a limit"
+
+# The recorder checks the move of its event channel off FD 3 and its START
+# write itself, and stops before the script runs when either fails: a
+# non-interactive zsh carries on after a failed redirection, so the script
+# would otherwise run unrecorded. The launcher then reads the empty event
+# file as the recorder having stopped before the script ran, rather than
+# reporting the recorder's status as the script's.
+#
+# A failed move is produced through the real launcher by handing it, as the
+# zsh it runs the recorder with (CODETRACER_ZSH), a wrapper that closes FD 3
+# first.
+T13_CLOSING_ZSH="${WORK_DIR}/zsh-closing-fd3"
+printf '#!/usr/bin/env bash\nexec %q "$@" 3>&-\n' "$(command -v zsh)" > "${T13_CLOSING_ZSH}"
+chmod +x "${T13_CLOSING_ZSH}"
+OUT_DIR_T13M="${WORK_DIR}/t13-move"
+RUN_RC=0
+CODETRACER_ZSH="${T13_CLOSING_ZSH}" "${BIN}" --out-dir "${OUT_DIR_T13M}" "${ARGS_FIXTURE}" one \
+  </dev/null >"${WORK_DIR}/run.out" 2>"${WORK_DIR}/run.err" || RUN_RC=$?
+RUN_STDOUT="$(cat "${WORK_DIR}/run.out")"
+RUN_STDERR="$(cat "${WORK_DIR}/run.err")"
+[[ "${RUN_RC}" == "1" ]] \
+  || fail "T13 failed FD move: the launcher must exit 1, got ${RUN_RC}; stderr: ${RUN_STDERR}"
+[[ -z "${RUN_STDOUT}" ]] \
+  || fail "T13 failed FD move: the script must not run unrecorded; stdout: ${RUN_STDOUT}"
+grep -qF "recorder.zsh: cannot move the event stream from FD 3 to a descriptor of 10 or above" <<< "${RUN_STDERR}" \
+  || fail "T13 failed FD move: stderr must say the event stream could not be moved; stderr: ${RUN_STDERR}"
+grep -qF "recording failed" <<< "${RUN_STDERR}" \
+  || fail "T13 failed FD move: stderr must say the recording failed; stderr: ${RUN_STDERR}"
+grep -qF "(the recorder stopped with status 1 before the script ran)" <<< "${RUN_STDERR}" \
+  || fail "T13 failed FD move: stderr must say the script never ran; stderr: ${RUN_STDERR}"
+! grep -qF "the script exited with status" <<< "${RUN_STDERR}" \
+  || fail "T13 failed FD move: the recorder's status must not be reported as the script's; stderr: ${RUN_STDERR}"
+pass "T13 failed FD move: script not run, launcher says the recorder stopped first"
+
+# A failed START write: the recorder is run directly, with FD 3 on /dev/full,
+# where every write fails with ENOSPC (the launcher always hands it a fresh
+# file from `mktemp`). /dev/full is Linux-only; elsewhere this case is
+# skipped by name.
+if [[ -c /dev/full ]]; then
+  RUN_RC=0
+  zsh "${REPO_ROOT}/zsh-recorder/recorder.zsh" "${ARGS_FIXTURE}" one \
+    3>/dev/full </dev/null >"${WORK_DIR}/run.out" 2>"${WORK_DIR}/run.err" || RUN_RC=$?
+  RUN_STDOUT="$(cat "${WORK_DIR}/run.out")"
+  RUN_STDERR="$(cat "${WORK_DIR}/run.err")"
+  [[ "${RUN_RC}" == "1" ]] \
+    || fail "T13 failed START write: the recorder must exit 1, got ${RUN_RC}; stderr: ${RUN_STDERR}"
+  [[ -z "${RUN_STDOUT}" ]] \
+    || fail "T13 failed START write: the script must not run unrecorded; stdout: ${RUN_STDOUT}"
+  grep -qE "recorder\.zsh: cannot write the START event to FD [0-9]+; the script was not run" <<< "${RUN_STDERR}" \
+    || fail "T13 failed START write: stderr must say the START write failed; stderr: ${RUN_STDERR}"
+  pass "T13 failed START write (FD 3 on /dev/full): script not run"
+elif [[ "$(uname -s)" == Linux ]]; then
+  fail "T13 failed START write: /dev/full is missing on Linux"
+else
+  echo "skipped: T13 failed START write — no /dev/full on $(uname -s)"
+fi
 
 echo ""
 echo "test_zsh_recorder_cli: ${PASS_COUNT} assertions passed"
