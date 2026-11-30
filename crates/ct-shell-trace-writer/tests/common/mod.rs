@@ -87,6 +87,12 @@ pub struct RecorderRun {
 /// Run `shell`'s recorder on `script` with FD 3 redirected to a file, the
 /// way the launcher runs it, and return the event lines and exit status.
 pub fn run_recorder(shell: &Shell, script: &Path) -> RecorderRun {
+    run_recorder_with_env(shell, script, &[])
+}
+
+/// `run_recorder` with the variables `env` added to the recorder's
+/// environment.
+pub fn run_recorder_with_env(shell: &Shell, script: &Path, env: &[(&str, &str)]) -> RecorderRun {
     let dir = TempDir::new().expect("failed to create temp dir");
     let events_file = dir.path().join("events.txt");
     // `sh -c` opens FD 3 on the event file and then execs the shell, so the
@@ -104,13 +110,17 @@ pub fn run_recorder(shell: &Shell, script: &Path) -> RecorderRun {
             script.to_str().unwrap(),
             events_file.to_str().unwrap(),
         ])
+        .envs(env.iter().copied())
         .output()
         .expect("failed to run the recorder");
-    let events = std::fs::read_to_string(&events_file)
-        .expect("failed to read the event file")
-        .lines()
-        .map(str::to_string)
-        .collect();
+    // Lossily: a fixture may give a variable bytes that are not UTF-8
+    // (`string_values`), and the recorder passes them through.
+    let events = String::from_utf8_lossy(
+        &std::fs::read(&events_file).expect("failed to read the event file"),
+    )
+    .lines()
+    .map(str::to_string)
+    .collect();
     RecorderRun {
         dir,
         events_file,
@@ -2149,4 +2159,123 @@ pub fn check_exit_is_last_when_the_job_is_waited_for(shell: &Shell) {
 
 pub fn check_exit_is_last_when_a_job_outlives_the_script(shell: &Shell) {
     check_exit_is_last_with_a_late_job(shell, false, DEFECT_EVENTS_AFTER_EXIT);
+}
+
+// ---------------------------------------------------------------------------
+// Variable listings
+// ---------------------------------------------------------------------------
+//
+// Each recorder captures the script's variables at a step without asking the
+// shell for every variable it has (bash-recorder/recorder.sh and
+// zsh-recorder/recorder.zsh, "Variable capture"; spec
+// `Recording-Backends/Shell-Recorder.md`, "Variable Capture"). A
+// selection variable makes it take a full listing at every step instead, the
+// way both recorders worked before, which is the reference: every other way
+// must record exactly the same events, step by step.
+
+/// The stderr line a recorder prints, when its selection variable is set,
+/// to name the listing it used.
+fn listing_line(shell: &Shell) -> String {
+    if shell.interpreter == "bash" {
+        "recorder.sh: variable listing: ".to_string()
+    } else {
+        "recorder.zsh: variable listing: ".to_string()
+    }
+}
+
+/// The name of each recorder's selection variable.
+fn listing_env(shell: &Shell) -> &'static str {
+    if shell.interpreter == "bash" {
+        "_CT_BASH_RECORDER_VAR_LISTING"
+    } else {
+        "_CT_ZSH_RECORDER_VAR_LISTING"
+    }
+}
+
+/// Record `stem` with the variable listing `listing` selected, and return
+/// the run together with the listing the recorder says it used. The line
+/// that names it is taken out of `stderr`.
+pub fn record_with_listing(shell: &Shell, stem: &str, listing: &str) -> (RecorderRun, String) {
+    let mut run = run_recorder_with_env(
+        shell,
+        &shell.fixture(stem),
+        &[(listing_env(shell), listing)],
+    );
+    let prefix = listing_line(shell);
+    let mut used = Vec::new();
+    let mut rest = Vec::new();
+    for line in run.stderr.lines() {
+        match line.strip_prefix(&prefix) {
+            Some(name) => used.push(name.to_string()),
+            None => rest.push(line),
+        }
+    }
+    assert_eq!(
+        used.len(),
+        1,
+        "{stem}: expected one `{prefix}` line on stderr with {}={listing}, got:\n{}",
+        listing_env(shell),
+        run.stderr
+    );
+    run.stderr = rest.join("\n");
+    (run, used.remove(0))
+}
+
+/// Assert that recording each of `stems` with each of `listings` gives
+/// exactly the events, exit status and other stderr of the reference
+/// listing `full`. `expected_listing` says which listing the recorder must
+/// report for a requested one on the shell under test, so that a listing
+/// the shell lacks is a known fallback, not a comparison that silently
+/// tested something else.
+pub fn check_listings_record_what_a_full_listing_does(
+    shell: &Shell,
+    stems: &[&str],
+    listings: &[&str],
+    expected_listing: &dyn Fn(&str) -> String,
+) {
+    let mut var_events = 0;
+    for stem in stems {
+        let (reference, used) = record_with_listing(shell, stem, "full");
+        assert_eq!(
+            used, "full",
+            "{stem}: the reference run did not take the full listing"
+        );
+        var_events += reference
+            .events
+            .iter()
+            .filter(|e| e.starts_with("VAR "))
+            .count();
+        for listing in listings {
+            let (run, used) = record_with_listing(shell, stem, listing);
+            assert_eq!(
+                used,
+                expected_listing(listing),
+                "{stem}: {listing} was requested and {used} ran"
+            );
+            if run.events != reference.events {
+                let first = run
+                    .events
+                    .iter()
+                    .zip(reference.events.iter())
+                    .position(|(a, b)| a != b)
+                    .unwrap_or(run.events.len().min(reference.events.len()));
+                panic!(
+                    "{stem}: the {used} listing recorded other events than the full one, from event {first}:\n  {used}: {:?}\n  full: {:?}",
+                    run.events.get(first..(first + 5).min(run.events.len())),
+                    reference.events.get(first..(first + 5).min(reference.events.len())),
+                );
+            }
+            assert_eq!(
+                run.status, reference.status,
+                "{stem}: exit status under {used}"
+            );
+            assert_eq!(run.stderr, reference.stderr, "{stem}: stderr under {used}");
+        }
+    }
+    // Some fixtures make no variable at all; the set as a whole must, or
+    // the comparison compared nothing.
+    assert!(
+        var_events > 0,
+        "no fixture recorded a VAR event; the comparison was empty"
+    );
 }

@@ -77,6 +77,11 @@ jobs:
       - name: Lint
         run: dev-exec just lint
 
+      # The recorders' cost per step against the spec's bound, with a direct
+      # run of the same loop as the control (tests/bench_recorder_step_cost.sh).
+      - name: Benchmark the recorders' step cost
+        run: dev-exec just bench
+
       # `test-dev-shell` enters this flake's dev shell itself (from a scratch
       # git repository, then from this one), so it is not part of `just test`,
       # which already runs inside the shell, and it must not be wrapped in

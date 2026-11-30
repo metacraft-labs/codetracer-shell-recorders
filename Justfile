@@ -60,6 +60,14 @@ test-bash-cli:
 test-zsh-cli:
     bash tests/test_zsh_recorder_cli.sh
 
+# Benchmark what a recorded step costs in each recorder, over a direct run
+# of the same loop, and fail when it is more than the bound the spec's
+# "Performance Overhead" gives (CT_BENCH_MAX_MS_PER_STEP, default 4 ms).
+# See the script's header. Not part of `test`: CI runs it as a step of its
+# own, so a slow runner is reported as what it is.
+bench: build
+    bash tests/bench_recorder_step_cost.sh
+
 # Format Rust code
 format-rust:
     cargo fmt

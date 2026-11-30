@@ -1374,8 +1374,68 @@ zshexit_functions+=(_ct_zshexit_hook)
 # See the `typeset -p` output format above `_ct_capture_variables`.
 _ct_decl_prefix_re='^(typeset|export) (([-][[:alpha:]]+[[:digit:]]* )*)([_[:alpha:]][_[:alnum:]]*)'
 
+# ---------------------------------------------------------------------------
+# Variable capture
+# ---------------------------------------------------------------------------
+#
+# Every step records the variables the script created: each parameter
+# visible at that step that is not one of the recorder's (`_ct_*`), not one
+# that existed before the script started (`_ct_baseline_vars`), and not one
+# of zsh's dynamic ones (`ZSH_*`, `zsh_*`, `MATCH`, `match`, `MBEGIN`,
+# `MEND`, `mbegin`, `mend`).
+#
+# The cost of a step must not grow with the parameters the script did not
+# create. A shell starts with two hundred or more of them (its own and the
+# environment's), and the recorder's own add as many again. Printing all of
+# them with `typeset -p` in a command substitution at every step, and
+# parsing every line, made a step cost 15 ms or more, thousands of times a
+# step of a loop of arithmetic (spec `Recording-Backends/Shell-Recorder.md`,
+# "Performance Overhead"). So a step lists the names of the parameters from
+# the `parameters` hash of the zsh/parameter module, without their values,
+# and compares them, as one string, with the list the step before saw. Only
+# when they differ does it work out again which of them are the script's
+# (`_ct_update_script_names`). Each of those is then read where it is,
+# without forking, by the type the same hash gives
+# (`_ct_capture_variables`):
+#
+# - a scalar, an integer in base 10 and a float: its value, which is what
+#   the `(Q)` of its `typeset -p` text below gives;
+# - an array: `( <elements> )`, each element quoted by the `(q+)` flag,
+#   which quotes as `typeset -p` does (bare, `'...'`, or `$'...'` for a
+#   control or high byte, and `''` for a `'` under RC_QUOTES);
+# - any other (an associative array, whose keys `typeset -p` prints in an
+#   order of its own; an integer in another base; a parameter with a width,
+#   case or tie attribute; a hidden or special one): `typeset -p` of that
+#   name alone, parsed as before (`_ct_capture_declarations`).
+#
+# Without zsh/parameter, or with `_CT_ZSH_RECORDER_VAR_LISTING=full` (read
+# below and then unset; the tests that compare the two ways set it, nothing
+# else should), every step parses a `typeset -p` of every parameter.
+# See: https://zsh.sourceforge.io/Doc/Release/Zsh-Modules.html#The-zsh_002fparameter-Module
+: ${+parameters}
+_ct_var_listing=parameters
+(( ${+parameters} )) || _ct_var_listing=full
+# The `(q+)` flag (zsh 5.3 and later; the spec's floor is older): probed in
+# a subshell, where an unknown flag is only an error of that subshell.
+# Without it an array is read from its `typeset -p` text.
+_ct_quote_like_typeset=0
+if ( _ct_probe=(a 'b c'); [[ "${(j: :)${(@q+)_ct_probe}}" == "a 'b c'" ]] ) 2>/dev/null; then
+    _ct_quote_like_typeset=1
+fi
+# A test that selects one is told which one ran.
+if [[ -n "${_CT_ZSH_RECORDER_VAR_LISTING:-}" ]]; then
+    [[ "$_CT_ZSH_RECORDER_VAR_LISTING" == full ]] && _ct_var_listing=full
+    print -r -- "recorder.zsh: variable listing: $_ct_var_listing" >&2
+fi
+unset _CT_ZSH_RECORDER_VAR_LISTING
+
 # Snapshot all variable names that exist BEFORE the target script runs.
 # Any variable not in this set was created by the user script and should be captured.
+# The names `parameters` lists are added to the ones `typeset -p` prints:
+# it also lists parameters `typeset -p` does not print yet, zsh/parameter's
+# own (`options`, `functions`, `commands`, ...), and none of them is the
+# script's. (`typeset -p` prints `options` once something has read it, and
+# a full listing of every parameter took it for one of the script's.)
 typeset -A _ct_baseline_vars
 {
     local _ct_baseline_line
@@ -1385,10 +1445,135 @@ typeset -A _ct_baseline_vars
             _ct_baseline_vars[${match[4]}]=1
         fi
     done
+    if (( ${+parameters} )); then
+        for _ct_baseline_line in "${(@k)parameters}"; do
+            _ct_baseline_vars[$_ct_baseline_line]=1
+        done
+    fi
 }
 
-# Capture all user-visible variables and emit VAR events.
-# Called after each STEP event to record variable state.
+# The names the last step listed, as one string, and the script's
+# parameters worked out from them, in the order `typeset -p` prints them.
+_ct_vis_sig=""
+typeset -a _ct_script_names
+
+# Work out `_ct_script_names` from the names in $@: the script's parameters,
+# sorted by byte, as `typeset -p` sorts them. Only called when the listed
+# names changed.
+_ct_update_script_names() {
+    local _ct_n
+    local -a _ct_names
+    for _ct_n in "$@"; do
+        # A name `typeset -p` could print: not `*`, `#` or `0`.
+        [[ "$_ct_n" == [_[:alpha:]]* && "$_ct_n" != *[^_[:alnum:]]* ]] || continue
+        [[ "$_ct_n" == _ct_* ]] && continue
+        (( ${+_ct_baseline_vars[$_ct_n]} )) && continue
+        case "$_ct_n" in
+            ZSH_*|zsh_*|MATCH|match|MBEGIN|MEND|mbegin|mend) continue ;;
+        esac
+        _ct_names+=("$_ct_n")
+    done
+    # By byte, whatever the script's locale.
+    local _ct_non_ascii=0
+    () {
+        local LC_ALL=C
+        _ct_script_names=("${(@o)_ct_names}")
+        [[ "${(j::)_ct_names}" == *[^\ -~]* ]] && _ct_non_ascii=1
+    }
+    (( _ct_non_ascii )) || return 0
+    # A name with a byte above 127 (`é=1` in a UTF-8 locale) is not where a
+    # byte sort puts it: `typeset -p` compares names as C `char`s, which are
+    # signed on some platforms and not on others, and puts a name before
+    # its own prefix when the next byte is negative (`aé`, then `a`). Such
+    # a script is rare, so its order is taken from `typeset +`, which lists
+    # the names without their values in the order `typeset -p` prints them,
+    # each as the last word of its line. It forks, but only when the names
+    # change.
+    local -A _ct_wanted
+    local _ct_line
+    for _ct_n in "${_ct_names[@]}"; do
+        _ct_wanted[$_ct_n]=1
+    done
+    _ct_script_names=()
+    for _ct_line in "${(@f)$(typeset + 2>/dev/null)}"; do
+        _ct_n=${_ct_line##* }
+        if (( ${+_ct_wanted[$_ct_n]} )); then
+            _ct_script_names+=("$_ct_n")
+            unset "_ct_wanted[$_ct_n]"
+        fi
+    done
+    # One `typeset +` did not show (it cannot be) still goes in, at the end.
+    _ct_script_names+=("${(@k)_ct_wanted}")
+}
+
+# Capture the script's variables at this step and emit their VAR events
+# (see "Variable capture"). Called after each STEP event.
+_ct_capture_variables() {
+    if [[ "$_ct_var_listing" == full ]]; then
+        _ct_capture_declarations
+        return 0
+    fi
+    local -a _ct_listed
+    _ct_listed=("${(@k)parameters}")
+    if [[ "${(j: :)_ct_listed}" != "$_ct_vis_sig" ]]; then
+        _ct_vis_sig="${(j: :)_ct_listed}"
+        _ct_update_script_names "${_ct_listed[@]}"
+    fi
+    local _ct_n _ct_kind _ct_value _ct_type
+    for _ct_n in "${_ct_script_names[@]}"; do
+        # The type, without the attributes that change neither the type
+        # nor the printed value.
+        _ct_kind=${parameters[$_ct_n]-}
+        _ct_kind=${${${${_ct_kind//-local/}//-export/}//-readonly/}//-tag/}
+        case "$_ct_kind" in
+            scalar)
+                _ct_value=${(P)_ct_n}
+                _ct_type=s
+                ;;
+            integer)
+                # `typeset -p` prints an integer in base 10; one in another
+                # base expands as `16#FF`.
+                _ct_value=${(P)_ct_n}
+                if [[ "$_ct_value" == *\#* ]]; then
+                    _ct_capture_declarations "$_ct_n"
+                    continue
+                fi
+                _ct_type=i
+                ;;
+            float)
+                _ct_value=${(P)_ct_n}
+                _ct_type=F
+                ;;
+            array)
+                if (( ! _ct_quote_like_typeset )); then
+                    _ct_capture_declarations "$_ct_n"
+                    continue
+                fi
+                _ct_value="( ${(j: :)${(@q+)${(@P)_ct_n}}} )"
+                _ct_type=a
+                ;;
+            '')
+                # Gone since it was listed (a local of a function that has
+                # returned).
+                continue
+                ;;
+            *)
+                _ct_capture_declarations "$_ct_n"
+                continue
+                ;;
+        esac
+        _ct_inline_quote "$_ct_value"
+        printf 'VAR name=%s value=%s type=%s\n' "$_ct_n" "$_ct_qv" "$_ct_type" >&$_ct_events_fd
+    done
+    return 0
+}
+
+# Emit the VAR events of the script's parameters named in $@, or of all of
+# them with no argument, from their `typeset -p` text: the way a step takes
+# a parameter `_ct_capture_variables` does not read itself, and the way
+# every step takes all of them under the `full` listing (see "Variable
+# capture"). It forks, for the command substitution; zsh, unlike Bash
+# before 5.1, keeps a pipeline's statuses when its DEBUG trap does.
 # Only captures variables NOT in the baseline snapshot (i.e., user-created variables).
 #
 # Zsh typeset -p output format (may include -g flag when called from functions):
@@ -1428,12 +1613,19 @@ typeset -A _ct_baseline_vars
 #
 # Regex: ^(typeset|export) ((-flag )*)name=value ($_ct_decl_prefix_re, then
 # `=value`)
-_ct_capture_variables() {
+_ct_capture_declarations() {
     local _ct_decl_output
-    _ct_decl_output=$(typeset -p 2>/dev/null) || return
+    if (( $# )); then
+        # A name gone since it was listed is reported and left out.
+        _ct_decl_output=$(typeset -p -- "$@" 2>/dev/null)
+    else
+        _ct_decl_output=$(typeset -p 2>/dev/null) || return
+    fi
 
+    # One element per line, read in place: a here-string (`<<<`) would
+    # write the text to a temporary file at every step.
     local _ct_decl_line
-    while IFS= read -r _ct_decl_line; do
+    for _ct_decl_line in "${(@f)_ct_decl_output}"; do
         # Skip empty lines
         [[ -z "$_ct_decl_line" ]] && continue
         # The recorder's own parameters, most of the listing, are skipped
@@ -1524,7 +1716,7 @@ _ct_capture_variables() {
         # Inline quoting (no subshell) - sets _ct_qv
         _ct_inline_quote "$_ct_value"
         printf 'VAR name=%s value=%s type=%s\n' "$_ct_varname" "$_ct_qv" "$_ct_type_flag" >&$_ct_events_fd
-    done <<< "$_ct_decl_output"
+    done
 }
 
 # ---------------------------------------------------------------------------

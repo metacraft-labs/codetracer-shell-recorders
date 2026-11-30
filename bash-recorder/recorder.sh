@@ -563,6 +563,197 @@ _ct_trapped_command() {
     fi
 }
 
+# ---------------------------------------------------------------------------
+# Variable capture
+# ---------------------------------------------------------------------------
+#
+# Every step records the variables the script created: each variable visible
+# at that step that is not one of the recorder's (`_ct_*`), not one that
+# existed before the script started (`_ct_baseline_vars`), and not one of
+# Bash's dynamic ones (`BASH_*`, `COMP_*`, `READLINE_*`).
+#
+# The cost of a step must not grow with the variables the script did not
+# create. A shell starts with two hundred or more of them (its own and the
+# environment's), and the recorder's own add as many again. Parsing a
+# `declare -p` of all of them at every step made a step cost 10 ms or more,
+# about ten thousand times a step of a loop of arithmetic (spec
+# `Recording-Backends/Shell-Recorder.md`, "Performance Overhead"). So a step
+# does two things:
+#
+# 1. It lists the names of the visible variables, without their values
+#    (`_ct_list_visible_names`), and compares them, as one string, with the
+#    list the step before it saw. Only when they differ does it work out
+#    again which of them are the script's (`_ct_update_script_names`).
+# 2. It asks `declare -p` for the script's variables only, and parses that
+#    (`_ct_parse_declarations`).
+#
+# A variable declared without a value (`local x`, `declare -a list`, or a
+# local the script `unset`) is no exception to what is recorded:
+# `declare -p` prints it (`declare -- x`) and it is recorded as the empty
+# string. But no name listing shows it. Only a declaration builtin makes
+# one, or `unset`, and only a declaration builtin makes a nameref, whose
+# value the expansions below would read through. So the step after a
+# command that names one of them (`_ct_decl_seen`, kept by
+# `_ct_debug_trap`) asks `declare -p` about the words of that command
+# (`_ct_check_declarations`), and keeps those that turn out to be the
+# script's variables without a value, or namerefs, in `_ct_declared_names`;
+# every later step asks `declare -p` for them together with the listed
+# ones. When the command names its variable through an expansion
+# (`local "$name"`, or `declare x{1..3}`, whose names are not words of its
+# text), the step takes a full scan instead (`_ct_names_dirty`):
+# `declare -p` of every variable, parsed as at the baseline, which records
+# what the fast path would and refreshes `_ct_declared_names` from
+# everything it prints. The first step takes one too, and so does every
+# step while the script has `functrace` off, when the commands of its
+# functions run no DEBUG trap.
+#
+# Where Bash has the `@a` transformation (4.4 and later), a step reads a
+# scalar without `declare -p` at all: `${!name@a}` gives its attributes
+# (`i` for an integer) and `${!name}` its value, which is what the parse of
+# its declaration would record. `declare -p` is still asked for an array
+# (attribute `a` or `A`: it is recorded as its declaration text) and for a
+# name of `_ct_declared_names`, for which the two expansions say nothing
+# true: `${!name@a}` is empty for a variable without a value, and both
+# follow a nameref to its target.
+#
+# The listing, probed once below, fastest first:
+#
+# - `compgen-V`: `compgen -V <array> -v` (Bash 5.3) sets an array, with no
+#   output to read back.
+# - `compgen`: `compgen -v`, written to the variables file and read back
+#   with `mapfile`. Bash writes a builtin's output a line at a time, so this
+#   costs one write per name.
+# - `declare-names`: for a Bash built without programmable completion,
+#   which has no `compgen` (nixpkgs' non-interactive `bash` is one), from
+#   Bash 5.2 on: `declare -p` of every variable, written to the variables
+#   file and read back with `mapfile`, with each line cut down to its name
+#   by two expansions over the whole array (`${lines[@]%%=*}`, then
+#   `${lines[@]##* }`), not by a loop. It costs a write per variable, as
+#   `compgen` does. Before 5.2 a value holding a newline is printed across
+#   lines, which this cannot tell from a declaration.
+# - `prefix`: `"${!A@}"` to `"${!z@}"`, one expansion per character a name
+#   can start with, for a Bash before 5.2 without `compgen`. Each expansion
+#   sorts every variable, so it is the slowest.
+#
+# `compgen-V`, `compgen` and `prefix` list the names `declare -p` prints
+# with a value, and `declare-names` those without one as well, each in the
+# order `declare -p` prints them (by `strcmp`: `A`-`Z`, `_`, `a`-`z`). One more value, `full`,
+# takes the full scan at every step: the reference the tests compare the
+# others with (`_CT_BASH_RECORDER_VAR_LISTING`, read below and then unset,
+# selects one the Bash has; the tests set it, nothing else should).
+
+# The visible names the last step listed, as one string, and the script's
+# variables worked out from them: the names `declare -p` is asked for.
+_ct_vis_names=()
+_ct_vis_sig=""
+_ct_script_names=()
+declare -A _ct_declared_names
+# 1 when the next step takes a full scan. The first one does.
+_ct_names_dirty=1
+# The texts of the declaration commands that ran since the last step, and of
+# the one about to run, one per line (see `_ct_debug_trap`).
+_ct_decl_seen=""
+_ct_decl_this=""
+
+# The variables file of this shell (`vars.$BASHPID` in the scratch
+# directory) and the two descriptors it is written and read by.
+#
+# `declare -p` and `compgen -v` are written to a file and read back, rather
+# than captured with `$(...)`, because the DEBUG trap must not fork. Bash
+# runs the DEBUG trap of each command of a pipeline in the shell that runs
+# the pipeline, before it forks that command, and before Bash 5.1 a child
+# process started there (a command substitution, a subshell) is taken into
+# the pipeline being built: for `false | true` the command substitution of
+# the DEBUG trap of `true` replaces `false` in the pipeline's statuses.
+# `PIPESTATUS` then lacks the failure, `pipefail` gives the pipeline status
+# 0, and a script under `set -eo pipefail` runs on past the failure instead
+# of stopping there. Measured with
+# `set -o pipefail; trap ': $(:)' DEBUG; false | true; echo $?`: 0 on Bash
+# 4.0, 4.4 and 5.0, 1 on 5.1 and later; without the command substitution in
+# the trap, 1 on all of them. The fix is in bash-5.1-alpha ("Fixed several
+# problems caused by running the DEBUG trap on simple commands executed as
+# part of a pipeline").
+# See: https://tiswww.case.edu/php/chet/bash/CHANGES (bash-5.1-alpha, gg)
+#
+# The file is opened once per shell, for appending and for reading, and is
+# not truncated at every step: truncating a file costs far more than writing
+# a line to it on some file systems (about 100 us on ZFS, against 25 us for
+# the whole append-and-read), and each step writes only a few lines. Every
+# step reads to the end of what it wrote, so the read descriptor is always at
+# the end; the file is emptied and the read descriptor reopened after a full
+# scan and every `_ct_vars_rotate_every` steps, so that it stays small. The
+# descriptors are numbers from 10 up that are not open (Bash 4.0 has no
+# `{var}>` redirection), and every step checks that both still refer to the
+# file (`-ef`, which Bash answers for `/dev/fd/N` from the descriptor
+# itself): a script that closes them, or opens a file of its own on one of
+# their numbers, gets a new pair, and the recorder never writes to the
+# script's file or reads from it.
+#
+# One file per shell (`$BASHPID`), so a subshell running beside its parent
+# (`f &`, a pipeline element) never reads the parent's snapshot. `>|`
+# creates it even under the script's `set -o noclobber`. When the two
+# descriptors cannot be opened (no free one under a low open-files limit),
+# the file is written with `>|` and read by name at every step instead.
+# When it cannot be written or read at all (the directory is gone, the
+# script's `umask` made the file unreadable), the step's variables are not
+# recorded, silently.
+_ct_vars_pid=-1
+_ct_vars_file=""
+_ct_vars_wfd=-1
+_ct_vars_rfd=-1
+_ct_vars_writes=0
+_ct_vars_rotate_every=256
+
+# Status 0 when this shell's variables file can be used; opens it first if
+# it has not been in this shell yet, or no longer is.
+_ct_vars_ready() {
+    if (( _ct_vars_pid == BASHPID )); then
+        (( _ct_vars_wfd < 0 )) && return 0
+        [[ /dev/fd/$_ct_vars_wfd -ef $_ct_vars_file && /dev/fd/$_ct_vars_rfd -ef $_ct_vars_file ]] && return 0
+        # A descriptor no longer refers to the file. Its number may be the
+        # script's now, so it is left as it is.
+    fi
+    _ct_vars_pid=$BASHPID
+    _ct_vars_file="$_ct_scratch_dir/vars.$BASHPID"
+    _ct_vars_wfd=-1
+    _ct_vars_rfd=-1
+    _ct_vars_writes=0
+    { : >| "$_ct_vars_file"; } 2>/dev/null || return 1
+    local _ct_fd=10 _ct_w=-1
+    while (( _ct_fd <= 255 )); do
+        # Never the event stream's number, even when the script has closed
+        # it: the events written there would be read back as names.
+        if (( _ct_fd != _ct_events_fd )) && ! { : >&"$_ct_fd"; } 2>/dev/null; then
+            if (( _ct_w < 0 )); then
+                eval "exec $_ct_fd>>\"\$_ct_vars_file\"" 2>/dev/null || break
+                _ct_w=$_ct_fd
+            else
+                if eval "exec $_ct_fd<\"\$_ct_vars_file\"" 2>/dev/null; then
+                    _ct_vars_wfd=$_ct_w
+                    _ct_vars_rfd=$_ct_fd
+                else
+                    eval "exec $_ct_w>&-" 2>/dev/null
+                fi
+                break
+            fi
+        fi
+        _ct_fd=$(( _ct_fd + 1 ))
+    done
+    if (( _ct_vars_rfd < 0 && _ct_w >= 0 )); then
+        eval "exec $_ct_w>&-" 2>/dev/null
+    fi
+    [[ -r "$_ct_vars_file" ]]
+}
+
+# Empty this shell's variables file, and reopen the read descriptor at its
+# start. Only with the two descriptors open.
+_ct_vars_rotate() {
+    _ct_vars_writes=0
+    { : >| "$_ct_vars_file"; } 2>/dev/null || :
+    eval "exec $_ct_vars_rfd<\"\$_ct_vars_file\"" 2>/dev/null || _ct_vars_pid=-1
+    return 0
+}
+
 # Whether `declare -p` prints a value holding a newline across lines.
 #
 # Bash 5.2 and later print such a value in `$'...'` form, so every
@@ -575,7 +766,7 @@ _ct_trapped_command() {
 # `$'...'` form. A line that continues a value can look like a declaration
 # of its own (a value `$'x\ndeclare -- phantom="y"'`), and must not be read
 # as one, or the script would be recorded with a variable it never set (see
-# `_ct_capture_variables`).
+# `_ct_parse_declarations`).
 #
 # Probed once, here, rather than decided by version number: a probe
 # variable holding a newline is printed to a file of the scratch directory
@@ -592,16 +783,38 @@ if { declare -p _ct_decl_probe >| "$_ct_scratch_dir/decl-probe"; } 2>/dev/null; 
 fi
 unset _ct_decl_probe _ct_decl_probe_line _ct_decl_probe_lines
 
+# The way the visible names are listed (see "Variable capture"), probed
+# once, now that `_ct_decl_multiline` is known.
+_ct_var_listing=prefix
+if builtin compgen -V _ct_listing_probe -v 2>/dev/null; then
+    _ct_var_listing=compgen-V
+elif builtin compgen -v >/dev/null 2>&1; then
+    _ct_var_listing=compgen
+elif (( ! _ct_decl_multiline )); then
+    _ct_var_listing=declare-names
+fi
+# A test that selects one is told which one ran, since one the Bash lacks
+# is not used.
+if [[ -n "${_CT_BASH_RECORDER_VAR_LISTING:-}" ]]; then
+    case "$_CT_BASH_RECORDER_VAR_LISTING" in
+        full|prefix) _ct_var_listing=$_CT_BASH_RECORDER_VAR_LISTING ;;
+        compgen) [[ "$_ct_var_listing" == compgen* ]] && _ct_var_listing=compgen ;;
+        declare-names) (( _ct_decl_multiline )) || _ct_var_listing=declare-names ;;
+    esac
+    echo "recorder.sh: variable listing: $_ct_var_listing" >&2
+fi
+unset _CT_BASH_RECORDER_VAR_LISTING _ct_listing_probe
+
 # A line that starts a declaration: the flags, the name, the `=` if a
 # value follows, and how the value starts: a `"` with the character after
 # it, if any (none: the line may end with the opening quote), or the `'(` of
 # an array in the wrapper. One match per line gives everything
-# `_ct_capture_variables` needs to know before the end of the line.
+# `_ct_parse_declarations` needs to know before the end of the line.
 _ct_decl_re='^declare +([-[:alpha:]]+) +([_[:alpha:]][_[:alnum:]]*)(=("(.)?|'"'"'\()?)?'
 
 # Status 0 when $1, a line of `declare -p` that ends with `\"`, ends a value
 # in double quotes there: when an even number of backslashes comes before
-# its last `"` (see `_ct_capture_variables`). Called only for such a line,
+# its last `"` (see `_ct_parse_declarations`). Called only for such a line,
 # which is rare; it runs no regular expression, so the caller's
 # BASH_REMATCH is kept.
 _ct_decl_closing_quote() {
@@ -613,40 +826,18 @@ _ct_decl_closing_quote() {
     (( _ct_n % 2 == 0 ))
 }
 
-# Capture all user-visible variables and emit VAR events.
-# Called after each STEP event to record variable state.
-# Only captures variables NOT in the baseline snapshot (i.e., user-created
-# variables). Called once with `baseline` before the script runs, it takes
-# that snapshot instead (`_ct_baseline_vars`, below): the baseline and every
-# step read the same declarations the same way.
+# Parse the `declare -p` output this shell just wrote to its variables file,
+# read from the descriptor $2 (0 when the caller redirected the file there),
+# up to its end. $1 says what to do with each declaration:
 #
-# `declare -p` is written to a file of the scratch directory and read back,
-# rather than captured with `$(declare -p)`, because the DEBUG trap must not
-# fork. Bash runs the DEBUG trap of each command of a pipeline in the shell
-# that runs the pipeline, before it forks that command, and before Bash 5.1
-# a child process started there (a command substitution, a subshell) is
-# taken into the pipeline being built: for `false | true` the command
-# substitution of the DEBUG trap of `true` replaces `false` in the
-# pipeline's statuses. `PIPESTATUS` then lacks the failure, `pipefail`
-# gives the pipeline status 0, and a script under `set -eo pipefail` runs
-# on past the failure instead of stopping there. Measured with
-# `set -o pipefail; trap ': $(:)' DEBUG; false | true; echo $?`: 0 on Bash
-# 4.0, 4.4 and 5.0, 1 on 5.1 and later; without the command substitution in
-# the trap, 1 on all of them. The fix is in bash-5.1-alpha ("Fixed several
-# problems caused by running the DEBUG trap on simple commands executed as
-# part of a pipeline").
-# See: https://tiswww.case.edu/php/chet/bash/CHANGES (bash-5.1-alpha, gg)
-#
-# One file per shell (`$BASHPID`), so a subshell running beside its parent
-# (`f &`, a pipeline element) never reads the parent's snapshot. `>|`
-# writes it even under the script's `set -o noclobber`. When it cannot be
-# written or read (the directory is gone, the script's `umask` made the
-# file unreadable), this step's variables are not recorded, silently.
-#
-# The file is emptied (`: >|`, no fork) once it has been read, so that the
-# snapshot of every subshell the script started (each command substitution
-# leaves one, of the size of the whole `declare -p`) does not stay in the
-# directory until the recording ends.
+# - `baseline`: add its name to `_ct_baseline_vars` (before the script runs).
+# - `emit`: emit the VAR event of a variable of the script.
+# - `full`: the same, for a full scan of every variable; it also collects the
+#   script's variables without a value, and its namerefs, into
+#   `_ct_declared_names`.
+# - `declared`: no event; a variable of the script without a value, or a
+#   nameref, is added to `_ct_declared_names`, and any other is taken out of
+#   it.
 #
 # Reading the declarations. Each line that starts a declaration gives the
 # flags and the name; the value of a scalar is read from the variable
@@ -671,28 +862,28 @@ _ct_decl_closing_quote() {
 # closing `)'` is the only place where a line can end with `)` and a single
 # quote: `)'\''` ends with two single quotes.
 #
-# Every line of every step goes through this loop, so it runs as few
-# commands per line as it can: under the recorder's `extdebug` and
-# `functrace` each command, and each function call, costs, and a parser
+# A full scan runs every line of every variable through this loop, so it
+# runs as few commands per line as it can: under the recorder's `extdebug`
+# and `functrace` each command, and each function call, costs, and a parser
 # called per line made a recording under Bash 4.0 take about twice as long
 # as before. The usual line takes one match of `_ct_decl_re` and, in the
 # multi-line mode, one suffix match for where it ends; only a line that
 # ends with `\"` calls `_ct_decl_closing_quote`. Never a scan of the line:
 # a scan by pattern substitution (`${text//[!\"]/}`) takes Bash 4.0 more
 # than a minute for a value of 20 kB.
-_ct_capture_variables() {
-    local _ct_vars_file="$_ct_scratch_dir/vars.$BASHPID"
-    { declare -p >| "$_ct_vars_file"; } 2>/dev/null || return 0
-    [[ -r "$_ct_vars_file" ]] || return 0
-
-    local _ct_baseline=0
-    [[ "${1-}" == baseline ]] && _ct_baseline=1
+_ct_parse_declarations() {
+    local _ct_mode=$1 _ct_from=$2
+    # Bash 4.0 matches `_ct_inline_quote`'s `[[:space:]]` pattern wrongly
+    # under a script's `IFS=:` (a value `a:b c` was left unquoted), so the
+    # parse runs with the IFS the fast path of `_ct_capture_variables` has.
+    local IFS=' '
+    [[ "$_ct_mode" == full ]] && _ct_declared_names=()
     # An array whose declaration goes on over several lines is emitted once
     # its last line has been read: `_ct_pending_name` names it, and
     # `_ct_pending_text` holds its text so far.
     local _ct_decl_line _ct_pending_name="" _ct_pending_text="" _ct_pending_type=""
     local _ct_flags _ct_varname _ct_type_flag _ct_value _ct_decl_open=0
-    while IFS= read -r _ct_decl_line; do
+    while IFS= read -r -u "$_ct_from" _ct_decl_line; do
         if (( _ct_decl_open )); then
             # A line that continues the declaration before it: is it the
             # last one?
@@ -745,7 +936,7 @@ _ct_capture_variables() {
         # BASH_REMATCH still holds this line's match where it is read.
         _ct_varname="${BASH_REMATCH[2]}"
 
-        if (( _ct_baseline )); then
+        if [[ "$_ct_mode" == baseline ]]; then
             _ct_baseline_vars["$_ct_varname"]=1
             continue
         fi
@@ -761,6 +952,19 @@ _ct_capture_variables() {
 
         # Determine type flag from declare flags
         _ct_flags="${BASH_REMATCH[1]}"
+
+        # A variable of the script without a value, which no name listing
+        # shows, or a nameref (see "Variable capture").
+        if [[ "$_ct_mode" == full ]] && [[ -z "${BASH_REMATCH[3]}" || "$_ct_flags" == *n* ]]; then
+            _ct_declared_names["$_ct_varname"]=1
+        elif [[ "$_ct_mode" == declared ]]; then
+            if [[ -z "${BASH_REMATCH[3]}" || "$_ct_flags" == *n* ]]; then
+                _ct_declared_names["$_ct_varname"]=1
+            else
+                unset "_ct_declared_names[$_ct_varname]"
+            fi
+            continue
+        fi
         _ct_type_flag="s"
         if [[ "$_ct_flags" == *A* ]]; then
             _ct_type_flag="A"
@@ -810,20 +1014,263 @@ _ct_capture_variables() {
         # Emit VAR event with quoted value
         _ct_inline_quote "$_ct_value"
         printf 'VAR name=%s value=%s type=%s\n' "$_ct_varname" "$_ct_qv" "$_ct_type_flag" >&"$_ct_events_fd"
-    done < "$_ct_vars_file"
+    done
     # A declaration the file ended inside of (it cannot be, unless the file
     # was cut short) is emitted with the text that was read.
     if [[ -n "$_ct_pending_name" ]]; then
         _ct_emit_array_var "$_ct_pending_name" "$_ct_pending_text" "$_ct_pending_type"
     fi
-    { : >| "$_ct_vars_file"; } 2>/dev/null
+    return 0
+}
+
+# Write `declare -p` of the variables named in "$@" (of every variable, with
+# no argument) to this shell's variables file, and parse it in mode $1 (see
+# `_ct_parse_declarations`). A name that is gone since it was listed (a
+# local of a function that returned) is skipped by `declare -p` itself.
+_ct_scan_declarations() {
+    local _ct_mode=$1
+    shift
+    # `"$@"` with no argument is an error under the script's `set -u` in
+    # Bash 4.0, which would end the script: the full scan names nothing.
+    if (( $# == 0 )); then
+        set -- -p
+    else
+        set -- -p "$@"
+    fi
+    # `declare -p` fails when one of the names is gone, after printing the
+    # others; under the script's `set -e` that failure would end the script.
+    if (( _ct_vars_wfd >= 0 )); then
+        { builtin declare "$@" >&"$_ct_vars_wfd"; } 2>/dev/null || :
+        _ct_parse_declarations "$_ct_mode" "$_ct_vars_rfd"
+        if [[ "$_ct_mode" == full || "$_ct_mode" == baseline ]] ||
+           (( ++_ct_vars_writes >= _ct_vars_rotate_every )); then
+            _ct_vars_rotate
+        fi
+    else
+        { builtin declare "$@" >| "$_ct_vars_file"; } 2>/dev/null || :
+        [[ -r "$_ct_vars_file" ]] || return 0
+        _ct_parse_declarations "$_ct_mode" 0 < "$_ct_vars_file"
+        # Emptied once read, so that the snapshot of every subshell the
+        # script started does not stay in the directory until the recording
+        # ends.
+        { : >| "$_ct_vars_file"; } 2>/dev/null || :
+    fi
+    return 0
+}
+
+# List the names of the visible variables into `_ct_vis_names`, in the
+# order `declare -p` prints them (see "Variable capture" for the ways).
+_ct_list_visible_names() {
+    case "$_ct_var_listing" in
+        compgen-V)
+            builtin compgen -V _ct_vis_names -v
+            ;;
+        compgen)
+            _ct_vars_ready || return 0
+            if (( _ct_vars_wfd >= 0 )); then
+                builtin compgen -v >&"$_ct_vars_wfd" || :
+                builtin mapfile -t -u "$_ct_vars_rfd" _ct_vis_names || :
+                (( ++_ct_vars_writes >= _ct_vars_rotate_every )) && _ct_vars_rotate
+            else
+                { builtin compgen -v >| "$_ct_vars_file"; } 2>/dev/null &&
+                    builtin mapfile -t _ct_vis_names < "$_ct_vars_file"
+            fi
+            ;;
+        declare-names)
+            _ct_vars_ready || return 0
+            if (( _ct_vars_wfd >= 0 )); then
+                { builtin declare -p >&"$_ct_vars_wfd"; } 2>/dev/null || :
+                builtin mapfile -t -u "$_ct_vars_rfd" _ct_vis_names || :
+                # The whole listing is written at every step: the file is
+                # emptied sooner.
+                _ct_vars_writes=$(( _ct_vars_writes + 16 ))
+                (( _ct_vars_writes >= _ct_vars_rotate_every )) && _ct_vars_rotate
+            else
+                { builtin declare -p >| "$_ct_vars_file"; } 2>/dev/null &&
+                    builtin mapfile -t _ct_vis_names < "$_ct_vars_file"
+            fi
+            # `declare -a arr=([0]="x")` to `declare -a arr`, to `arr`.
+            _ct_vis_names=("${_ct_vis_names[@]%%=*}")
+            _ct_vis_names=("${_ct_vis_names[@]##* }")
+            ;;
+        *)
+            _ct_vis_names=(
+                "${!A@}" "${!B@}" "${!C@}" "${!D@}" "${!E@}" "${!F@}" "${!G@}"
+                "${!H@}" "${!I@}" "${!J@}" "${!K@}" "${!L@}" "${!M@}" "${!N@}"
+                "${!O@}" "${!P@}" "${!Q@}" "${!R@}" "${!S@}" "${!T@}" "${!U@}"
+                "${!V@}" "${!W@}" "${!X@}" "${!Y@}" "${!Z@}" "${!_@}"
+                "${!a@}" "${!b@}" "${!c@}" "${!d@}" "${!e@}" "${!f@}" "${!g@}"
+                "${!h@}" "${!i@}" "${!j@}" "${!k@}" "${!l@}" "${!m@}" "${!n@}"
+                "${!o@}" "${!p@}" "${!q@}" "${!r@}" "${!s@}" "${!t@}" "${!u@}"
+                "${!v@}" "${!w@}" "${!x@}" "${!y@}" "${!z@}"
+            )
+            ;;
+    esac
+    return 0
+}
+
+# Work out `_ct_script_names` from `_ct_vis_names` and `_ct_declared_names`:
+# the script's variables, with or without a value, in the order `declare -p`
+# prints them. Only called when the listed names changed.
+_ct_update_script_names() {
+    # `strcmp` order for the comparisons below, whatever the script's locale.
+    local LC_ALL=C
+    local _ct_n _ct_i
+    local -A _ct_listed=()
+    _ct_script_names=()
+    for _ct_n in "${_ct_vis_names[@]}"; do
+        [[ "$_ct_n" == _ct_* || "$_ct_n" == BASH_* || "$_ct_n" == COMP_* || "$_ct_n" == READLINE_* ]] && continue
+        [[ -n "${_ct_baseline_vars[$_ct_n]+x}" ]] && continue
+        _ct_script_names+=("$_ct_n")
+        _ct_listed["$_ct_n"]=1
+    done
+    # The few without a value go in where `declare -p` would print them.
+    # (Bash 4.0 takes `${!name[@]}` of an empty array for an unset variable
+    # under `set -u`.)
+    (( ${#_ct_declared_names[@]} )) || return 0
+    for _ct_n in "${!_ct_declared_names[@]}"; do
+        [[ -n "${_ct_listed[$_ct_n]+x}" ]] && continue
+        _ct_i=${#_ct_script_names[@]}
+        while (( _ct_i > 0 )) && [[ "${_ct_script_names[_ct_i-1]}" > "$_ct_n" ]]; do
+            _ct_script_names[_ct_i]=${_ct_script_names[_ct_i-1]}
+            _ct_i=$(( _ct_i - 1 ))
+        done
+        _ct_script_names[_ct_i]=$_ct_n
+    done
+    return 0
+}
+
+# Check the names the declaration commands in $1 (`_ct_decl_seen`, one per
+# line) mention: each that is now a variable of the script without a value,
+# or a nameref, is added to `_ct_declared_names` (see "Variable capture").
+# The names are the words of the text that could be names, so `local a b=1`
+# checks `local`, `a` and `b`, and a word of a value is checked for nothing.
+# A command that names a variable through an expansion (`local "$name"`,
+# `"$decl" x`: a `$` or a backquote before the first `=` of a word; or a
+# brace expansion or glob character there, `declare x{1..3}` making `x1` to
+# `x3`, which are not words of the text) or whose
+# text is too long to take apart cheaply sets `_ct_names_dirty` instead, for
+# a full scan.
+_ct_check_declarations() {
+    local _ct_t=$1 _ct_w
+    if (( ! _ct_declare_p_shows_unset || ${#_ct_t} > 4096 )); then
+        _ct_names_dirty=1
+        return 0
+    fi
+    _ct_t=${_ct_t//[$'\t\n']/ }
+    while [[ -n "$_ct_t" ]]; do
+        _ct_w=${_ct_t%%[! ]*}
+        _ct_t=${_ct_t:${#_ct_w}}
+        _ct_w=${_ct_t%% *}
+        _ct_t=${_ct_t:${#_ct_w}}
+        case "${_ct_w%%=*}" in
+            *[\$\`{*?[]*)
+                _ct_names_dirty=1
+                return 0
+                ;;
+        esac
+    done
+    local IFS=' ' _ct_n
+    local -a _ct_cands=()
+    # Only letters, digits and `_` and spaces are left, so the unquoted
+    # expansion below is split into words and globs nothing.
+    _ct_t=${1//[!_[:alnum:]]/ }
+    for _ct_n in $_ct_t; do
+        [[ "$_ct_n" == [_[:alpha:]]* && "$_ct_n" != _ct_* ]] || continue
+        [[ -n "${_ct_baseline_vars[$_ct_n]+x}" ]] && continue
+        _ct_cands+=("$_ct_n")
+    done
+    (( ${#_ct_cands[@]} )) || return 0
+    if _ct_vars_ready; then
+        _ct_scan_declarations declared "${_ct_cands[@]}"
+    fi
+    # The script's names are worked out again with what changed.
+    _ct_vis_sig=$'\n'
+    return 0
+}
+
+# Whether `declare -p <name>` prints a variable declared without a value.
+# Bash 4.0 prints one only when it lists every variable: given the name of
+# a global without a value it answers "not found". There every declaration
+# command is followed by a full scan (`_ct_check_declarations`), and so is
+# every step while the script has a variable without a value or a nameref
+# (`_ct_capture_variables`).
+declare _ct_unset_probe
+_ct_declare_p_shows_unset=0
+if { builtin declare -p _ct_unset_probe >/dev/null; } 2>/dev/null; then
+    _ct_declare_p_shows_unset=1
+fi
+unset _ct_unset_probe
+
+# Whether `${name@a}` exists (Bash 4.4 and later): see "Variable capture".
+_ct_read_attributes=0
+if (( BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 4) )); then
+    _ct_read_attributes=1
+fi
+
+# Capture the script's variables at this step and emit their VAR events
+# (see "Variable capture"). Called after each STEP event.
+_ct_capture_variables() {
+    if [[ -n "$_ct_decl_seen" ]]; then
+        _ct_check_declarations "$_ct_decl_seen"
+        _ct_decl_seen=""
+    fi
+    # Where `declare -p <name>` does not print a variable without a value,
+    # the steps that have one take a full scan, the only listing that shows
+    # it. So does every step while the script has turned `functrace` off
+    # (`set +T`): the commands of its functions then run no DEBUG trap, so
+    # nothing tells what they declared.
+    if (( _ct_names_dirty )) || [[ "$_ct_var_listing" == full || "$-" != *T* ]] ||
+       (( ! _ct_declare_p_shows_unset && ${#_ct_declared_names[@]} )); then
+        _ct_names_dirty=0
+        _ct_vars_ready || return 0
+        _ct_scan_declarations full
+        # The next step works the script's names out again, with the
+        # declared ones this scan found.
+        _ct_vis_sig=$'\n'
+        return 0
+    fi
+    _ct_list_visible_names
+    local IFS=' '
+    if [[ "${_ct_vis_names[*]}" != "$_ct_vis_sig" ]]; then
+        _ct_vis_sig="${_ct_vis_names[*]}"
+        _ct_update_script_names
+    fi
+    (( ${#_ct_script_names[@]} )) || return 0
+    if (( ! _ct_read_attributes )); then
+        _ct_vars_ready && _ct_scan_declarations emit "${_ct_script_names[@]}"
+        return 0
+    fi
+    # `${!name@a}` of an empty array is an error under the script's
+    # `set -u`, which would end the script. `local -` puts the option back
+    # when this function returns.
+    if [[ "$-" == *u* ]]; then
+        local -
+        set +u
+    fi
+    local _ct_n _ct_attrs
+    for _ct_n in "${_ct_script_names[@]}"; do
+        if [[ -z "${_ct_declared_names[$_ct_n]+x}" ]]; then
+            _ct_attrs=${!_ct_n@a}
+            if [[ "$_ct_attrs" != *[aA]* ]]; then
+                _ct_inline_quote "${!_ct_n-}"
+                if [[ "$_ct_attrs" == *i* ]]; then
+                    printf 'VAR name=%s value=%s type=i\n' "$_ct_n" "$_ct_qv" >&"$_ct_events_fd"
+                else
+                    printf 'VAR name=%s value=%s type=s\n' "$_ct_n" "$_ct_qv" >&"$_ct_events_fd"
+                fi
+                continue
+            fi
+        fi
+        _ct_vars_ready && _ct_scan_declarations emit "$_ct_n"
+    done
     return 0
 }
 
 # Snapshot all variable names that exist BEFORE the target script runs.
 # Any variable not in this set was created by the user script and should be captured.
 declare -A _ct_baseline_vars
-_ct_capture_variables baseline
+_ct_vars_ready && _ct_scan_declarations baseline
 # Also add BASH_REMATCH itself to baseline since the regex above created/modified it
 _ct_baseline_vars["BASH_REMATCH"]=1
 
@@ -1045,6 +1492,28 @@ _ct_debug_trap() {
     # The recorder's own commands, its handlers' included when they run as
     # part of a trap action.
     [[ "$_ct_file" == "$_ct_recorder_file" ]] && return 0
+
+    # A command that may make a variable without a value or a nameref,
+    # which no name listing shows: the next step checks the names it
+    # mentions (see "Variable capture"). That is a declaration builtin,
+    # `unset` (of a local, which stays declared), or a command whose name is
+    # an expansion or quoted, which could be either. Matched as text,
+    # anywhere in the command: a match too many costs one check, one too
+    # few would lose the variable until it has a value. Every command the
+    # script runs comes through here, those of its own trap actions
+    # included, before the returns below that leave it unrecorded. Bash
+    # shows an alias expanded in BASH_COMMAND, and a `builtin` or `command`
+    # prefix leaves the name in it. The text is kept until the next trap,
+    # when the command has run: `_ct_decl_seen` holds the texts of the
+    # commands that ran before this one.
+    _ct_decl_seen+=$_ct_decl_this
+    _ct_decl_this=""
+    case "$BASH_COMMAND" in
+        *declare*|*typeset*|*local*|*readonly*|*export*|*unset*|[\$\"\'\\\`]*)
+            _ct_decl_this="$BASH_COMMAND"$'\n'
+            ;;
+    esac
+
     [[ "$_ct_file" == "" ]] && return 0
 
     # A command of one of the script's own ERR or RETURN actions: Bash runs
@@ -1327,6 +1796,10 @@ _ct_debug_trap() {
         _ct_run_script_DEBUG=1
         _ct_script_status_DEBUG=$_ct_status
         _ct_in_script_debug=1
+        # Bash runs no DEBUG trap for the commands of the DEBUG action, nor
+        # of a function it calls, so nothing tells what they declared: the
+        # next step takes a full scan (see "Variable capture").
+        _ct_names_dirty=1
     fi
 
     # Don't skip the command: under `extdebug` a non-zero status of the

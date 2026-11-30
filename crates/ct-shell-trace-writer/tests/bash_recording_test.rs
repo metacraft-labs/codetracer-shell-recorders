@@ -1345,3 +1345,182 @@ fn test_bash_exit_is_last_when_the_job_is_waited_for_control() {
 fn test_bash_expected_failure_exit_is_last_when_a_job_outlives_the_script() {
     common::check_exit_is_last_when_a_job_outlives_the_script(&common::BASH);
 }
+
+/// Whether the Bash under test runs `snippet` with status 0.
+fn bash_succeeds(snippet: &str) -> bool {
+    Command::new(common::BASH.interpreter)
+        .args(["-c", snippet])
+        .output()
+        .expect("failed to run bash")
+        .status
+        .success()
+}
+
+/// The fixtures the variable listings are compared on: every way a script
+/// makes a variable (`variable_kinds`), values `declare -p` quotes in its
+/// own way, locals and recursion, command substitutions and subshells
+/// (each with variables files of their own), a sourced file, the script's
+/// own DEBUG trap (whose commands no DEBUG trap sees), and `set -euo
+/// pipefail` (under which a variable the recorder reads unset would end the
+/// script).
+const LISTING_FIXTURES: &[&str] = &[
+    "variable_kinds",
+    "variable_capture_edges",
+    "variables",
+    "string_values",
+    "multiline",
+    "comprehensive",
+    "functions",
+    "nested_functions",
+    "recursion_cmdsubst",
+    "cmdsubst_loop",
+    "subshell_exits",
+    "with_source",
+    "trap_debug_handler",
+    "trap_err",
+    "exit_status_errexit",
+    "return_values",
+];
+
+/// Every way the Bash recorder lists the visible names records, at every
+/// step, exactly what a full `declare -p` of every variable records
+/// (bash-recorder/recorder.sh, "Variable capture"). A listing the Bash
+/// under test lacks is replaced by the one it would use by default, and the
+/// recorder must say so: `compgen -V` needs Bash 5.3 with programmable
+/// completion, `compgen` programmable completion, `declare-names` a
+/// `declare -p` that prints every declaration on one line (Bash 5.2).
+#[test]
+fn test_bash_every_variable_listing_records_what_a_full_listing_does() {
+    let has_compgen_v = bash_succeeds("compgen -V _probe -v");
+    let has_compgen = bash_succeeds("compgen -v >/dev/null");
+    let one_line = bash_version() >= 502;
+    let default = if has_compgen_v {
+        "compgen-V"
+    } else if has_compgen {
+        "compgen"
+    } else if one_line {
+        "declare-names"
+    } else {
+        "prefix"
+    };
+    let expected = move |requested: &str| -> String {
+        match requested {
+            "prefix" => "prefix",
+            "compgen" if has_compgen => "compgen",
+            "declare-names" if one_line => "declare-names",
+            _ => default,
+        }
+        .to_string()
+    };
+    common::check_listings_record_what_a_full_listing_does(
+        &common::BASH,
+        LISTING_FIXTURES,
+        &["compgen-V", "compgen", "declare-names", "prefix"],
+        &expected,
+    );
+}
+
+/// The reference the listings are compared with records what the fixture
+/// makes, at the step after it: a variable declared without a value (a
+/// global, an integer, one named at run time, a local made in `eval`, a
+/// local the script unset) is recorded as the empty string, a nameref as
+/// the name it refers to, and a variable that existed before the script
+/// started is not recorded. Without this the comparison above could pass
+/// on two recordings that both lost them.
+#[test]
+fn test_bash_variable_kinds_are_recorded() {
+    let run = common::run_recorder(&common::BASH, &common::BASH.fixture("variable_kinds"));
+    assert_eq!(run.status, Some(0), "stderr: {}", run.stderr);
+    let has = |event: &str| run.events.iter().any(|e| e == event);
+    for event in [
+        "VAR name=hidden_global value= type=s",
+        "VAR name=hidden_int value= type=i",
+        "VAR name=hidden_second value= type=i",
+        "VAR name=dyn_var value=dynamic type=s",
+        "VAR name=dyn_hidden value= type=s",
+        "VAR name=in_eval value= type=s",
+        "VAR name=inner value= type=s",
+        "VAR name=y value= type=s",
+        "VAR name=z value= type=s",
+        "VAR name=li value=5 type=i",
+        "VAR name=by_printf value=pf type=s",
+        "VAR name=by_read value=line type=s",
+        "VAR name=Upper value=1 type=s",
+        "VAR name=_under value=2 type=s",
+        "VAR name=g_from_f value=global type=s",
+    ] {
+        assert!(
+            has(event),
+            "no `{event}` in the recording:\n{}",
+            run.events.join("\n")
+        );
+    }
+    // An array declared without a value is recorded as the text Bash
+    // prints for it: nothing from Bash 4.4 on, `()` on Bash 4.0.
+    assert!(
+        has("VAR name=hidden_array value= type=a") || has("VAR name=hidden_array value=() type=a"),
+        "hidden_array is not recorded as an empty array"
+    );
+    // `x` is a local the script unset: declared, without a value.
+    let after_unset = run
+        .events
+        .iter()
+        .position(|e| e.ends_with("line=59"))
+        .expect("a step at line 59 (`local msg=...` in f, after `unset x`)");
+    let step_end = run.events[after_unset + 1..]
+        .iter()
+        .position(|e| e.starts_with("STEP "))
+        .map_or(run.events.len(), |n| after_unset + 1 + n);
+    assert!(
+        run.events[after_unset..step_end]
+            .iter()
+            .any(|e| e == "VAR name=x value= type=s"),
+        "the step after `unset x` lacks x as declared without a value: {:?}",
+        &run.events[after_unset..step_end]
+    );
+    if bash_version() >= 403 {
+        assert!(has("VAR name=ref value=target type=s"), "nameref ref");
+        assert!(has("VAR name=lref value=plain type=s"), "nameref lref");
+        assert!(
+            has("VAR name=not_yet value=created_through_ref type=s"),
+            "target made through a nameref"
+        );
+    }
+    assert!(
+        !run.events
+            .iter()
+            .any(|e| e.starts_with("VAR name=PATH ") || e.starts_with("VAR name=HOME ")),
+        "a variable of the environment was recorded"
+    );
+}
+
+/// The cases of `variable_capture_edges` that the comparison of the
+/// listings cannot see by itself: the script runs to its end under
+/// `set -euo pipefail` (a step's check of the words of `declare -A assoc=()`
+/// once failed on `declare -p declare` and ended it, in every listing), and
+/// the variables made by a brace expansion and by a function run with
+/// `functrace` off are recorded.
+#[test]
+fn test_bash_variable_capture_edges_are_recorded() {
+    let run = common::run_recorder(
+        &common::BASH,
+        &common::BASH.fixture("variable_capture_edges"),
+    );
+    assert_eq!(run.status, Some(0), "stderr: {}", run.stderr);
+    let has = |event: &str| run.events.iter().any(|e| e == event);
+    for event in [
+        // The last command ran: the script was not ended by `set -e`.
+        "WRITE content=\"echo \\\"done\\\"\"",
+        "VAR name=brace1 value= type=s",
+        "VAR name=brace2 value= type=s",
+        "VAR name=brace3 value= type=s",
+        "VAR name=spaced value=\"a:b c\" type=s",
+        "VAR name=untraced_hidden value= type=s",
+    ] {
+        assert!(
+            has(event),
+            "no `{event}` in the recording:\n{}",
+            run.events.join("\n")
+        );
+    }
+}

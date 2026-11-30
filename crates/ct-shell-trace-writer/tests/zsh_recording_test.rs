@@ -1916,3 +1916,117 @@ fn test_zsh_expected_failure_exit_is_last_when_a_job_outlives_the_script() {
     require_zsh!();
     common::check_exit_is_last_when_a_job_outlives_the_script(&common::ZSH);
 }
+
+/// The fixtures the variable listings are compared on: every kind of
+/// parameter the capture reads in its own way (`variable_kinds`), values
+/// `typeset -p` quotes, exported and numerically flagged parameters,
+/// locals, command substitutions and subshells, a sourced file, the
+/// script's own DEBUG trap and KSH_ARRAYS.
+const LISTING_FIXTURES: &[&str] = &[
+    "variable_kinds",
+    "variable_names_non_ascii",
+    "variables",
+    "string_values",
+    "exported_variables",
+    "exported_typed",
+    "numeric_flags",
+    "comprehensive",
+    "functions",
+    "recursion_cmdsubst",
+    "cmdsubst_loop",
+    "subshell_exits",
+    "with_source",
+    "trap_debug_handler",
+    "trap_exit_ksharrays",
+    "return_values",
+];
+
+/// The Zsh recorder's capture from the `parameters` hash records, at every
+/// step, exactly what parsing a `typeset -p` of every parameter records
+/// (zsh-recorder/recorder.zsh, "Variable capture").
+#[test]
+fn test_zsh_parameters_listing_records_what_a_full_listing_does() {
+    require_zsh!();
+    common::check_listings_record_what_a_full_listing_does(
+        &common::ZSH,
+        LISTING_FIXTURES,
+        &["parameters"],
+        &|_| "parameters".to_string(),
+    );
+}
+
+/// The reference the listing is compared with records what the fixture
+/// makes, with the value each kind is recorded by: an integer in base 16
+/// in base 10, a zero-filled string as assigned, an array as its printed
+/// text, an associative array as `typeset -p` prints it. Without this the
+/// comparison above could pass on two recordings that both lost them.
+#[test]
+fn test_zsh_variable_kinds_are_recorded() {
+    require_zsh!();
+    let run = common::run_recorder(&common::ZSH, &common::ZSH.fixture("variable_kinds"));
+    assert_eq!(run.status, Some(0), "stderr: {}", run.stderr);
+    let has = |event: &str| run.events.iter().any(|e| e == event);
+    for event in [
+        "VAR name=count value=1 type=i",
+        "VAR name=hex value=255 type=i",
+        "VAR name=fl value=1.500000000e+00 type=F",
+        "VAR name=fixed value=2.250 type=F",
+        "VAR name=zero value=42 type=s",
+        "VAR name=lower value=ABC type=s",
+        "VAR name=empty value=\"(  )\" type=a",
+        "VAR name=uniq value=\"( b a )\" type=a",
+        "VAR name=map value=\"( [k]=v ['k ey']='it'\\\\''s' [x]='y z' )\" type=A",
+        "VAR name=exported value=yes type=s",
+        "VAR name=dyn_var value=dynamic type=s",
+        "VAR name=by_print value=pf type=s",
+        "VAR name=li value=5 type=i",
+        "VAR name=Upper value=1 type=s",
+        "VAR name=_under value=2 type=s",
+        "VAR name=g_from_f value=global type=s",
+    ] {
+        assert!(
+            has(event),
+            "no `{event}` in the recording:\n{}",
+            run.events.join("\n")
+        );
+    }
+    assert!(
+        run.events
+            .iter()
+            .any(|e| e
+                .starts_with("VAR name=arr value=\"( one 'two three' 'it'\\\\''s' '' $'nl\\\\nx'")),
+        "arr is not recorded as its printed text"
+    );
+    for name in ["PATH", "HOME", "options", "parameters", "MATCH"] {
+        assert!(
+            !run.events
+                .iter()
+                .any(|e| e.starts_with(&format!("VAR name={name} "))),
+            "{name} was recorded as a variable of the script"
+        );
+    }
+}
+
+/// The positive control of `variable_names_non_ascii`, on whose order the
+/// comparison above relies: the names with bytes above 127 are recorded, so
+/// the comparison did not pass on a script that made none of them.
+#[test]
+fn test_zsh_non_ascii_names_are_recorded() {
+    require_zsh!();
+    let run = common::run_recorder(
+        &common::ZSH,
+        &common::ZSH.fixture("variable_names_non_ascii"),
+    );
+    assert_eq!(run.status, Some(0), "stderr: {}", run.stderr);
+    for event in [
+        "VAR name=\u{e9} value=1 type=s",
+        "VAR name=a\u{e9} value=6 type=s",
+        "VAR name=\u{f9} value=7 type=s",
+    ] {
+        assert!(
+            run.events.iter().any(|e| e == event),
+            "no `{event}` in the recording:\n{}",
+            run.events.join("\n")
+        );
+    }
+}
