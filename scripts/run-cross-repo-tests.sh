@@ -28,7 +28,7 @@
 #   CODETRACER_ALLOW_GRACEFUL_TEST_SKIPPING=false, so codetracer's test
 #   harness fails a test whose prerequisite (the recorder launcher, zsh) is
 #   missing instead of returning early as a pass, and it rejects a log that
-#   still carries the harness's "SKIPPED (NOT VERIFIED)" marker or that
+#   still carries codetracer's "SKIPPED (NOT VERIFIED)" marker or that
 #   reports no executed test. Its last line is
 #     TEST-COUNTS: executed=N passed=N failed=N skipped=N
 #   summed over the selected test binaries (spec "Test Counter Line"); the
@@ -111,18 +111,26 @@ print_log_on_failure() {
 		local file_size
 		file_size="$(du -h "${log_file}" | cut -f1)"
 		_err "Full log (${file_size}): ${log_file}"
-		# Print last 50 lines for quick diagnosis
+		# Print last 50 lines for quick diagnosis. cargo's own summary lines
+		# are rewritten so that the CI test audit, which adds up every
+		# "test result:" line and every TEST-COUNTS line in a job's log,
+		# counts this run once, from the TEST-COUNTS line (codetracer-pm
+		# spec/Testing/Cross-Repo-CI-Integration.md "Test Counter Line").
 		_err "--- Last 50 lines ---"
-		tail -50 "${log_file}" >&2
+		tail -50 "${log_file}" | sed 's/^test result:/[log] test result:/' >&2
 		_err "--- End of log snippet ---"
 	fi
 }
 
-# The marker codetracer's test harness prints when a test returns early
-# because a prerequisite is missing (`skip_or_fail_missing_prerequisite` in
-# codetracer src/db-backend/tests/test_harness/mod.rs). cargo tallies such a
-# test as passed, so the marker is the only trace of the skip in the log.
-readonly SKIP_MARKER='*** SKIPPED (NOT VERIFIED) ***'
+# The marker codetracer's tests print when a test returns early because a
+# prerequisite is missing. cargo tallies such a test as passed, so the marker
+# is the only trace of the skip in the log. codetracer has two writers of it,
+# and this is the part their banners share, printed once per skip:
+#   `skip_or_fail_missing_prerequisite` (src/db-backend/tests/test_harness/mod.rs)
+#     prints "*** SKIPPED (NOT VERIFIED) *** <test>: <what>."
+#   `skip_banner` (src/db-backend/tests/common/origin_dap_gate.rs)
+#     prints "*** SKIPPED (NOT VERIFIED): this test asserted NOTHING. ..."
+readonly SKIP_MARKER='SKIPPED (NOT VERIFIED)'
 
 # Totals over every test binary run so far, printed by print_test_counts.
 TOTAL_PASSED=0

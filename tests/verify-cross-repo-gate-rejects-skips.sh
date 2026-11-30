@@ -25,6 +25,8 @@
 #   3. a test printed the harness's "SKIPPED (NOT VERIFIED)" marker and cargo
 #      counted it as passed anyway: the gate rejects it as a skip (the log of
 #      the issue's own gate-function measurement);
+#   3b. the same with codetracer's other skip writer, origin_dap_gate's
+#      "*** SKIPPED (NOT VERIFIED): ..." banner: rejected as a skip;
 #   4. control: both tests ran and passed: the gate passes;
 #   5. a binary that ran no test is rejected;
 #   6. a test binary that does not compile is one failed check, not zero tests;
@@ -32,6 +34,11 @@
 #   8. a usage error exits 2 and prints no counter line;
 #   9. a missing codetracer checkout is one failed check and still prints the
 #      counter line.
+#
+# Every failing run that prints cargo's log tail is also checked for a line
+# beginning "test result:": the gate rewrites those, because the CI test audit
+# adds up cargo's summary lines as well as TEST-COUNTS lines, and a printed
+# tail would count the failed run twice.
 #
 # Why a stand-in `cargo`: the script's only collaborator is
 # `cargo test --test <name>` in codetracer's src/db-backend, and building that
@@ -130,6 +137,14 @@ missing-prereq)
 marker-anyway)
 	printf 'running 1 test\n'
 	skip_banner
+	printf 'test %s ... ok\n' "${test_fn}"
+	summary ok 1 0 0
+	;;
+dap-marker-anyway)
+	# common::origin_dap_gate::skip_banner, codetracer's second skip writer.
+	printf 'running 1 test\n'
+	printf 'SKIPPED: %s: the origin DAP prerequisite is unavailable\n' "${test_fn}"
+	printf '*** SKIPPED (NOT VERIFIED): this test asserted NOTHING. Set CODETRACER_ALLOW_GRACEFUL_TEST_SKIPPING=false (or CODETRACER_REQUIRE_ORIGIN_DAP=1) to make a missing prerequisite fail instead.\n'
 	printf 'test %s ... ok\n' "${test_fn}"
 	summary ok 1 0 0
 	;;
@@ -234,6 +249,18 @@ expect_no_success_claim() {
 	fi
 }
 
+# A failing run prints cargo's log tail; its summary lines must not reach the
+# job log as they are (see header).
+expect_no_raw_summary() {
+	local case_name="$1"
+	if grep -q '^test result:' <<<"${RUN_OUTPUT}"; then
+		fail "${case_name}: output carries a line beginning 'test result:'"
+		show_run
+	else
+		pass "${case_name}: no raw cargo summary line in the output"
+	fi
+}
+
 both_false=$'bash_flow_integration=false\nzsh_flow_integration=false'
 both_tests=(FAKE_CARGO_SCENARIO_bash_flow_integration FAKE_CARGO_SCENARIO_zsh_flow_integration)
 
@@ -244,6 +271,7 @@ expect_status "missing prerequisite" 1
 expect_env "missing prerequisite" "${both_false}"
 expect_no_success_claim "missing prerequisite"
 expect_last_line "missing prerequisite" "TEST-COUNTS: executed=2 passed=0 failed=2 skipped=0"
+expect_no_raw_summary "missing prerequisite"
 
 # 2. A caller's permissive value does not reopen the hole.
 run_gate caller-true yes CODETRACER_ALLOW_GRACEFUL_TEST_SKIPPING=true \
@@ -258,6 +286,14 @@ run_gate marker-anyway yes "${both_tests[0]}=marker-anyway" "${both_tests[1]}=ma
 expect_status "skipped test counted as passed by cargo" 1
 expect_no_success_claim "skipped test counted as passed by cargo"
 expect_last_line "skipped test counted as passed by cargo" "TEST-COUNTS: executed=0 passed=0 failed=0 skipped=2"
+expect_no_raw_summary "skipped test counted as passed by cargo"
+
+# 3b. codetracer's other skip writer (origin_dap_gate) and its shorter banner.
+run_gate dap-marker-anyway yes "${both_tests[0]}=dap-marker-anyway" -- bash-flow
+expect_status "origin_dap_gate skip counted as passed by cargo" 1
+expect_no_success_claim "origin_dap_gate skip counted as passed by cargo"
+expect_last_line "origin_dap_gate skip counted as passed by cargo" "TEST-COUNTS: executed=0 passed=0 failed=0 skipped=1"
+expect_no_raw_summary "origin_dap_gate skip counted as passed by cargo"
 
 # 4. Control: both tests ran.
 run_gate ran yes -- all
@@ -276,6 +312,7 @@ run_gate no-tests yes "${both_tests[1]}=no-tests" -- all
 expect_status "binary ran no test" 1
 expect_no_success_claim "binary ran no test"
 expect_last_line "binary ran no test" "TEST-COUNTS: executed=1 passed=1 failed=0 skipped=0"
+expect_no_raw_summary "binary ran no test"
 
 # 6. A test binary that does not compile is a failed check.
 run_gate compile-error yes "${both_tests[0]}=compile-error" -- all
@@ -287,6 +324,7 @@ run_gate ignored yes "${both_tests[0]}=ignored" -- bash-flow
 expect_status "ignored test" 1
 expect_no_success_claim "ignored test"
 expect_last_line "ignored test" "TEST-COUNTS: executed=0 passed=0 failed=0 skipped=1"
+expect_no_raw_summary "ignored test"
 
 # 8. A usage error prints no counter line.
 run_gate usage yes -- bogus-selector
