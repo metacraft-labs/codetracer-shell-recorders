@@ -1292,7 +1292,8 @@ pub struct ScriptDir {
 impl ScriptDir {
     pub fn new() -> Self {
         let dir = TempDir::new().expect("failed to create temp dir");
-        let root = std::fs::canonicalize(dir.path()).expect("canonical temp dir");
+        let canonical = std::fs::canonicalize(dir.path()).expect("canonical temp dir");
+        let root = without_verbatim_drive_prefix(&canonical);
         ScriptDir { _dir: dir, root }
     }
 
@@ -1303,6 +1304,33 @@ impl ScriptDir {
         std::fs::create_dir_all(path.parent().unwrap()).expect("create script dir");
         std::fs::write(&path, body).expect("write script");
         path
+    }
+}
+
+/// `path` without the verbatim marker `\\?\` that `std::fs::canonicalize`
+/// puts before a drive-letter path on Windows (`\\?\C:\Users\x` ->
+/// `C:\Users\x`); any other path is returned unchanged.
+///
+/// The scripts a test writes are recorded through the launcher by this
+/// path, as a user would name them. An MSYS2 or Cygwin shell understands a
+/// drive-letter path but not a verbatim one: the launcher's
+/// `cd "$(dirname ...)"` then fails, or yields a path that names nothing,
+/// and the script is never sourced. A verbatim UNC path
+/// (`\\?\UNC\server\share`) is left as it is, since dropping the marker
+/// alone does not make it a UNC path.
+/// <https://learn.microsoft.com/en-us/windows/win32/fileio/naming-a-file#win32-file-namespaces>
+/// <https://doc.rust-lang.org/std/fs/fn.canonicalize.html#platform-specific-behavior>
+pub fn without_verbatim_drive_prefix(path: &Path) -> PathBuf {
+    let text = path.to_str().expect("temp paths must be UTF-8");
+    match text.strip_prefix(r"\\?\") {
+        Some(rest)
+            if rest.len() >= 2
+                && rest.as_bytes()[0].is_ascii_alphabetic()
+                && rest.as_bytes()[1] == b':' =>
+        {
+            PathBuf::from(rest)
+        }
+        _ => path.to_path_buf(),
     }
 }
 
@@ -1468,7 +1496,20 @@ fn shebang(shell: &Shell) -> String {
 /// The issue's reproduction: a three-line script in a directory named
 /// `dir_name` is recorded with its exact path, and the raw stream parses
 /// line by line and names no other path.
+///
+/// On Windows a name holding a `"`, a `\` or a control character such as a
+/// tab cannot be created at all (`"` and characters 1-31 are reserved in
+/// Win32 file names, and `\` is a separator), so those cases are skipped
+/// there by name; a space is allowed and is still checked.
+/// <https://learn.microsoft.com/en-us/windows/win32/fileio/naming-a-file#naming-conventions>
 pub fn check_records_script_in_dir(shell: &Shell, dir_name: &str) {
+    if cfg!(windows) && dir_name.contains(|c: char| c == '"' || c == '\\' || c.is_control()) {
+        eprintln!(
+            "skipped: {} script in {dir_name:?} — Win32 file names cannot hold `\"`, `\\` or control characters",
+            shell.interpreter
+        );
+        return;
+    }
     let dir = ScriptDir::new();
     let script = dir.write(
         &format!("{dir_name}/deploy.{}", shell.fixture_ext),

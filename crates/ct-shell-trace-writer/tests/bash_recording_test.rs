@@ -1111,6 +1111,30 @@ fn test_bash_script_closing_fd3_keeps_the_trace_channel() {
 // The claims are shared with the other shell; see "Paths and function names
 // that need quoting on the wire" in `common/mod.rs`.
 
+/// The scripts these path tests write are named to the launcher without
+/// the verbatim marker `std::fs::canonicalize` adds on Windows
+/// (`\\?\C:\...`), which an MSYS2 or Cygwin shell cannot resolve; other
+/// paths, a verbatim UNC path included, are kept as they are. The helper
+/// is plain string handling, so this runs on every host.
+#[test]
+fn test_script_dir_drops_only_a_verbatim_drive_prefix() {
+    use common::without_verbatim_drive_prefix as strip;
+    use std::path::Path;
+    for (input, expected) in [
+        (r"\\?\C:\Windows\Temp\.tmpX", r"C:\Windows\Temp\.tmpX"),
+        (r"\\?\d:\my scripts\x.sh", r"d:\my scripts\x.sh"),
+        (r"C:\Windows\Temp\.tmpX", r"C:\Windows\Temp\.tmpX"),
+        (r"\\?\UNC\server\share\x.sh", r"\\?\UNC\server\share\x.sh"),
+        ("/tmp/.tmpX/proj", "/tmp/.tmpX/proj"),
+    ] {
+        assert_eq!(
+            strip(Path::new(input)),
+            Path::new(expected),
+            "for {input:?}"
+        );
+    }
+}
+
 /// Control: the same recording from a directory with no special character.
 #[test]
 fn test_bash_records_script_in_plain_directory() {
@@ -1262,11 +1286,43 @@ fn test_bash_recorded_script_runs_main_guard() {
     );
 }
 
-/// `$0` inside the recorded script is the script's path, not the recorder's.
+/// The absolute path by which the Bash under test names `path`.
+///
+/// On Linux and macOS that is `path` itself. On Windows the Bash is an
+/// MSYS2 or Cygwin one, which names a file by its POSIX form
+/// (`C:\a\b.sh` -> `/c/a/b.sh`); that form is asked of the runtime's own
+/// `cygpath -u`, run by the same `bash` the launcher uses.
+/// <https://cygwin.com/cygwin-ug-net/cygpath.html>
+fn shell_form(path: &std::path::Path) -> String {
+    let native = path.to_str().expect("fixture path must be UTF-8");
+    if !cfg!(windows) {
+        return native.to_string();
+    }
+    let output = Command::new("bash")
+        .args(["-c", r#"cygpath -u -- "$1""#, "shell_form", native])
+        .output()
+        .expect("failed to run cygpath through bash");
+    assert!(
+        output.status.success(),
+        "cygpath -u failed on {native}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout)
+        .expect("cygpath output must be UTF-8")
+        .trim_end_matches(['\r', '\n'])
+        .to_string()
+}
+
+/// `$0` inside the recorded script is the script's path, not the recorder's:
+/// the absolute path the recorder sources it by, in the shell's own form
+/// (see `shell_form`).
 #[test]
 fn test_bash_recorded_script_dollar_zero_is_script_path() {
     let (_dir, recorded) = record_fixture_with_args("print_dollar0.sh", &[]);
-    let expected = format!("dollar0={}\n", fixture_path("print_dollar0.sh").display());
+    let expected = format!(
+        "dollar0={}\n",
+        shell_form(&fixture_path("print_dollar0.sh"))
+    );
     assert_eq!(
         recorded, expected,
         "`$0` in the recorded script must be the script path, not recorder.sh"
