@@ -82,6 +82,11 @@ pub struct RecorderRun {
 /// Run `shell`'s recorder on `script` with FD 3 redirected to a file, the
 /// way the launcher runs it, and return the event lines and exit status.
 pub fn run_recorder(shell: &Shell, script: &Path) -> RecorderRun {
+    run_recorder_with_env(shell, script, &[])
+}
+
+/// [`run_recorder`] with `env` added to the inherited environment.
+pub fn run_recorder_with_env(shell: &Shell, script: &Path, env: &[(&str, &str)]) -> RecorderRun {
     let dir = TempDir::new().expect("failed to create temp dir");
     let events_file = dir.path().join("events.txt");
     // `sh -c` opens FD 3 on the event file and then execs the shell, so the
@@ -99,6 +104,7 @@ pub fn run_recorder(shell: &Shell, script: &Path) -> RecorderRun {
             script.to_str().unwrap(),
             events_file.to_str().unwrap(),
         ])
+        .envs(env.iter().copied())
         .output()
         .expect("failed to run the recorder");
     let events = std::fs::read_to_string(&events_file)

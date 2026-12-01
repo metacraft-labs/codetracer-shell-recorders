@@ -1199,6 +1199,129 @@ fn test_bash_records_file_sourced_by_a_relative_path_through_a_symlinked_dir() {
     );
 }
 
+/// A file sourced by a drive-letter path (`C:/...` or `C:\...`) is recorded
+/// by that path under a Windows (MSYS2 or Cygwin) Bash, which opens it as
+/// the absolute Win32 path it is: folded, with its drive and with forward
+/// slashes. Joining it to the working directory gave `<cwd>/C:/...`, which
+/// `cygpath -m` then turned into a file name holding U+F03A for the `:`.
+/// Anywhere else `C:/...` is a relative path and is still joined to the
+/// working directory like any other.
+///
+/// Seam, not a mock: the Windows half runs the real recorder on this host
+/// with `OSTYPE=msys`, the value MSYS2's Bash sets. Bash keeps an `OSTYPE`
+/// it inherits from the environment, and the recorder decides from it alone
+/// whether a drive path is absolute (`_ct_drive_paths` in `recorder.sh`), so
+/// the code under test is the code a Windows Bash runs. What this host adds
+/// is a working directory holding a directory named `C:` (and a file named
+/// `C:\lib2.sh`), so that both spellings name real files the script can
+/// source. The only other thing `OSTYPE` selects, `cygpath` conversion,
+/// needs `cygpath` on `PATH`; the test skips when one is there, so the
+/// paths reach the stream as the recorder resolved them.
+/// <https://www.gnu.org/software/bash/manual/html_node/Bash-Variables.html#index-OSTYPE>
+/// <https://www.msys2.org/docs/filesystem-paths/>
+///
+/// On Windows `C:` cannot name a directory, and the real case is covered by
+/// `test_bash_records_sourced_file_whose_path_contains_a_space`, which
+/// sources its file by a `C:/...` path; the test is skipped there by name.
+#[test]
+fn test_bash_records_file_sourced_by_a_drive_letter_path() {
+    use ct_shell_trace_writer::wire_protocol::WireEvent;
+
+    if cfg!(windows) {
+        eprintln!(
+            "skipped: drive-letter source paths — a Win32 directory cannot be named `C:`; \
+             test_bash_records_sourced_file_whose_path_contains_a_space covers the real case"
+        );
+        return;
+    }
+    let has_cygpath = Command::new("sh")
+        .args(["-c", "command -v cygpath"])
+        .output()
+        .expect("failed to run sh")
+        .status
+        .success();
+    if has_cygpath {
+        eprintln!(
+            "skipped: drive-letter source paths — `cygpath` is on PATH and would convert them"
+        );
+        return;
+    }
+
+    let dir = common::ScriptDir::new();
+    // `lib.sh` starts with a command, so the recorder first sees it in its
+    // own `source` frame; `lib2.sh` only defines a function, so it is first
+    // seen when that runs, through the lookup in earlier `source`
+    // directories (`_ct_resolve_source_file`).
+    dir.write(
+        "C:/lib.sh",
+        "lib_loaded=1\nlib_func() {\n    echo \"from lib\"\n}\n",
+    );
+    std::fs::create_dir_all(dir.root.join("C:/sub")).expect("create C:/sub");
+    dir.write("C:\\lib2.sh", "lib2_func() {\n    echo \"from lib2\"\n}\n");
+    let root = dir.root.to_str().expect("temp paths must be UTF-8");
+    let main = dir.write(
+        "main.sh",
+        &format!(
+            "#!/usr/bin/env bash\ncd \"{root}\"\nsource \"C:/sub/../lib.sh\"\nsource 'C:\\lib2.sh'\ncd /\nlib_func\nlib2_func\necho \"done\"\n"
+        ),
+    );
+    let main_str = main.to_str().unwrap().to_string();
+
+    for (ostype, lib, lib2) in [
+        // A Windows Bash: absolute, folded, drive kept, `\` made `/`.
+        ("msys", "C:/lib.sh".to_string(), "C:/lib2.sh".to_string()),
+        ("cygwin", "C:/lib.sh".to_string(), "C:/lib2.sh".to_string()),
+        // Any other Bash: relative, joined to the directory sourced in.
+        (
+            "linux-gnu",
+            format!("{root}/C:/lib.sh"),
+            format!("{root}/C:\\lib2.sh"),
+        ),
+    ] {
+        let run = common::run_recorder_with_env(&common::BASH, &main, &[("OSTYPE", ostype)]);
+        assert_eq!(
+            run.status,
+            Some(0),
+            "OSTYPE={ostype}: the recorder failed: {}",
+            run.stderr
+        );
+        let events = common::parse_stream(&common::BASH, &run);
+        let expected = [main_str.as_str(), lib.as_str(), lib2.as_str()];
+        let mut registered: Vec<&str> = Vec::new();
+        for event in &events {
+            let path = match event {
+                WireEvent::Start { program, .. } => program,
+                WireEvent::Path { file } => {
+                    registered.push(file);
+                    file
+                }
+                WireEvent::Func { file, .. } | WireEvent::Step { file, .. } => file,
+                _ => continue,
+            };
+            assert!(
+                expected.contains(&path.as_str()),
+                "OSTYPE={ostype}: {event:?} carries a path that is not one of {expected:?}"
+            );
+        }
+        assert_eq!(
+            registered,
+            expected,
+            "OSTYPE={ostype}: the PATH events differ; stream:\n{}",
+            run.events.join("\n")
+        );
+        for (name, file) in [("lib_func", &lib), ("lib2_func", &lib2)] {
+            assert!(
+                events.iter().any(|e| matches!(
+                    e,
+                    WireEvent::Func { name: n, file: f, .. } if n == name && f == file
+                )),
+                "OSTYPE={ostype}: no FUNC event for {name} in {file:?}; stream:\n{}",
+                run.events.join("\n")
+            );
+        }
+    }
+}
+
 #[test]
 fn test_bash_records_function_in_script_whose_path_contains_a_space() {
     common::check_records_function_in_dir_with_space(&common::BASH, "greet", "greet() {", "greet");
