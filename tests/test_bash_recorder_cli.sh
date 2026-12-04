@@ -794,37 +794,64 @@ run_entry "" "${OUT_DIR_T11B}" -- "${FAIL3_FIXTURE}" one
 expect_no_trace_failure "T11 args3.ct is a directory, script exits 3" \
   "${OUT_DIR_T11B}/args3.ct" "args: one" "status 3"
 
+# The failed FD move needs an open-files limit that binds descriptor
+# numbers: under `ulimit -n 12`, `dup2` onto a descriptor of 12 or above
+# must fail, as POSIX and Linux have it (EBADF). Cygwin, and the MSYS2 Bash
+# built on it, accepts the limit but ignores it: `setrlimit(RLIMIT_NOFILE)`
+# calls `setdtablesize`, which only ever grows the descriptor table, and
+# `getrlimit` always reports OPEN_MAX
+# (https://github.com/cygwin/cygwin/blob/main/winsup/cygwin/resource.cc,
+# https://github.com/cygwin/cygwin/blob/main/winsup/cygwin/syscalls.cc,
+# `setdtablesize`). There no descriptor up to 255 is refused, so the failed
+# move cannot happen, and the case checks what does happen instead: under
+# the same `ulimit -n 12` the recorder's move succeeds and the script is
+# recorded in full. The probe asks whether the limit stops a `dup2` onto
+# FD 12, the first descriptor `ulimit -n 12` excludes (the recorder itself
+# moves FD 3 onto the first free descriptor of 10 or above, which is 12
+# under this limit on Linux, with 10 and 11 taken). A failing `ulimit` also
+# counts as binding, so the failure case then runs and fails loudly. Linux
+# always binds the limit, so a probe that says otherwise there fails.
+open_files_limit_binds_fd_numbers() {
+  ! ( ulimit -n 12 && exec 12>&2 ) 2>/dev/null
+}
 OUT_DIR_T11C="${WORK_DIR}/t11-no-start"
 RUN_RC=0
 ( ulimit -n 12 && exec "${BIN}" --out-dir "${OUT_DIR_T11C}" "${ARGS_FIXTURE}" one ) \
   >"${WORK_DIR}/run.out" 2>"${WORK_DIR}/run.err" || RUN_RC=$?
 RUN_STDOUT="$(cat "${WORK_DIR}/run.out")"
 RUN_STDERR="$(cat "${WORK_DIR}/run.err")"
-# Positive control: the writer really received no START event.
-grep -qF "EOF reached without EXIT event" <<< "${RUN_STDERR}" \
-  || fail "T11 control: under 'ulimit -n 12' the writer should see an empty stream; stderr: ${RUN_STDERR}"
-# The recorder cannot move the event channel here (issue
-# `2026-11-16-bash-recorder-ignores-a-failed-move-of-its-event-channel`).
-# Bash does not exit when a redirection on `exec` fails, so the recorder
-# must check the move itself: the script must not run unrecorded, and
-# stderr must name the descriptor that could not be opened rather than
-# leave the missing-trace message as the only explanation. The launcher
-# must not then report the recorder's status as the script's.
-[[ "${RUN_RC}" == "1" ]] \
-  || fail "T11 failed FD move: launcher must exit 1, got ${RUN_RC}; stderr: ${RUN_STDERR}"
-[[ -z "${RUN_STDOUT}" ]] \
-  || fail "T11 failed FD move: the script must not run unrecorded; stdout: ${RUN_STDOUT}"
-grep -qE "recorder\.sh: cannot move the event stream from FD 3 to FD [0-9]+ \(open-files limit: 12\)" <<< "${RUN_STDERR}" \
-  || fail "T11 failed FD move: stderr must name the descriptor it could not open; stderr: ${RUN_STDERR}"
-grep -qF "recording failed" <<< "${RUN_STDERR}" \
-  || fail "T11 failed FD move: stderr must say the recording failed; stderr: ${RUN_STDERR}"
-grep -qF "${OUT_DIR_T11C}/args.ct" <<< "${RUN_STDERR}" \
-  || fail "T11 failed FD move: stderr must name the missing trace; stderr: ${RUN_STDERR}"
-grep -qF "before the script ran" <<< "${RUN_STDERR}" \
-  || fail "T11 failed FD move: stderr must say the script never ran; stderr: ${RUN_STDERR}"
-! grep -qF "the script exited with status" <<< "${RUN_STDERR}" \
-  || fail "T11 failed FD move: the recorder's status must not be reported as the script's; stderr: ${RUN_STDERR}"
-pass "T11 failed FD move (ulimit -n 12): script not run, stderr names the descriptor"
+if open_files_limit_binds_fd_numbers; then
+  # Positive control: the writer really received no START event.
+  grep -qF "EOF reached without EXIT event" <<< "${RUN_STDERR}" \
+    || fail "T11 control: under 'ulimit -n 12' the writer should see an empty stream; stderr: ${RUN_STDERR}"
+  # The recorder cannot move the event channel here (issue
+  # `2026-11-16-bash-recorder-ignores-a-failed-move-of-its-event-channel`).
+  # Bash does not exit when a redirection on `exec` fails, so the recorder
+  # must check the move itself: the script must not run unrecorded, and
+  # stderr must name the descriptor that could not be opened rather than
+  # leave the missing-trace message as the only explanation. The launcher
+  # must not then report the recorder's status as the script's.
+  [[ "${RUN_RC}" == "1" ]] \
+    || fail "T11 failed FD move: launcher must exit 1, got ${RUN_RC}; stderr: ${RUN_STDERR}"
+  [[ -z "${RUN_STDOUT}" ]] \
+    || fail "T11 failed FD move: the script must not run unrecorded; stdout: ${RUN_STDOUT}"
+  grep -qE "recorder\.sh: cannot move the event stream from FD 3 to FD [0-9]+ \(open-files limit: 12\)" <<< "${RUN_STDERR}" \
+    || fail "T11 failed FD move: stderr must name the descriptor it could not open; stderr: ${RUN_STDERR}"
+  grep -qF "recording failed" <<< "${RUN_STDERR}" \
+    || fail "T11 failed FD move: stderr must say the recording failed; stderr: ${RUN_STDERR}"
+  grep -qF "${OUT_DIR_T11C}/args.ct" <<< "${RUN_STDERR}" \
+    || fail "T11 failed FD move: stderr must name the missing trace; stderr: ${RUN_STDERR}"
+  grep -qF "before the script ran" <<< "${RUN_STDERR}" \
+    || fail "T11 failed FD move: stderr must say the script never ran; stderr: ${RUN_STDERR}"
+  ! grep -qF "the script exited with status" <<< "${RUN_STDERR}" \
+    || fail "T11 failed FD move: the recorder's status must not be reported as the script's; stderr: ${RUN_STDERR}"
+  pass "T11 failed FD move (ulimit -n 12): script not run, stderr names the descriptor"
+elif [[ "$(uname -s)" == Linux ]]; then
+  fail "T11 failed FD move: 'ulimit -n 12' does not stop a move to FD 12 on Linux"
+else
+  expect_recorded "T11 FD move under 'ulimit -n 12' where the limit does not bind ($(uname -s))" \
+    "${OUT_DIR_T11C}" "args: one" '["one"]'
+fi
 
 # A `<script>.ct` left in the output directory by a previous run is not this
 # run's trace. The writer fails here because it cannot create the container
