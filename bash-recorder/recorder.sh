@@ -201,16 +201,49 @@ _ct_inline_quote() {
 # `nocasematch`), and reads `$PWD` with a default for a script under
 # `set -u` that unset it; without a working directory a relative path is
 # left as it is.
+#
+# Under an MSYS2 or Cygwin bash (Windows) a path that starts with a drive
+# letter and a separator (`C:/x`, `C:\x`) is absolute as well: both
+# runtimes open it as the Win32 path it is, so `source "C:/lib/x.sh"` works
+# there and BASH_SOURCE reports it in that spelling. Joined to `$PWD` it
+# would name `<cwd>/C:/lib/x.sh`, which `cygpath` then maps to a file name
+# holding a `:`. Such a path keeps its drive, its backslashes become
+# slashes (the two are the same separator to Win32) and the rest is folded
+# as above. A drive-relative `C:x` is not absolute in Win32 and is left to
+# the `$PWD` join. Elsewhere `C:/x` is a relative path like any other, so
+# this is decided once, from `$OSTYPE`, as for `_ct_use_cygpath` below.
+# https://www.msys2.org/docs/filesystem-paths/
+# https://cygwin.com/cygwin-ug-net/using.html#using-pathnames
+# https://learn.microsoft.com/en-us/dotnet/standard/io/file-path-formats#traditional-dos-paths
+_ct_drive_paths=0
+case "$OSTYPE" in
+    msys* | cygwin*) _ct_drive_paths=1 ;;
+esac
+
+# True when $1 is a drive-absolute path (`X:/...` or `X:\...`) and the
+# shell is a Windows one (`_ct_drive_paths`).
+_ct_is_drive_path() {
+    (( _ct_drive_paths )) || return 1
+    case "$1" in
+        [A-Za-z]:/* | [A-Za-z]:\\*) return 0 ;;
+    esac
+    return 1
+}
+
 _ct_absolute_path() {
-    local _ct_rest="$1" _ct_comp="" _ct_out="" _ct_joined
-    if [[ "$_ct_rest" != /* ]]; then
+    local _ct_rest="$1" _ct_comp="" _ct_out="" _ct_joined _ct_drive=""
+    if _ct_is_drive_path "$_ct_rest"; then
+        _ct_drive="${_ct_rest:0:2}"
+        _ct_rest="${_ct_rest:2}"
+        _ct_rest="${_ct_rest//\\//}"
+    elif [[ "$_ct_rest" != /* ]]; then
         if [[ -z "${PWD:-}" ]]; then
             _ct_ap="$_ct_rest"
             return 0
         fi
         _ct_rest="$PWD/$_ct_rest"
     fi
-    _ct_joined="$_ct_rest"
+    _ct_joined="$_ct_drive$_ct_rest"
     while [[ -n "$_ct_rest" ]]; do
         _ct_comp="${_ct_rest%%/*}"
         if [[ "$_ct_rest" == */* ]]; then
@@ -224,7 +257,7 @@ _ct_absolute_path() {
             *) _ct_out="$_ct_out/$_ct_comp" ;;
         esac
     done
-    _ct_ap="${_ct_out:-/}"
+    _ct_ap="$_ct_drive${_ct_out:-/}"
     if [[ -e "$_ct_joined" && ! "$_ct_ap" -ef "$_ct_joined" ]]; then
         _ct_ap="$_ct_joined"
     fi
@@ -274,7 +307,7 @@ _ct_note_source_dir() {
 # `source`, and the newest directory of one in which the path names a
 # regular file is taken; when there is none, `$PWD`.
 _ct_resolve_source_file() {
-    if [[ "$1" != /* && "$2" != source ]]; then
+    if [[ "$1" != /* && "$2" != source ]] && ! _ct_is_drive_path "$1"; then
         local _ct_i
         for (( _ct_i = _ct_source_dir_next - 1; _ct_i >= 0; _ct_i-- )); do
             [[ -n "${_ct_source_dirs[_ct_i]+x}" ]] || continue

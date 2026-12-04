@@ -1323,12 +1323,38 @@ fn test_bash_exit_action_exiting_from_a_function_sets_the_exit_code() {
 /// trap was entered with, as natively, and an `exit` that refuses its
 /// argument lets the action go on.
 ///
-/// Bash 4.0 instead exits at the `exit nonsense`, with 255 (see the
-/// fixture), and the recorder must pass that status through just the same.
+/// Only Bash 5.3 and later go on after the `exit nonsense`; older releases
+/// exit there (see the fixture), and the recorder must pass that status
+/// through just the same. [`plain_exit_status`] gives the status per release.
 #[test]
 fn test_bash_exit_action_plain_exit_keeps_the_trap_status() {
-    let status = if bash_version() == 400 { 255 } else { 5 };
+    let status = plain_exit_status(bash_version());
     common::check_exit_action_sets_exit_code(&common::BASH, "trap_exit_plain_exit", status, 7);
+}
+
+/// The status the fixture `trap_exit_plain_exit` exits with natively under
+/// the Bash release `version` (as [`bash_version`] gives it). An `exit`
+/// with a non-numeric argument in the EXIT action:
+///
+/// - Bash 5.3 and later: fails without exiting (in `exit_builtin`,
+///   `builtins/exit.def`, `get_exitstat` returns `EX_USAGE`, which is above
+///   `EX_SHERRBASE`, so the builtin returns), the action goes on, and its
+///   plain `exit` exits with the trap's status, 5. Measured with 5.3.3,
+///   5.3.9, 5.3.15 and 5.3.20.
+/// - Bash 4.1 to 5.2: exits there with 2. Measured with 4.4.23, 5.0.11,
+///   5.1.16, 5.2.15 and 5.2.37; 4.1 to 4.3 were not measured and are taken
+///   to match 4.4.
+/// - Bash 4.0 and earlier: exits there with 255. Measured with 3.2.0 and
+///   4.0.0.
+///
+/// Each was a nixpkgs build, run as [`common::native_output`] runs the
+/// fixture, on x86_64-linux.
+fn plain_exit_status(version: u32) -> i32 {
+    match version {
+        503.. => 5,
+        401..=502 => 2,
+        _ => 255,
+    }
 }
 
 /// Under `set -e`, a failing command of the EXIT action ends the shell with
@@ -1380,6 +1406,30 @@ fn test_bash_script_closing_fd3_keeps_the_trace_channel() {
 // `2026-11-15-shell-recorders-cannot-record-a-script-whose-path-contains-a-space`.
 // The claims are shared with the other shell; see "Paths and function names
 // that need quoting on the wire" in `common/mod.rs`.
+
+/// The scripts these path tests write are named to the launcher without
+/// the verbatim marker `std::fs::canonicalize` adds on Windows
+/// (`\\?\C:\...`), which an MSYS2 or Cygwin shell cannot resolve; other
+/// paths, a verbatim UNC path included, are kept as they are. The helper
+/// is plain string handling, so this runs on every host.
+#[test]
+fn test_script_dir_drops_only_a_verbatim_drive_prefix() {
+    use common::without_verbatim_drive_prefix as strip;
+    use std::path::Path;
+    for (input, expected) in [
+        (r"\\?\C:\Windows\Temp\.tmpX", r"C:\Windows\Temp\.tmpX"),
+        (r"\\?\d:\my scripts\x.sh", r"d:\my scripts\x.sh"),
+        (r"C:\Windows\Temp\.tmpX", r"C:\Windows\Temp\.tmpX"),
+        (r"\\?\UNC\server\share\x.sh", r"\\?\UNC\server\share\x.sh"),
+        ("/tmp/.tmpX/proj", "/tmp/.tmpX/proj"),
+    ] {
+        assert_eq!(
+            strip(Path::new(input)),
+            Path::new(expected),
+            "for {input:?}"
+        );
+    }
+}
 
 /// Control: the same recording from a directory with no special character.
 #[test]
@@ -1443,6 +1493,129 @@ fn test_bash_records_file_sourced_by_a_relative_path_through_a_symlinked_dir() {
         &common::BASH,
         common::RelativeSource::DotDotThroughSymlink,
     );
+}
+
+/// A file sourced by a drive-letter path (`C:/...` or `C:\...`) is recorded
+/// by that path under a Windows (MSYS2 or Cygwin) Bash, which opens it as
+/// the absolute Win32 path it is: folded, with its drive and with forward
+/// slashes. Joining it to the working directory gave `<cwd>/C:/...`, which
+/// `cygpath -m` then turned into a file name holding U+F03A for the `:`.
+/// Anywhere else `C:/...` is a relative path and is still joined to the
+/// working directory like any other.
+///
+/// Seam, not a mock: the Windows half runs the real recorder on this host
+/// with `OSTYPE=msys`, the value MSYS2's Bash sets. Bash keeps an `OSTYPE`
+/// it inherits from the environment, and the recorder decides from it alone
+/// whether a drive path is absolute (`_ct_drive_paths` in `recorder.sh`), so
+/// the code under test is the code a Windows Bash runs. What this host adds
+/// is a working directory holding a directory named `C:` (and a file named
+/// `C:\lib2.sh`), so that both spellings name real files the script can
+/// source. The only other thing `OSTYPE` selects, `cygpath` conversion,
+/// needs `cygpath` on `PATH`; the test skips when one is there, so the
+/// paths reach the stream as the recorder resolved them.
+/// <https://www.gnu.org/software/bash/manual/html_node/Bash-Variables.html#index-OSTYPE>
+/// <https://www.msys2.org/docs/filesystem-paths/>
+///
+/// On Windows `C:` cannot name a directory, and the real case is covered by
+/// `test_bash_records_sourced_file_whose_path_contains_a_space`, which
+/// sources its file by a `C:/...` path; the test is skipped there by name.
+#[test]
+fn test_bash_records_file_sourced_by_a_drive_letter_path() {
+    use ct_shell_trace_writer::wire_protocol::WireEvent;
+
+    if cfg!(windows) {
+        eprintln!(
+            "skipped: drive-letter source paths — a Win32 directory cannot be named `C:`; \
+             test_bash_records_sourced_file_whose_path_contains_a_space covers the real case"
+        );
+        return;
+    }
+    let has_cygpath = Command::new("sh")
+        .args(["-c", "command -v cygpath"])
+        .output()
+        .expect("failed to run sh")
+        .status
+        .success();
+    if has_cygpath {
+        eprintln!(
+            "skipped: drive-letter source paths — `cygpath` is on PATH and would convert them"
+        );
+        return;
+    }
+
+    let dir = common::ScriptDir::new();
+    // `lib.sh` starts with a command, so the recorder first sees it in its
+    // own `source` frame; `lib2.sh` only defines a function, so it is first
+    // seen when that runs, through the lookup in earlier `source`
+    // directories (`_ct_resolve_source_file`).
+    dir.write(
+        "C:/lib.sh",
+        "lib_loaded=1\nlib_func() {\n    echo \"from lib\"\n}\n",
+    );
+    std::fs::create_dir_all(dir.root.join("C:/sub")).expect("create C:/sub");
+    dir.write("C:\\lib2.sh", "lib2_func() {\n    echo \"from lib2\"\n}\n");
+    let root = dir.root.to_str().expect("temp paths must be UTF-8");
+    let main = dir.write(
+        "main.sh",
+        &format!(
+            "#!/usr/bin/env bash\ncd \"{root}\"\nsource \"C:/sub/../lib.sh\"\nsource 'C:\\lib2.sh'\ncd /\nlib_func\nlib2_func\necho \"done\"\n"
+        ),
+    );
+    let main_str = main.to_str().unwrap().to_string();
+
+    for (ostype, lib, lib2) in [
+        // A Windows Bash: absolute, folded, drive kept, `\` made `/`.
+        ("msys", "C:/lib.sh".to_string(), "C:/lib2.sh".to_string()),
+        ("cygwin", "C:/lib.sh".to_string(), "C:/lib2.sh".to_string()),
+        // Any other Bash: relative, joined to the directory sourced in.
+        (
+            "linux-gnu",
+            format!("{root}/C:/lib.sh"),
+            format!("{root}/C:\\lib2.sh"),
+        ),
+    ] {
+        let run = common::run_recorder_with_env(&common::BASH, &main, &[("OSTYPE", ostype)]);
+        assert_eq!(
+            run.status,
+            Some(0),
+            "OSTYPE={ostype}: the recorder failed: {}",
+            run.stderr
+        );
+        let events = common::parse_stream(&common::BASH, &run);
+        let expected = [main_str.as_str(), lib.as_str(), lib2.as_str()];
+        let mut registered: Vec<&str> = Vec::new();
+        for event in &events {
+            let path = match event {
+                WireEvent::Start { program, .. } => program,
+                WireEvent::Path { file } => {
+                    registered.push(file);
+                    file
+                }
+                WireEvent::Func { file, .. } | WireEvent::Step { file, .. } => file,
+                _ => continue,
+            };
+            assert!(
+                expected.contains(&path.as_str()),
+                "OSTYPE={ostype}: {event:?} carries a path that is not one of {expected:?}"
+            );
+        }
+        assert_eq!(
+            registered,
+            expected,
+            "OSTYPE={ostype}: the PATH events differ; stream:\n{}",
+            run.events.join("\n")
+        );
+        for (name, file) in [("lib_func", &lib), ("lib2_func", &lib2)] {
+            assert!(
+                events.iter().any(|e| matches!(
+                    e,
+                    WireEvent::Func { name: n, file: f, .. } if n == name && f == file
+                )),
+                "OSTYPE={ostype}: no FUNC event for {name} in {file:?}; stream:\n{}",
+                run.events.join("\n")
+            );
+        }
+    }
 }
 
 #[test]
@@ -1530,11 +1703,43 @@ fn test_bash_recorded_script_runs_main_guard() {
     );
 }
 
-/// `$0` inside the recorded script is the script's path, not the recorder's.
+/// The absolute path by which the Bash under test names `path`.
+///
+/// On Linux and macOS that is `path` itself. On Windows the Bash is an
+/// MSYS2 or Cygwin one, which names a file by its POSIX form
+/// (`C:\a\b.sh` -> `/c/a/b.sh`); that form is asked of the runtime's own
+/// `cygpath -u`, run by the same `bash` the launcher uses.
+/// <https://cygwin.com/cygwin-ug-net/cygpath.html>
+fn shell_form(path: &std::path::Path) -> String {
+    let native = path.to_str().expect("fixture path must be UTF-8");
+    if !cfg!(windows) {
+        return native.to_string();
+    }
+    let output = Command::new("bash")
+        .args(["-c", r#"cygpath -u -- "$1""#, "shell_form", native])
+        .output()
+        .expect("failed to run cygpath through bash");
+    assert!(
+        output.status.success(),
+        "cygpath -u failed on {native}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout)
+        .expect("cygpath output must be UTF-8")
+        .trim_end_matches(['\r', '\n'])
+        .to_string()
+}
+
+/// `$0` inside the recorded script is the script's path, not the recorder's:
+/// the absolute path the recorder sources it by, in the shell's own form
+/// (see `shell_form`).
 #[test]
 fn test_bash_recorded_script_dollar_zero_is_script_path() {
     let (_dir, recorded) = record_fixture_with_args("print_dollar0.sh", &[]);
-    let expected = format!("dollar0={}\n", fixture_path("print_dollar0.sh").display());
+    let expected = format!(
+        "dollar0={}\n",
+        shell_form(&fixture_path("print_dollar0.sh"))
+    );
     assert_eq!(
         recorded, expected,
         "`$0` in the recorded script must be the script path, not recorder.sh"
