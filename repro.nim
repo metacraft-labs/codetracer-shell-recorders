@@ -41,6 +41,12 @@
 ## ``codetracer-trace-format`` and the other Rust recorder recipes declare
 ## for the identical ``codetracer_trace_writer_nim`` dependency.
 ##
+## The sibling checkouts those path reads need, and the ones the cross-repo
+## workflow clones, are still pinned, through the package's ``pinned:``
+## block rather than ``uses:``: it records each one in ``repro.lock`` at a
+## fixed revision without making it a solved dependency, and CI clones each
+## sibling at the revision the lock pins.
+##
 ## **The `just test` corpus.** ``just test`` runs FOUR things, not one:
 ## ``cargo test`` (the whole-workspace unit + integration suite) PLUS
 ## three ``bash tests/*.sh`` CLI-convention guards
@@ -133,7 +139,8 @@ const traceFormatNimRoot = "../codetracer-trace-format-nim"
 # against nothing else: reprobuild runs every Nim compile without access to
 # the host's ``~/.nimble``, so a compile that is not told where its packages
 # are fails with ``cannot open file: results``. Both are pinned in
-# ``repro.lock``, so the compile reads fixed revisions of them.
+# ``repro.lock`` through the ``pinned:`` block below, so the compile reads
+# fixed revisions of them.
 const ctPrintNimDependencyRoots = ["../nim-stew", "../nim-results"]
 
 package codetracer_shell_recorders:
@@ -265,6 +272,31 @@ package codetracer_shell_recorders:
   # producing edge is the ``cargo.build`` in the ``build:`` block below.
   executable ctShellTraceWriter:
     name: "ct-shell-trace-writer"
+
+  # The sibling checkouts CI clones next to this one, each at the revision
+  # ``repro.lock`` pins for it. No ``uses:`` edge can name them, because
+  # none is a producer the build consumes, so ``pinned:`` records each one
+  # in the lock at a fixed revision instead. A sibling left out here is
+  # dropped from the lock by the next refresh, and CI then has no revision
+  # to clone it at. The names are the bare repository names the lock's
+  # ``deps`` use.
+  pinned:
+    # Read by path (cloned through ``.github/sibling-repos``): the crate's
+    # cargo ``path`` dependencies and the Nim FFI its build.rs compiles
+    # read ``../codetracer-trace-format`` and
+    # ``../codetracer-trace-format-nim``, and the ct-print edge compiles
+    # against ``../codetracer-trace-format-nim``, ``../nim-stew`` and
+    # ``../nim-results``.
+    "codetracer-trace-format"
+    "codetracer-trace-format-nim"
+    "nim-stew"
+    "nim-results"
+    # Only cloned, by the cross-repo workflow
+    # (``.github/workflows/cross-repo-tests.yml``), which runs codetracer's
+    # tests against this recorder. Nothing in this recipe's build reads
+    # them.
+    "codetracer"
+    "codetracer-native-recorder"
 
   build:
     # ---- Primary build edge (the `default` collection) ----------------
