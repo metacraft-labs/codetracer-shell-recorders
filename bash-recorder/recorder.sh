@@ -2313,7 +2313,7 @@ _ct_begin_subshell_exit() {
 
 # Record the step of command $3 at line $2 of the file whose quoted writer
 # form is $1 and whose BASH_SOURCE string is $5, at depth $4 (as the DEBUG
-# trap counts it): its WRITE event, if it prints, the STEP, and the
+# trap counts it): the STEP, its WRITE event if it prints, and the
 # variables after it. With $6 set to `counted`, only what the shell keeps
 # about the step is updated, for a step a subshell has already written for
 # it (see `_ct_flush_pending`).
@@ -2322,13 +2322,19 @@ _ct_emit_step() {
     if [[ -n "${6-}" ]]; then
         _ct_written=0
     else
-        if [[ "$3" == echo\ * || "$3" == printf\ * || "$3" == print\ * ]]; then
-            # Extract the content (approximate — just use the full command)
-            local _ct_qv
-            _ct_inline_quote "$3"
-            printf 'WRITE content=%s\n' "$_ct_qv" >&"$_ct_events_fd"
-        fi
         printf 'STEP file=%s line=%d\n' "$1" "$2" >&"$_ct_events_fd"
+        if [[ "$3" == echo\ * || "$3" == printf\ * || "$3" == print\ * ]]; then
+            # Capture real expanded output for pure stdout echo/printf commands
+            # (skip piped/redirected/subshell commands to avoid side effects and
+            # false stdout events on pipelines). Emit WRITE after STEP so it
+            # attaches to the actual printing line.
+            if [[ "$3" != *'|'* && "$3" != *';'* && "$3" != *'&'* && "$3" != *'$('* && "$3" != *'`'* && "$3" != *'>>'* && "$3" != *'>&'* && "$3" != *'>/'* && "$3" != *' >'* && "$3" != *'1>'* && "$3" != *'2>'* ]]; then
+                local _ct_rendered="" _ct_qv="" _ct_out_cmd="$3"
+                _ct_rendered=$(builtin trap - DEBUG ERR RETURN EXIT; _ct_in_trap=1; eval "exec ${_ct_events_fd}>&-"; eval "$_ct_out_cmd" 2>/dev/null) || _ct_rendered="$_ct_out_cmd"
+                _ct_inline_quote "$_ct_rendered"
+                printf 'WRITE content=%s\n' "$_ct_qv" >&"$_ct_events_fd"
+            fi
+        fi
     fi
     _ct_step_count=$(( _ct_step_count + 1 ))
     _ct_depth_step_file[$4]=$5

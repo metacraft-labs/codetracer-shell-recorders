@@ -2030,3 +2030,50 @@ fn test_zsh_non_ascii_names_are_recorded() {
         );
     }
 }
+
+/// Pure stdout `echo`/`printf`/`print` commands emit `WRITE` *after* the
+/// `STEP` of the printing line with the expanded output text (not the raw
+/// command string), while piped or redirected output commands do not emit
+/// spurious stdout `WRITE` events.
+#[test]
+fn test_zsh_write_event_is_expanded_and_emitted_after_step() {
+    require_zsh!();
+    let dir = tempfile::TempDir::new().unwrap();
+    let script = dir.path().join("write_order.zsh");
+    std::fs::write(
+        &script,
+        "x=42\nprint \"hello $x\"\necho \"piped\" | cat >/dev/null\necho \"stderr\" >&2\n",
+    )
+    .unwrap();
+
+    let run = common::run_recorder(&common::ZSH, &script);
+    assert_eq!(run.status, Some(0), "stderr: {}", run.stderr);
+
+    let step_idx = run
+        .events
+        .iter()
+        .position(|e| e.starts_with("STEP ") && e.ends_with(" line=2"))
+        .unwrap_or_else(|| panic!("no STEP for line 2:\n{}", run.events.join("\n")));
+    let write_idx = run
+        .events
+        .iter()
+        .position(|e| e == "WRITE content=\"hello 42\"")
+        .unwrap_or_else(|| panic!("no expanded WRITE for line 2:\n{}", run.events.join("\n")));
+    assert_eq!(
+        write_idx,
+        step_idx + 1,
+        "WRITE must immediately follow the printing line's STEP:\n{}",
+        run.events.join("\n")
+    );
+    let write_count = run
+        .events
+        .iter()
+        .filter(|e| e.starts_with("WRITE "))
+        .count();
+    assert_eq!(
+        write_count,
+        1,
+        "piped/redirected echo must not emit WRITE:\n{}",
+        run.events.join("\n")
+    );
+}

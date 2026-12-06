@@ -2597,15 +2597,19 @@ _ct_debug_action='
 
             _ct_prev_depth=$_ct_depth
 
-            # Detect output commands from ZSH_DEBUG_CMD
-            if [[ "$_ct_cmd" == echo\ * ]] || [[ "$_ct_cmd" == printf\ * ]] || [[ "$_ct_cmd" == print\ * ]]; then
-                _ct_inline_quote "$_ct_cmd"
-                printf '\''WRITE content=%s\n'\'' "$_ct_qv" >&$_ct_events_fd
-            fi
-
-            # Emit step event
+            # Emit step event first so WRITE attaches to this step
             printf '\''STEP file=%s line=%d\n'\'' "$_ct_file_q" "$_ct_line" >&$_ct_events_fd
             (( _ct_depth == 1 )) && _ct_last_top_line=$_ct_line
+
+            # Capture real expanded output for pure stdout echo/printf/print commands
+            if [[ "$_ct_cmd" == echo\ * ]] || [[ "$_ct_cmd" == printf\ * ]] || [[ "$_ct_cmd" == print\ * ]]; then
+                if [[ "$_ct_cmd" != *'\''|'\''* && "$_ct_cmd" != *'\'';'\''* && "$_ct_cmd" != *'\''&'\''* && "$_ct_cmd" != *'\''$('\''* && "$_ct_cmd" != *'\''`'\''* && "$_ct_cmd" != *'\''>>'\''* && "$_ct_cmd" != *'\''>&'\''* && "$_ct_cmd" != *'\''>/'\''* && "$_ct_cmd" != *'\'' >'\''* && "$_ct_cmd" != *'\''1>'\''* && "$_ct_cmd" != *'\''2>'\''* ]]; then
+                    local _ct_rendered=""
+                    _ct_rendered=$(builtin trap - DEBUG ZERR EXIT; _ct_in_trap=1; eval "$_ct_cmd" 2>/dev/null) || _ct_rendered="$_ct_cmd"
+                    _ct_inline_quote "$_ct_rendered"
+                    printf '\''WRITE content=%s\n'\'' "$_ct_qv" >&$_ct_events_fd
+                fi
+            fi
 
             # Capture variables at this step
             _ct_capture_variables

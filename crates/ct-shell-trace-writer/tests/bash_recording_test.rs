@@ -2106,7 +2106,7 @@ fn test_bash_variable_capture_edges_are_recorded() {
     let has = |event: &str| run.events.iter().any(|e| e == event);
     for event in [
         // The last command ran: the script was not ended by `set -e`.
-        "WRITE content=\"echo \\\"done\\\"\"",
+        "WRITE content=done",
         "VAR name=brace1 value= type=s",
         "VAR name=brace2 value= type=s",
         "VAR name=brace3 value= type=s",
@@ -2119,4 +2119,50 @@ fn test_bash_variable_capture_edges_are_recorded() {
             run.events.join("\n")
         );
     }
+}
+
+/// Pure stdout `echo`/`printf` commands emit `WRITE` *after* the `STEP` of the
+/// printing line with the expanded output text (not the raw command string),
+/// while piped or redirected output commands do not emit spurious stdout
+/// `WRITE` events.
+#[test]
+fn test_bash_write_event_is_expanded_and_emitted_after_step() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let script = dir.path().join("write_order.sh");
+    std::fs::write(
+        &script,
+        "x=42\necho \"hello $x\"\necho \"null\" >/dev/null\necho \"stderr\" >&2\n",
+    )
+    .unwrap();
+
+    let run = common::run_recorder(&common::BASH, &script);
+    assert_eq!(run.status, Some(0), "stderr: {}", run.stderr);
+
+    let step_idx = run
+        .events
+        .iter()
+        .position(|e| e.starts_with("STEP ") && e.ends_with(" line=2"))
+        .unwrap_or_else(|| panic!("no STEP for line 2:\n{}", run.events.join("\n")));
+    let write_idx = run
+        .events
+        .iter()
+        .position(|e| e == "WRITE content=\"hello 42\"")
+        .unwrap_or_else(|| panic!("no expanded WRITE for line 2:\n{}", run.events.join("\n")));
+    assert_eq!(
+        write_idx,
+        step_idx + 1,
+        "WRITE must immediately follow the printing line's STEP:\n{}",
+        run.events.join("\n")
+    );
+    let write_count = run
+        .events
+        .iter()
+        .filter(|e| e.starts_with("WRITE "))
+        .count();
+    assert_eq!(
+        write_count,
+        1,
+        "piped/redirected echo must not emit WRITE:\n{}",
+        run.events.join("\n")
+    );
 }
