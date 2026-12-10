@@ -66,20 +66,42 @@ if (( BASH_VERSINFO[0] < 5 )); then
     unset BASH_EXECUTION_STRING
 fi
 
-# Bash 4.3.0 and 4.3.1 forget the elements of a pipeline that ran before a
-# DEBUG trap, which runs in this shell before each later element is
-# started: the trap runner saves the pipeline a second time over the first
-# save and puts back nothing. `$?` under `pipefail`, `set -e` and
-# PIPESTATUS then see the last element alone (`false | true` gives 0), and
-# the recorder cannot run without its DEBUG trap. Upstream's patch
-# bash43-002 fixed it, and every distributed 4.3 carries it; the recording
-# goes on, but the script may not behave as it does without the recorder,
-# which is said once, here (after the re-entry above).
+# Whether Bash keeps the status of each element of a pipeline when a DEBUG
+# trap runs between them. Bash 4.3.0 and 4.3.1 do not: Bash runs the DEBUG
+# trap in this shell before it starts each later element, and there the
+# trap runner saved the pipeline a second time over the first save and put
+# back nothing, so `$?` under `pipefail`, `set -e` and PIPESTATUS see the
+# last element alone (`false | true` gives 0). Upstream's patch bash43-002
+# fixed it, and every distributed 4.3 carries that fix. The recorder cannot
+# run without its DEBUG trap, so on such a Bash the script may not behave
+# as it does without the recorder. That is probed here, as the spec has
+# the trap behaviours that changed between releases probed rather than
+# decided by version number, in a command substitution that sets a DEBUG
+# trap and `pipefail` and runs `false | true`; the recording goes on, and
+# the loss is said once on standard error.
+#
+# `_CT_BASH_RECORDER_TEST_PIPELINE_STATUS_LOST`, when set, stands for the
+# probe's answer (1: lost, 0: kept), so that the warning can be tested on a
+# Bash that has the fix; it is not passed on to the script.
 # See: https://ftp.gnu.org/gnu/bash/bash-4.3-patches/bash43-002
-if (( BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] == 3 && BASH_VERSINFO[2] < 2 )); then
+_ct_check_pipeline_status() {
+    local _ct_lost
+    if [[ -n "${_CT_BASH_RECORDER_TEST_PIPELINE_STATUS_LOST:-}" ]]; then
+        _ct_lost=$_CT_BASH_RECORDER_TEST_PIPELINE_STATUS_LOST
+    else
+        local _ct_probe
+        _ct_probe=$(\builtin trap ':' DEBUG; set -o pipefail; false | true; printf %s "$?")
+        _ct_lost=0
+        [[ "$_ct_probe" == 0 ]] && _ct_lost=1
+    fi
+    [[ "$_ct_lost" == 1 ]] || return 0
     # shellcheck disable=SC2016 # the backquotes mark names, not commands
     printf 'codetracer-bash-recorder: warning: Bash %s loses the status of pipeline elements while a DEBUG trap is set (fixed by the upstream patch bash43-002, in Bash 4.3.2); under the recorder, `pipefail`, `set -e` and PIPESTATUS may not see a failing element of a pipeline\n' "$BASH_VERSION" >&2
-fi
+}
+# After the re-entry above, so that it is said once.
+_ct_check_pipeline_status
+unset -f _ct_check_pipeline_status
+unset _CT_BASH_RECORDER_TEST_PIPELINE_STATUS_LOST
 
 # Move the event channel off FD 3 before the script runs.
 #

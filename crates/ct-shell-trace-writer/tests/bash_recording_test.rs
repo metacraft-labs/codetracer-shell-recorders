@@ -1800,6 +1800,67 @@ fn test_bash_suite_runs_on_the_expected_bash() {
     );
 }
 
+/// The recorder's warning for a Bash that loses the status of pipeline
+/// elements while a DEBUG trap is set (Bash 4.3.0 and 4.3.1, before
+/// upstream's patch bash43-002), which no recorder can work around: the
+/// recorder probes for the loss at startup and says it once on standard
+/// error, and the recording goes on.
+///
+/// The probe's answer is forced with
+/// `_CT_BASH_RECORDER_TEST_PIPELINE_STATUS_LOST`, so that the warning is
+/// checked on the Bash the suite runs on, which has the fix: forced to 1,
+/// the warning is printed once, the script still runs to its exit, and the
+/// variable does not reach the script; forced to 0, and with the probe
+/// itself (every Bash the suite runs on keeps the status), nothing is
+/// printed.
+#[test]
+fn test_bash_pipeline_status_loss_is_warned_about() {
+    const WARNING: &str = "loses the status of pipeline elements while a DEBUG trap is set";
+    const FORCE: &str = "_CT_BASH_RECORDER_TEST_PIPELINE_STATUS_LOST";
+    let shell = &common::BASH;
+    let script = shell.fixture("exit_zero");
+
+    let forced = common::run_recorder_with_env(shell, &script, &[(FORCE, "1")]);
+    assert_eq!(
+        forced.stderr.matches(WARNING).count(),
+        1,
+        "the warning, once; stderr={}",
+        forced.stderr
+    );
+    assert!(
+        forced.stderr.contains("bash43-002"),
+        "the warning names the fix: {}",
+        forced.stderr
+    );
+    assert_eq!(forced.status, Some(0), "stderr={}", forced.stderr);
+    assert_eq!(
+        forced.events.last().map(String::as_str),
+        Some("EXIT code=0"),
+        "events: {:#?}",
+        forced.events
+    );
+    assert!(
+        !forced.events.iter().any(|e| e.contains(FORCE)),
+        "the variable must not reach the script: {:#?}",
+        forced.events
+    );
+
+    for (what, run) in [
+        (
+            "forced to 0",
+            common::run_recorder_with_env(shell, &script, &[(FORCE, "0")]),
+        ),
+        ("probed", common::run_recorder(shell, &script)),
+    ] {
+        assert!(
+            !run.stderr.contains(WARNING),
+            "{what}: no warning on a Bash that keeps the status; stderr={}",
+            run.stderr
+        );
+        assert_eq!(run.status, Some(0), "{what}: stderr={}", run.stderr);
+    }
+}
+
 /// A script that `exec`s another program ends the recording shell without
 /// its EXIT trap, so nothing the recorder does at exit runs. The launcher,
 /// which runs the recorder as a child, owns the recorder's scratch
