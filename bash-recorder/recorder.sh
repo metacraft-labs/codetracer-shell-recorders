@@ -1648,18 +1648,10 @@ if [[ -n "${_CT_BASH_RECORDER_VAR_LISTING:-}" ]]; then
 fi
 unset _CT_BASH_RECORDER_VAR_LISTING _ct_listing_probe
 
-# A line that starts a declaration: the flags, the name, the `=` if a
-# value follows, and how the value starts: a `"` with the character after
-# it, if any (none: the line may end with the opening quote), or the `'(` of
-# an array in the wrapper. One match per line gives everything
-# `_ct_parse_declarations` needs to know before the end of the line.
-_ct_decl_re='^declare +([-[:alpha:]]+) +([_[:alpha:]][_[:alnum:]]*)(=("(.)?|'"'"'\()?)?'
-
 # Status 0 when $1, a line of `declare -p` that ends with `\"`, ends a value
 # in double quotes there: when an even number of backslashes comes before
 # its last `"` (see `_ct_parse_declarations`). Called only for such a line,
-# which is rare; it runs no regular expression, so the caller's
-# BASH_REMATCH is kept.
+# which is rare.
 _ct_decl_closing_quote() {
     local _ct_t="${1%\"}" _ct_n=0
     while [[ "$_ct_t" == *\\ ]]; do
@@ -1709,11 +1701,20 @@ _ct_decl_closing_quote() {
 # runs as few commands per line as it can: under the recorder's `extdebug`
 # and `functrace` each command, and each function call, costs, and a parser
 # called per line made a recording under Bash 4.0 take about twice as long
-# as before. The usual line takes one match of `_ct_decl_re` and, in the
-# multi-line mode, one suffix match for where it ends; only a line that
-# ends with `\"` calls `_ct_decl_closing_quote`. Never a scan of the line:
-# a scan by pattern substitution (`${text//[!\"]/}`) takes Bash 4.0 more
-# than a minute for a value of 20 kB.
+# as before. The usual line takes a few prefix and suffix removals for its
+# flags and name and, in the multi-line mode, one suffix match for where
+# it ends; only a line that ends with `\"` calls `_ct_decl_closing_quote`.
+# Never a scan of the line: a scan by pattern substitution
+# (`${text//[!\"]/}`) takes Bash 4.0 more than a minute for a value of
+# 20 kB. A removal like `${text%%[!-[:alpha:]]*}` stops at the first
+# character that ends the match.
+#
+# A line that starts a declaration is `declare`, its flags, the name and,
+# if a value follows, `=` and the value, which starts with a `"` (a
+# scalar's, or a nameref's), with the `'(` of an array in the wrapper, or
+# with the `(` of an array (Bash 4.4 and later). It is read with globs and
+# parameter expansions, not `[[ =~ ]]`, which would replace the script's
+# BASH_REMATCH (see `_ct_trim`).
 _ct_parse_declarations() {
     local _ct_mode=$1 _ct_from=$2
     # Bash 4.0 matches `_ct_inline_quote`'s `[[:space:]]` pattern wrongly
@@ -1725,7 +1726,7 @@ _ct_parse_declarations() {
     # its last line has been read: `_ct_pending_name` names it, and
     # `_ct_pending_text` holds its text so far.
     local _ct_decl_line _ct_pending_name="" _ct_pending_text="" _ct_pending_type=""
-    local _ct_flags _ct_varname _ct_type_flag _ct_value _ct_decl_open=0
+    local _ct_flags _ct_varname _ct_type_flag _ct_value _ct_decl_open=0 _ct_after
     while IFS= read -r -u "$_ct_from" _ct_decl_line; do
         if (( _ct_decl_open )); then
             # A line that continues the declaration before it: is it the
@@ -1746,38 +1747,39 @@ _ct_parse_declarations() {
             fi
             continue
         fi
-        [[ "$_ct_decl_line" =~ $_ct_decl_re ]] || continue
+        # `declare` and blanks, the flags (`-` and letters) and blanks, and
+        # the name; `_ct_after` keeps the rest of the line: nothing, or `=`
+        # and the value. Bash prints one blank between them; more are
+        # accepted all the same.
+        [[ "$_ct_decl_line" == "declare "* ]] || continue
+        _ct_after=${_ct_decl_line#declare }
+        _ct_after=${_ct_after#"${_ct_after%%[! ]*}"}
+        _ct_flags=${_ct_after%%[!-[:alpha:]]*}
+        _ct_after=${_ct_after:${#_ct_flags}}
+        [[ -n "$_ct_flags" && "$_ct_after" == " "* ]] || continue
+        _ct_after=${_ct_after#"${_ct_after%%[! ]*}"}
+        _ct_varname=${_ct_after%%[!_[:alnum:]]*}
+        [[ "$_ct_varname" == [_[:alpha:]]* ]] || continue
+        _ct_after=${_ct_after:${#_ct_varname}}
         if (( _ct_decl_multiline )); then
             # Does the declaration go on over the following lines? The usual
             # line, a value in double quotes that it closes, takes one match.
-            case "${BASH_REMATCH[4]}" in
-                \"?)
+            case "$_ct_after" in
+                =\")
+                    # The line ends with the opening quote: the value starts
+                    # with a newline.
+                    _ct_decl_open=1
+                    ;;
+                =\"*)
                     [[ "$_ct_decl_line" == *[!\\]\" ]] ||
                         { [[ "$_ct_decl_line" == *\" ]] && _ct_decl_closing_quote "$_ct_decl_line"; } ||
                         _ct_decl_open=1
                     ;;
-                \")
-                    # The line may end with the opening quote, so that the
-                    # value starts with a newline. (`.` in `_ct_decl_re`
-                    # matches no byte that is not a character of the locale,
-                    # so the comparison tells this from a value that starts
-                    # with one.)
-                    if [[ "$_ct_decl_line" == "${BASH_REMATCH[0]}" ]]; then
-                        _ct_decl_open=1
-                    else
-                        [[ "$_ct_decl_line" == *[!\\]\" ]] ||
-                            { [[ "$_ct_decl_line" == *\" ]] && _ct_decl_closing_quote "$_ct_decl_line"; } ||
-                            _ct_decl_open=1
-                    fi
-                    ;;
-                \'\()
+                =\'\(*)
                     [[ "$_ct_decl_line" == *\)\' ]] || _ct_decl_open=2
                     ;;
             esac
         fi
-        # Nothing below runs a regular expression until the next line, so
-        # BASH_REMATCH still holds this line's match where it is read.
-        _ct_varname="${BASH_REMATCH[2]}"
 
         if [[ "$_ct_mode" == baseline ]]; then
             _ct_baseline_vars["$_ct_varname"]=1
@@ -1793,21 +1795,19 @@ _ct_parse_declarations() {
         [[ "$_ct_varname" == COMP_* ]] && continue
         [[ "$_ct_varname" == READLINE_* ]] && continue
 
-        # Determine type flag from declare flags
-        _ct_flags="${BASH_REMATCH[1]}"
-
         # A variable of the script without a value, which no name listing
         # shows, or a nameref (see "Variable capture").
-        if [[ "$_ct_mode" == full ]] && [[ -z "${BASH_REMATCH[3]}" || "$_ct_flags" == *n* ]]; then
+        if [[ "$_ct_mode" == full ]] && [[ "$_ct_after" != =* || "$_ct_flags" == *n* ]]; then
             _ct_declared_names["$_ct_varname"]=1
         elif [[ "$_ct_mode" == declared ]]; then
-            if [[ -z "${BASH_REMATCH[3]}" || "$_ct_flags" == *n* ]]; then
+            if [[ "$_ct_after" != =* || "$_ct_flags" == *n* ]]; then
                 _ct_declared_names["$_ct_varname"]=1
             else
                 unset "_ct_declared_names[$_ct_varname]"
             fi
             continue
         fi
+        # Determine type flag from declare flags
         _ct_type_flag="s"
         if [[ "$_ct_flags" == *A* ]]; then
             _ct_type_flag="A"
@@ -1820,8 +1820,8 @@ _ct_parse_declarations() {
         # The text after the `=`, for an array or a nameref (empty when
         # there is none, as for `declare -a arr`).
         _ct_value=""
-        if [[ -n "${BASH_REMATCH[3]}" && "$_ct_flags" == *[aAn]* ]]; then
-            _ct_value="${_ct_decl_line:${#BASH_REMATCH[0]}-${#BASH_REMATCH[4]}}"
+        if [[ "$_ct_after" == =* && "$_ct_flags" == *[aAn]* ]]; then
+            _ct_value=${_ct_after#=}
         fi
 
         if [[ "$_ct_type_flag" == [aA] ]]; then
@@ -2114,7 +2114,8 @@ _ct_capture_variables() {
 # Any variable not in this set was created by the user script and should be captured.
 declare -A _ct_baseline_vars
 _ct_vars_ready && _ct_scan_declarations baseline
-# Also add BASH_REMATCH itself to baseline since the regex above created/modified it
+# BASH_REMATCH is Bash's, set by the script's own `[[ =~ ]]`, never a
+# variable of the script to record.
 _ct_baseline_vars["BASH_REMATCH"]=1
 
 # Remove one pair of quotes around $1, double or single, if it has them:
@@ -2140,14 +2141,100 @@ _ct_emit_array_var() {
 # Frame bookkeeping (see "Open frames" above)
 # ---------------------------------------------------------------------------
 
-# Commands whose text the DEBUG trap remembers, and the parts read back.
-# Kept in variables because `[[ =~ ]]` treats a quoted right-hand side as a
-# literal string (bash 3.2 and later).
+# Reading the text of a command, or a number, in the recorder's handlers.
+#
+# The recorder never runs `[[ =~ ]]` once the script has started: Bash keeps
+# one BASH_REMATCH, global, which every `=~` replaces (a failed match
+# empties it), so a match in a handler would change the array the script
+# reads between two of its commands. Before Bash 5.1 the array is
+# read-only, so it could not be saved and put back either. These helpers,
+# like `_ct_inline_quote` and `_ct_parse_declarations`, match with `case`
+# and `[[ == ]]` globs and cut with parameter expansions, which leave it
+# alone; each sets `local IFS` as `_ct_parse_declarations` does, for Bash
+# 4.0's matching of `[[:space:]]` under a script's IFS.
 # See: https://www.gnu.org/software/bash/manual/html_node/Conditional-Constructs.html
-_ct_return_re='^return([[:space:]]+(.*))?$'
-_ct_exit_re='^((builtin|command)[[:space:]]+)?exit([[:space:]]|$)'
-_ct_source_re='^((builtin|command)[[:space:]]+)?(source|\.)[[:space:]]'
-_ct_int_re='^[[:space:]]*(-?)([0-9]+)[[:space:]]*$'
+# (`=~` and BASH_REMATCH) and
+# https://www.gnu.org/software/bash/manual/html_node/Pattern-Matching.html
+
+# Set `_ct_trimmed` to $1 without the blanks (`[[:space:]]`) at its ends.
+_ct_trim() {
+    local IFS=' '
+    _ct_trimmed=${1#"${1%%[![:space:]]*}"}
+    _ct_trimmed=${_ct_trimmed%"${_ct_trimmed##*[![:space:]]}"}
+}
+
+# Status 0 when $1 is a decimal integer, with an optional `-` and blanks
+# around it, as `return` and `exit` read one; `_ct_evaluated_status` is
+# then its low eight bits, the status those builtins give it.
+_ct_parse_status_int() {
+    local _ct_digits
+    _ct_trim "$1"
+    _ct_digits=${_ct_trimmed#-}
+    [[ -n "$_ct_digits" && "$_ct_digits" != *[!0-9]* ]] || return 1
+    _ct_evaluated_status=$(( 10#$_ct_digits ))
+    if [[ "$_ct_trimmed" == -* ]]; then
+        _ct_evaluated_status=$(( -_ct_evaluated_status ))
+    fi
+    _ct_evaluated_status=$(( _ct_evaluated_status & 255 ))
+    return 0
+}
+
+# Split $1, the text of a command as BASH_COMMAND shows it, after the
+# `builtin` or `command` it may start with: `_ct_cw_prefixed` is 1 when it
+# does, and `_ct_cw_rest` is the text after that word and its blanks (all
+# of $1 when there is none).
+_ct_split_command_prefix() {
+    local IFS=' '
+    _ct_cw_prefixed=1
+    case "$1" in
+        builtin[[:space:]]*) _ct_cw_rest=${1#builtin} ;;
+        command[[:space:]]*) _ct_cw_rest=${1#command} ;;
+        *)
+            _ct_cw_prefixed=0
+            _ct_cw_rest=$1
+            return 0
+            ;;
+    esac
+    _ct_cw_rest=${_ct_cw_rest#"${_ct_cw_rest%%[![:space:]]*}"}
+}
+
+# Status 0 when $1 is a `return` command, with `_ct_return_arg` set to the
+# text of its argument, unexpanded (empty for none).
+_ct_is_return_command() {
+    local IFS=' '
+    case "$1" in
+        return) _ct_return_arg="" ;;
+        return[[:space:]]*)
+            _ct_return_arg=${1#return}
+            _ct_return_arg=${_ct_return_arg#"${_ct_return_arg%%[![:space:]]*}"}
+            ;;
+        *) return 1 ;;
+    esac
+    return 0
+}
+
+# Status 0 when $1 is an `exit` command, possibly after `builtin` or
+# `command` (`_ct_cw_prefixed` then tells which: see
+# `_ct_split_command_prefix`).
+_ct_is_exit_command() {
+    local IFS=' '
+    _ct_split_command_prefix "$1"
+    case "$_ct_cw_rest" in
+        exit | exit[[:space:]]*) return 0 ;;
+    esac
+    return 1
+}
+
+# Status 0 when $1 is a `source` or `.` command, possibly after `builtin`
+# or `command`.
+_ct_is_source_command() {
+    local IFS=' '
+    _ct_split_command_prefix "$1"
+    case "$_ct_cw_rest" in
+        source[[:space:]]* | .[[:space:]]*) return 0 ;;
+    esac
+    return 1
+}
 
 # Set `$?` to $1 for the next command.
 _ct_set_status() {
@@ -2168,14 +2255,7 @@ _ct_set_status() {
 _ct_eval_status() {
     local _ct_et="$1" _ct_es="$2"
     shift 2
-    if [[ "$_ct_et" =~ $_ct_int_re ]]; then
-        _ct_evaluated_status=$(( 10#${BASH_REMATCH[2]} ))
-        if [[ -n "${BASH_REMATCH[1]}" ]]; then
-            _ct_evaluated_status=$(( -_ct_evaluated_status ))
-        fi
-        _ct_evaluated_status=$(( _ct_evaluated_status & 255 ))
-        return 0
-    fi
+    _ct_parse_status_int "$_ct_et" && return 0
     # `$((` opens an arithmetic expansion; any other `$(` is a command
     # substitution. The pattern is in a variable: bash 5.2 fails to parse
     # `${var//'$(('/}` ("bad substitution: no closing `)'").
@@ -2188,15 +2268,7 @@ _ct_eval_status() {
     esac
     local _ct_ev
     _ct_ev=$(\_ct_set_status "$_ct_es"; \builtin eval "\\printf '%s' $_ct_et" 2>/dev/null) || return 1
-    if [[ "$_ct_ev" =~ $_ct_int_re ]]; then
-        _ct_evaluated_status=$(( 10#${BASH_REMATCH[2]} ))
-        if [[ -n "${BASH_REMATCH[1]}" ]]; then
-            _ct_evaluated_status=$(( -_ct_evaluated_status ))
-        fi
-        _ct_evaluated_status=$(( _ct_evaluated_status & 255 ))
-        return 0
-    fi
-    return 1
+    _ct_parse_status_int "$_ct_ev"
 }
 
 # Remember the command the DEBUG trap at depth $1 is about to run, $2, when
@@ -2208,7 +2280,7 @@ _ct_eval_status() {
 # returned (`outer() { inner; }` ends with inner's last command). The DEBUG
 # trap bash runs for the ERR trap's action is taken back by `_ct_err_trap`.
 _ct_note_command() {
-    if [[ "$2" =~ $_ct_return_re ]] || [[ "$2" =~ $_ct_source_re ]]; then
+    if _ct_is_return_command "$2" || _ct_is_source_command "$2"; then
         if (( _ct_cmd_depth == $1 )) && [[ "$_ct_cmd_text" == "$2" ]]; then
             _ct_cmd_hits=$(( _ct_cmd_hits + 1 ))
         else
@@ -2235,8 +2307,8 @@ _ct_frame_status() {
     _ct_frame_status_result="$3"
     shift 3
     if (( _ct_cmd_depth == _ct_fd && _ct_cmd_hits >= _ct_need )) &&
-       [[ "$_ct_cmd_text" =~ $_ct_return_re ]]; then
-        local _ct_arg="${BASH_REMATCH[2]}"
+       _ct_is_return_command "$_ct_cmd_text"; then
+        local _ct_arg="$_ct_return_arg"
         if [[ -n "$_ct_arg" ]] && _ct_eval_status "$_ct_arg" "$_ct_frame_status_result" ${1+"$@"}; then
             _ct_frame_status_result=$_ct_evaluated_status
         fi
@@ -2703,7 +2775,7 @@ _ct_debug_trap() {
     if (( ! _ct_deferred )); then
         _ct_note_command "$_ct_depth" "$_ct_command"
         # `exit` in a subshell ends it inside whatever functions it is in.
-        if (( BASHPID != _ct_recorder_pid )) && [[ "$_ct_command" =~ $_ct_exit_re ]]; then
+        if (( BASHPID != _ct_recorder_pid )) && _ct_is_exit_command "$_ct_command"; then
             _ct_begin_subshell_exit
         fi
     fi
@@ -2811,8 +2883,8 @@ _ct_debug_trap() {
     # The script's `exit`, in the recorder's own shell: the next DEBUG trap
     # here is the one before the EXIT action (see `_ct_exit_pending`). Not
     # for a function the script named `exit`, which a plain `exit` calls.
-    if (( BASHPID == _ct_recorder_pid )) && [[ "$_ct_command" =~ $_ct_exit_re ]] &&
-       { [[ -n "${BASH_REMATCH[1]}" ]] || ! declare -F exit >/dev/null; }; then
+    if (( BASHPID == _ct_recorder_pid )) && _ct_is_exit_command "$_ct_command" &&
+       { (( _ct_cw_prefixed )) || ! declare -F exit >/dev/null; }; then
         _ct_exit_pending=1
         _ct_exit_pending_cmd=$_ct_command
     fi
@@ -3076,7 +3148,7 @@ _ct_return_trap() {
         _ct_prev_depth=$_ct_depth
         _ct_returned_into=$_ct_depth
     elif (( _ct_cmd_depth == _ct_depth && _ct_cmd_hits >= 2 )) &&
-         [[ "$_ct_cmd_text" =~ $_ct_source_re ]]; then
+         _ct_is_source_command "$_ct_cmd_text"; then
         _ct_prev_depth=$_ct_depth
         _ct_returned_into=$_ct_depth
     elif [[ "$_ct_top_kind" == f && "$_ct_top_name" == "${FUNCNAME[1]}" ]] &&
@@ -3623,10 +3695,10 @@ _ct_in_script_action_command() {
     # script encloses the action (`_ct_loop_msg`, empty then), it leaves
     # the action, and the next command is the script's.
     local _ct_offset=" $(( $3 - _ct_script_action_first )) "
-    if [[ -z "$_ct_loop_msg" ]] && [[ "$BASH_COMMAND" =~ $_ct_loop_exit_re ]] &&
+    if [[ -z "$_ct_loop_msg" ]] && _ct_is_loop_exit_command "$BASH_COMMAND" &&
        [[ "${_ct_script_trap_breaks_out[$_ct_script_action_owner]-}" == *"$_ct_offset"* &&
           "${_ct_script_trap_breaks_in[$_ct_script_action_owner]-}" != *"$_ct_offset"* ]] &&
-       _ct_loop_count_leaves "${BASH_REMATCH[5]}"; then
+       _ct_loop_count_leaves "$_ct_loop_count"; then
         _ct_action_leaving=1
     fi
     return 0
@@ -3647,8 +3719,14 @@ _ct_loop_count_leaves() {
         _ct_quoted=1
         _ct_count=${_ct_count:1:${#_ct_count}-2}
     fi
-    if [[ "$_ct_count" =~ $_ct_count_param_re ]]; then
-        _ct_name=${BASH_REMATCH[2]}${BASH_REMATCH[3]}
+    # A count that is one plain parameter: `$name` or `${name}`.
+    # shellcheck disable=SC2016 # patterns of the unexpanded text
+    case "$_ct_count" in
+        '${'*'}') _ct_name=${_ct_count:2:${#_ct_count}-3} ;;
+        '$'*) _ct_name=${_ct_count:1} ;;
+        *) _ct_name="" ;;
+    esac
+    if [[ "$_ct_name" == [_[:alpha:]]* && "$_ct_name" != *[!_[:alnum:]]* ]]; then
         _ct_count=${!_ct_name-}
         if (( ! _ct_quoted )); then
             # Word splitting of an unquoted value: blanks around it go.
@@ -3670,12 +3748,21 @@ _ct_action_has_command() {
     _ct_text_has_record "${_ct_script_trap_text[$_ct_script_action_owner]}" "$1"
 }
 
-# A `break` or `continue` command, with no count or a decimal one
-# (`BASH_REMATCH[5]`).
-_ct_loop_exit_re='^((builtin|command)[[:space:]]+)?(break|continue)([[:space:]]+([^[:space:]]+))?[[:space:]]*$'
-# A count that is one plain parameter: `$name` or `${name}`.
-# shellcheck disable=SC2016 # a pattern of the unexpanded text
-_ct_count_param_re='^\$(\{([_[:alpha:]][_[:alnum:]]*)\}|([_[:alpha:]][_[:alnum:]]*))$'
+# Status 0 when $1 is a `break` or `continue` command, possibly after
+# `builtin` or `command`, with at most one word after it: its count, as
+# written (unexpanded), in `_ct_loop_count` (empty for none).
+_ct_is_loop_exit_command() {
+    local IFS=' '
+    _ct_split_command_prefix "$1"
+    case "$_ct_cw_rest" in
+        break | break[[:space:]]*) _ct_loop_count=${_ct_cw_rest#break} ;;
+        continue | continue[[:space:]]*) _ct_loop_count=${_ct_cw_rest#continue} ;;
+        *) return 1 ;;
+    esac
+    _ct_trim "$_ct_loop_count"
+    _ct_loop_count=$_ct_trimmed
+    [[ "$_ct_loop_count" != *[[:space:]]* ]]
+}
 # Whether a loop of the script encloses the ERR or RETURN action that runs
 # (empty) or not (see `_ct_compose_trap_action`), and whether the action's
 # `break` or `continue` that runs now leaves it.
@@ -3852,8 +3939,10 @@ _ct_virtual_condition() {
     case "$_ct_upper" in
         DEBUG | ERR | RETURN | EXIT) _ct_reply="$_ct_upper"; return 0 ;;
     esac
-    local _ct_zero_re='^[[:space:]]*[+-]?0+[[:space:]]*$'
-    if [[ "$1" =~ $_ct_zero_re ]]; then
+    local _ct_digits
+    _ct_trim "$1"
+    _ct_digits=${_ct_trimmed#[+-]}
+    if [[ -n "$_ct_digits" && "$_ct_digits" != *[!0]* ]]; then
         _ct_reply=EXIT
         return 0
     fi
@@ -3909,12 +3998,15 @@ _ct_print_all_traps() {
 # script's own command: the location prefix ("<file>: line <n>: ") naming
 # this file is replaced by $2, the script's file and line in that form.
 _ct_print_builtin_messages() {
-    local _ct_here="${BASH_SOURCE[0]}: line " _ct_message
-    local _ct_rest_re='^[0-9]+: (.*)$'
+    local _ct_here="${BASH_SOURCE[0]}: line " _ct_message _ct_rest _ct_num
     while IFS= read -r _ct_message; do
-        if [[ "$_ct_message" == "$_ct_here"* ]] &&
-           [[ "${_ct_message#"$_ct_here"}" =~ $_ct_rest_re ]]; then
-            _ct_message="${2}${BASH_REMATCH[1]}"
+        # The prefix, a line number, `: ` and the message itself.
+        if [[ "$_ct_message" == "$_ct_here"* ]]; then
+            _ct_rest=${_ct_message#"$_ct_here"}
+            _ct_num=${_ct_rest%%[!0-9]*}
+            if [[ -n "$_ct_num" && "${_ct_rest:${#_ct_num}}" == ": "* ]]; then
+                _ct_message="${2}${_ct_rest:${#_ct_num}+2}"
+            fi
         fi
         printf '%s\n' "$_ct_message" >&2
     done <<< "$1"
