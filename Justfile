@@ -80,6 +80,15 @@ test-zsh-cli:
 bench: build
     bash tests/bench_recorder_step_cost.sh
 
+# Benchmark the Bash recorder's `declare -p` parser on a 300 kB value against
+# the one-regex parser it replaced (frozen in tests/bench/), alternately in the
+# same run, under Bash 4.0 (CT_TEST_BASH_4_0) and the dev shell's Bash: the
+# parser alone, and a recording end to end. Fails when the current parser's
+# median is more than 1.5 times the baseline's (CT_BENCH_DECL_MAX_RATIO). See
+# the script's header. Not part of `test`: CI runs it as a step of its own.
+bench-decl-parser: build
+    bash tests/bench_decl_parser_cost.sh
+
 # Format Rust code
 format-rust:
     cargo fmt

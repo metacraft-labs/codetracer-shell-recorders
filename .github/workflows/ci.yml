@@ -82,6 +82,11 @@ jobs:
       - name: Benchmark the recorders' step cost
         run: dev-exec just bench
 
+      # The Bash recorder's `declare -p` parser against the parser it replaced,
+      # timed alternately in the same run (tests/bench_decl_parser_cost.sh).
+      - name: Benchmark the Bash recorder's declaration parser
+        run: dev-exec just bench-decl-parser
+
       # `test-dev-shell` enters this flake's dev shell itself (from a scratch
       # git repository, then from this one), so it is not part of `just test`,
       # which already runs inside the shell, and it must not be wrapped in

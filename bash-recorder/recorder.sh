@@ -1743,13 +1743,29 @@ _ct_decl_closing_quote() {
 # runs as few commands per line as it can: under the recorder's `extdebug`
 # and `functrace` each command, and each function call, costs, and a parser
 # called per line made a recording under Bash 4.0 take about twice as long
-# as before. The usual line takes a few prefix and suffix removals for its
-# flags and name and, in the multi-line mode, one suffix match for where
-# it ends; only a line that ends with `\"` calls `_ct_decl_closing_quote`.
-# Never a scan of the line: a scan by pattern substitution
-# (`${text//[!\"]/}`) takes Bash 4.0 more than a minute for a value of
-# 20 kB. A removal like `${text%%[!-[:alpha:]]*}` stops at the first
-# character that ends the match.
+# as before.
+#
+# It also reads the whole line as few times as it can, since a value can be
+# long (a script that holds a file's contents in a variable) and every step
+# of Bash before 4.4 parses the declaration of every variable of the script
+# (`_ct_capture_variables`). Each expansion, removal or match of the line
+# costs time in proportion to its length: Bash copies it, and in a UTF-8
+# locale Bash 4.0 converts all of it to wide characters first. Taking the
+# flags and the name apart with a removal of the whole line for each made
+# a script holding a 300 kB variable record about 1.8 times slower under
+# Bash 4.0. So the head of the line, the text before its first `=` (no flag
+# and no name holds one), is cut off once, and the flags and the name are
+# taken from it, a few bytes. Then the usual line takes, in the multi-line
+# mode, one match of the whole line, which tells both that a value in
+# double quotes follows and that the line closes it; and in the other mode
+# none, unless the mode needs to know whether a value follows at all
+# (`baseline` never does, nor `emit` for a scalar, whose value is read from
+# the variable). Only a line that ends with `\"` calls
+# `_ct_decl_closing_quote`, and only an array's or a nameref's text after
+# the `=` is cut out of the line. Never a scan of the line by pattern
+# substitution: `${text//[!\"]/}` takes Bash 4.0 more than a minute for a
+# value of 20 kB. tests/bench_decl_parser_cost.sh times this parser against
+# the one that took everything from one `=~` match per line.
 #
 # A line that starts a declaration is `declare`, its flags, the name and,
 # if a value follows, `=` and the value, which starts with a `"` (a
@@ -1769,6 +1785,7 @@ _ct_parse_declarations() {
     # `_ct_pending_text` holds its text so far.
     local _ct_decl_line _ct_pending_name="" _ct_pending_text="" _ct_pending_type=""
     local _ct_flags _ct_varname _ct_type_flag _ct_value _ct_decl_open=0 _ct_after
+    local _ct_head _ct_has_value
     while IFS= read -r -u "$_ct_from" _ct_decl_line; do
         if (( _ct_decl_open )); then
             # A line that continues the declaration before it: is it the
@@ -1789,12 +1806,14 @@ _ct_parse_declarations() {
             fi
             continue
         fi
-        # `declare` and blanks, the flags (`-` and letters) and blanks, and
-        # the name; `_ct_after` keeps the rest of the line: nothing, or `=`
-        # and the value. Bash prints one blank between them; more are
-        # accepted all the same.
-        [[ "$_ct_decl_line" == "declare "* ]] || continue
-        _ct_after=${_ct_decl_line#declare }
+        # The head of the line, cut off once: `declare` and blanks, the flags
+        # (`-` and letters) and blanks, and the name. Bash prints one blank
+        # between them; more are accepted all the same. `_ct_after` keeps
+        # what the head holds after the name, which is nothing in a line
+        # Bash prints. A `%%` removal stops at the first `=`.
+        _ct_head=${_ct_decl_line%%=*} _ct_has_value=0
+        [[ "$_ct_head" == "declare "* ]] || continue
+        _ct_after=${_ct_head#declare }
         _ct_after=${_ct_after#"${_ct_after%%[! ]*}"}
         _ct_flags=${_ct_after%%[!-[:alpha:]]*}
         _ct_after=${_ct_after:${#_ct_flags}}
@@ -1803,24 +1822,45 @@ _ct_parse_declarations() {
         _ct_varname=${_ct_after%%[!_[:alnum:]]*}
         [[ "$_ct_varname" == [_[:alpha:]]* ]] || continue
         _ct_after=${_ct_after:${#_ct_varname}}
-        if (( _ct_decl_multiline )); then
+        # Whether a value follows (`_ct_has_value`): a `=` right after the
+        # name, so the head ends with the name and the line goes on after
+        # it. Each test below reads the whole line; the head is quoted in
+        # them, so it is matched as it is.
+        if [[ -z "$_ct_after" && "$_ct_decl_multiline" == 1 ]]; then
             # Does the declaration go on over the following lines? The usual
-            # line, a value in double quotes that it closes, takes one match.
-            case "$_ct_after" in
-                =\")
+            # line, a value in double quotes that it closes, takes one match:
+            # one that ends with a `"` after a character other than a
+            # backslash, or the empty value `""`.
+            case "$_ct_decl_line" in
+                "$_ct_head=\""*[!\\]\" | "$_ct_head=\"\"")
+                    _ct_has_value=1
+                    ;;
+                "$_ct_head=\"")
                     # The line ends with the opening quote: the value starts
                     # with a newline.
+                    _ct_has_value=1
                     _ct_decl_open=1
                     ;;
-                =\"*)
-                    [[ "$_ct_decl_line" == *[!\\]\" ]] ||
-                        { [[ "$_ct_decl_line" == *\" ]] && _ct_decl_closing_quote "$_ct_decl_line"; } ||
+                "$_ct_head=\""*)
+                    _ct_has_value=1
+                    { [[ "$_ct_decl_line" == *\" ]] && _ct_decl_closing_quote "$_ct_decl_line"; } ||
                         _ct_decl_open=1
                     ;;
-                =\'\(*)
+                "$_ct_head='("*)
+                    _ct_has_value=1
                     [[ "$_ct_decl_line" == *\)\' ]] || _ct_decl_open=2
                     ;;
+                "$_ct_head="*)
+                    _ct_has_value=1
+                    ;;
             esac
+        elif [[ -z "$_ct_after" && "$_ct_mode" != baseline &&
+                ( "$_ct_mode" != emit || "$_ct_flags" == *[aAn]* ) ]] &&
+             [[ "$_ct_decl_line" == "$_ct_head="* ]]; then
+            # Asked only by a mode that uses the answer: `full` and
+            # `declared` for every variable, `emit` to cut out the text of
+            # an array or a nameref.
+            _ct_has_value=1
         fi
 
         if [[ "$_ct_mode" == baseline ]]; then
@@ -1839,10 +1879,10 @@ _ct_parse_declarations() {
 
         # A variable of the script without a value, which no name listing
         # shows, or a nameref (see "Variable capture").
-        if [[ "$_ct_mode" == full ]] && [[ "$_ct_after" != =* || "$_ct_flags" == *n* ]]; then
+        if [[ "$_ct_mode" == full ]] && [[ "$_ct_has_value" == 0 || "$_ct_flags" == *n* ]]; then
             _ct_declared_names["$_ct_varname"]=1
         elif [[ "$_ct_mode" == declared ]]; then
-            if [[ "$_ct_after" != =* || "$_ct_flags" == *n* ]]; then
+            if [[ "$_ct_has_value" == 0 || "$_ct_flags" == *n* ]]; then
                 _ct_declared_names["$_ct_varname"]=1
             else
                 unset "_ct_declared_names[$_ct_varname]"
@@ -1862,8 +1902,8 @@ _ct_parse_declarations() {
         # The text after the `=`, for an array or a nameref (empty when
         # there is none, as for `declare -a arr`).
         _ct_value=""
-        if [[ "$_ct_after" == =* && "$_ct_flags" == *[aAn]* ]]; then
-            _ct_value=${_ct_after#=}
+        if [[ "$_ct_has_value" == 1 && "$_ct_flags" == *[aAn]* ]]; then
+            _ct_value=${_ct_decl_line#"$_ct_head="}
         fi
 
         if [[ "$_ct_type_flag" == [aA] ]]; then
