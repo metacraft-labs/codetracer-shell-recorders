@@ -50,7 +50,84 @@ if [ "${BASH_VERSINFO[0]:-0}" -lt 4 ]; then
     exit 1
 fi
 
+# ---------------------------------------------------------------------------
+# The SHELLOPTS the script gets.
+#
+# Bash keeps SHELLOPTS, the list of the `set -o` options that are on, up to
+# date as options change, and when it was in the environment Bash started
+# with, Bash exports the updated value to every program it starts. That is
+# how an exported SHELLOPTS gives options such as `pipefail` to every Bash
+# under a program. The options this launcher sets for itself below
+# (`errexit`, `nounset`, `pipefail`) would then reach the recorder and the
+# script as if the caller had exported them: the recorder takes the
+# options it starts with for the script's, so the script would run under
+# options it does not have when run directly. So the value the launcher
+# was started with is kept here, before it changes any option, and every
+# Bash it starts for the script, `_ct_bash`, gets that value. When
+# SHELLOPTS was not exported, nothing is passed on, and that Bash starts
+# with Bash's defaults, as a direct run does.
+#
+# POSIX mode needs more. Bash ignores the SHELLOPTS it imports when it
+# finds POSIXLY_CORRECT in its environment as well: it then turns on POSIX
+# mode and none of the other options. And turning on POSIX mode sets
+# POSIXLY_CORRECT to `y`, exported if `allexport` is already on. As
+# SHELLOPTS lists the options in alphabetical order, `allexport` comes
+# before `posix`, so a SHELLOPTS that lists both leaves this launcher with
+# a POSIXLY_CORRECT it exported itself, not one the caller passed on (that
+# one would have kept `allexport` off). Passed on, it would leave the
+# script with POSIX mode alone, so it is not passed on: the Bash started
+# with that SHELLOPTS sets and exports it in the same way. When this Bash
+# did not export it, the SHELLOPTS it imported listed `posix` before
+# `allexport` (Bash does not write that order, but a caller may); the
+# SHELLOPTS passed on then lists `posix` first, and only there, so that
+# the Bash started with it does not export POSIXLY_CORRECT either (Bash
+# 4 sets it again each time it reads `posix`, after `allexport` too).
+# See: https://www.gnu.org/software/bash/manual/html_node/Bash-POSIX-Mode.html
+# ---------------------------------------------------------------------------
+
+# Whether the variable named $1 is exported. `declare -p` shows the
+# variable's attributes, `x` among them when it is (SHELLOPTS itself is
+# always read-only); `${var@a}` would too, but needs Bash 4.4.
+_ct_is_exported() {
+    local decl
+    decl=$(declare -p "$1" 2>/dev/null) || return 1
+    decl=${decl#declare -}
+    [[ ${decl%% *} == *x* ]]
+}
+
+_ct_bash=(bash)
+if _ct_is_exported SHELLOPTS; then
+    _ct_shellopts=$SHELLOPTS
+    case ":$SHELLOPTS:" in
+        *:allexport:*:posix:*)
+            if _ct_is_exported POSIXLY_CORRECT; then
+                export -n POSIXLY_CORRECT
+            else
+                _ct_shellopts=":$SHELLOPTS:"
+                _ct_shellopts=${_ct_shellopts/:posix:/:}
+                _ct_shellopts=posix${_ct_shellopts%:}
+            fi
+            ;;
+    esac
+    _ct_bash=(env "SHELLOPTS=$_ct_shellopts" bash)
+    unset _ct_shellopts
+fi
+
+# The options an exported SHELLOPTS gave this launcher are the script's,
+# kept for it above; the launcher's own commands are written for Bash's
+# defaults and the three options set here. So it turns off, for itself,
+# those that change how its commands run: `noclobber` refuses the
+# redirection onto the event file `mktemp` has made (the recording then
+# never starts) and the metadata written over an earlier recording,
+# `keyword` takes the assignments off `local` (the metadata and
+# `--version` lose their values), `allexport` would export the launcher's
+# variables to the recorder and the script, and `xtrace` and `verbose`
+# print its commands. The others change nothing it does, and are left as
+# they are: it expands no filename patterns (`noglob`), and it runs in
+# POSIX mode unchanged, which it must not leave, as that would unset
+# POSIXLY_CORRECT, which a caller may have passed on for the script.
 set -euo pipefail
+set +o allexport +o keyword +o noclobber +o verbose +o xtrace
 
 # A note on `set -u` and arrays, for every expansion of `_ct_script_args`
 # below. Before Bash 4.4, expanding an array with no elements under
@@ -212,7 +289,7 @@ fi
 _ct_disabled="${CODETRACER_BASH_RECORDER_DISABLED:-}"
 case "$_ct_disabled" in
     1 | true | TRUE | yes | YES)
-        exec bash "$_ct_script" ${_ct_script_args[@]+"${_ct_script_args[@]}"}
+        exec "${_ct_bash[@]}" "$_ct_script" ${_ct_script_args[@]+"${_ct_script_args[@]}"}
         ;;
 esac
 
@@ -347,7 +424,7 @@ trap 'rm -f "$_ct_events_file"; rm -rf "$_ct_scratch_dir"' EXIT
 # from `errexit`.
 _ct_exit_code=0
 _CT_BASH_RECORDER_SCRATCH_DIR=$_ct_scratch_dir \
-    bash "$_ct_script_dir/recorder.sh" "$_ct_script" ${_ct_script_args[@]+"${_ct_script_args[@]}"} 3>"$_ct_events_file" || _ct_exit_code=$?
+    "${_ct_bash[@]}" "$_ct_script_dir/recorder.sh" "$_ct_script" ${_ct_script_args[@]+"${_ct_script_args[@]}"} 3>"$_ct_events_file" || _ct_exit_code=$?
 
 # Feed the recorded event stream to the trace writer, passing the program
 # name and its positional argv for metadata + top-level call-arg staging.

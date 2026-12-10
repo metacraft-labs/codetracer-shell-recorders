@@ -1094,6 +1094,11 @@ pub fn native_stdout(shell: &Shell, stem: &str) -> String {
 /// Run the fixture `stem` without the recorder, as `native_stdout` does,
 /// and return its whole output, exit status included.
 pub fn native_output(shell: &Shell, stem: &str) -> Output {
+    native_output_with_env(shell, stem, &[])
+}
+
+/// `native_output`, with `env` added to the inherited environment.
+pub fn native_output_with_env(shell: &Shell, stem: &str, env: &[(&str, &str)]) -> Output {
     let fixture = shell.fixture(stem);
     Command::new(shell.interpreter)
         .current_dir(repo_root())
@@ -1103,6 +1108,7 @@ pub fn native_output(shell: &Shell, stem: &str) -> Output {
             shell.interpreter,
             fixture.to_str().unwrap(),
         ])
+        .envs(env.iter().copied())
         .output()
         .expect("failed to run the fixture natively")
 }
@@ -1212,6 +1218,64 @@ pub fn record_like_native(shell: &Shell, stem: &str) -> TempDir {
         );
     }
     out
+}
+
+/// Record `stem` through the launcher with `env` added to the environment,
+/// and assert that the script printed what it prints, and exited with the
+/// status it exits with, when run without the recorder in the same
+/// environment (`native_output_with_env`), and that the writer saw a
+/// complete stream and wrote the trace. Returns the output directory and
+/// the launcher's output.
+///
+/// For a script that may fail, unlike `record_like_native`: the launcher
+/// passes the script's status through. The messages show the end of the
+/// launcher's standard error only, which `xtrace` in `env` can make long.
+pub fn record_like_native_with_env(
+    shell: &Shell,
+    stem: &str,
+    env: &[(&str, &str)],
+) -> (TempDir, Output) {
+    let native = native_output_with_env(shell, stem, env);
+    let (out, output) = run_launcher_with_env(shell, &shell.fixture(stem), env);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr_end = text_end(&stderr, 4000);
+    assert_eq!(
+        stdout,
+        String::from_utf8_lossy(&native.stdout),
+        "{} {stem}: with {env:?}, the recorded script must print what it prints without the recorder; stderr ends: {stderr_end}",
+        shell.interpreter
+    );
+    assert_eq!(
+        output.status.code(),
+        native.status.code(),
+        "{} {stem}: with {env:?}, the launcher must exit with the status the script exits with without the recorder; stderr ends: {stderr_end}",
+        shell.interpreter
+    );
+    for unexpected in [MISSING_EXIT_WARNING, REPLACED_TRAP_WARNING] {
+        assert!(
+            !stderr.contains(unexpected),
+            "{} {stem}: with {env:?}, unexpected warning {unexpected:?}; stderr ends: {stderr_end}",
+            shell.interpreter
+        );
+    }
+    let trace = out.path().join(format!("{stem}.ct"));
+    assert!(
+        trace.is_file(),
+        "{} {stem}: with {env:?}, no trace at {}; stderr ends: {stderr_end}",
+        shell.interpreter,
+        trace.display()
+    );
+    (out, output)
+}
+
+/// The last `max` bytes of `text` at most, from a character boundary.
+fn text_end(text: &str, max: usize) -> &str {
+    let mut start = text.len().saturating_sub(max);
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    &text[start..]
 }
 
 /// The issue's first reproduction: two failing commands with the script's

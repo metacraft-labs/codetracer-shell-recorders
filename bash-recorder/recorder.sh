@@ -4,29 +4,105 @@
 # recorder moves that channel to a free descriptor of 10 or above before the
 # script runs (see `_ct_events_fd` below).
 
-# Whether the script has `errtrace` (`set -E`) of its own: as this shell
-# was started (an exported SHELLOPTS can turn it on, as for a direct run),
-# before the recorder turns it on for its own ERR trap below. The script's
-# ERR action runs only where it does without the recorder (see "The
-# script's own `errtrace`"). In the shell Bash 4 re-enters the recorder in
-# (see "Give the script its own `$0`"), `$-` cannot tell: when SHELLOPTS is
-# exported, that shell starts with the option the first one turned on below
-# for the recorder. The first shell's answer is passed on instead
-# (`_ct_reentered_errtrace`, 0 or 1).
-if [[ -n "${_ct_reentered_with_argv0:-}" &&
-      ( "${_ct_reentered_errtrace-}" == 0 || "${_ct_reentered_errtrace-}" == 1 ) ]]; then
-    _ct_script_errtrace=$_ct_reentered_errtrace
-    unset _ct_reentered_errtrace
-else
-    case $- in
-        *E*) _ct_script_errtrace=1 ;;
-        *) _ct_script_errtrace=0 ;;
-    esac
+# ---------------------------------------------------------------------------
+# The script's shell options
+# ---------------------------------------------------------------------------
+# Run directly, a script starts with the options of the Bash that runs it:
+# Bash's defaults, and every `set -o` option that an exported SHELLOPTS
+# lists, which Bash turns on as it starts. Bash then keeps the exported
+# value up to date as options change and hands it on to every program the
+# shell starts, which makes an exported SHELLOPTS the usual way to give
+# options such as `pipefail` or `errexit` to every Bash under a program.
+# The launcher starts this shell with the SHELLOPTS it was started with
+# itself, not with its own options, so the options this shell starts with
+# are the script's: `_ct_script_shellopts` keeps them, as SHELLOPTS lists
+# them.
+# See: https://www.gnu.org/software/bash/manual/html_node/Bash-Variables.html#index-SHELLOPTS
+#
+# Some of those options change how the recorder's own commands run, which
+# are written for Bash's defaults. Under `errexit` the failing subshell of
+# a probe below ends this shell before the script has run, and the
+# recording ends with no EXIT event. In POSIX mode a failed redirection of
+# `:` (the probe for a free descriptor) ends it too, and Bash refuses to
+# define the recorder's `trap` function. `keyword` takes the assignments
+# off `local` and `declare`. `nounset`, `pipefail`, `noglob`, `noclobber`
+# and `allexport` change what the probes measure and what the recorder's
+# commands do, and `xtrace` and `verbose` print the recorder's commands as
+# if they were the script's. So these options (`_ct_startup_opts`) are
+# turned off here, before any other command of the recorder, and those of
+# them the script has are turned on again just before it is sourced
+# (`_ct_restore_script_options`), so that it starts with all of its
+# options, as when run directly. From then on the recorder's handlers run
+# under them, as they do under the same options set by the script itself.
+# `errtrace` and `functrace` are not among them: the recorder turns both
+# on for its traps below, and keeps the script's `errtrace` apart (see
+# "The script's own `errtrace`").
+#
+# Leaving POSIX mode unsets POSIXLY_CORRECT, which Bash sets to `y` with
+# the mode (or which, exported, turned the mode on), and going back into
+# it sets it to `y`. So its value, and whether it is exported, are kept
+# as well, and put back with the mode.
+# See: https://www.gnu.org/software/bash/manual/html_node/Bash-POSIX-Mode.html
+#
+# The shell Bash 4 re-enters the recorder in (see "Give the script its own
+# `$0`") starts with these options off, and is handed what this one kept
+# for the script instead.
+#
+# Under `allexport`, the assignments made here before it is turned off
+# were exported. They are the recorder's, not part of the script's
+# environment, and lose the export attribute again (as do those handed to
+# the re-entered shell).
+if [[ -z "${_ct_reentered_with_argv0:-}" ]]; then
+    _ct_script_shellopts=$SHELLOPTS
+    _ct_script_posixly_correct=${POSIXLY_CORRECT-}
+    _ct_script_posixly_correct_exported=0
+    if [[ ":$_ct_script_shellopts:" == *:posix:* ]]; then
+        _ct_decl=$(declare -p POSIXLY_CORRECT 2>/dev/null) || _ct_decl=""
+        _ct_decl=${_ct_decl#declare -}
+        case ${_ct_decl%% *} in
+            *x*) _ct_script_posixly_correct_exported=1 ;;
+        esac
+    fi
 fi
+# `xtrace` and `verbose` first, so that the rest is not printed.
+_ct_startup_opts=(xtrace verbose allexport errexit keyword noclobber noglob nounset pipefail posix)
+for _ct_opt in "${_ct_startup_opts[@]}"; do
+    set +o "$_ct_opt"
+done
+export -n _ct_script_shellopts _ct_script_posixly_correct _ct_script_posixly_correct_exported \
+    _ct_startup_opts _ct_decl _ct_opt
+unset _ct_decl _ct_opt
 
-set -o functrace    # DEBUG trap inherited by functions
-set -o errtrace     # the recorder's ERR trap inherited by functions
-shopt -s extdebug   # Required for DEBUG trap in functions + RETURN trap
+# Turn on again the options of `_ct_startup_opts` that the script started
+# with, and put POSIXLY_CORRECT back as it was, exported or not (see "The
+# script's shell options"). Called just before the script is sourced. The
+# options are turned on together, by one `set` command, so that as few of
+# the recorder's own commands as possible run under them. Turning on POSIX
+# mode with `allexport` on exports POSIXLY_CORRECT, so the export attribute
+# is set either way.
+_ct_restore_script_options() {
+    local _ct_opt _ct_args=()
+    for _ct_opt in "${_ct_startup_opts[@]}"; do
+        case ":$_ct_script_shellopts:" in
+            *":$_ct_opt:"*) _ct_args+=(-o "$_ct_opt") ;;
+        esac
+    done
+    (( ${#_ct_args[@]} > 0 )) || return 0
+    set "${_ct_args[@]}"
+    case ":$_ct_script_shellopts:" in
+        *:posix:*)
+            POSIXLY_CORRECT=$_ct_script_posixly_correct
+            # Compared, not evaluated: in the re-entered shell the value
+            # comes from the environment.
+            if [[ $_ct_script_posixly_correct_exported == 1 ]]; then
+                export POSIXLY_CORRECT
+            else
+                export -n POSIXLY_CORRECT
+            fi
+            ;;
+    esac
+    return 0
+}
 
 # The path of this file, by which the traps tell the recorder's own commands
 # from the script's. `$0` cannot serve: it is set to the script's path below.
@@ -63,15 +139,27 @@ fi
 # such variable, and the only way to choose `$0` there is the name argument
 # of `bash -c <string> <name>`, so the recorder re-enters itself once, as a
 # file sourced by `bash -c` with the script's path as that name, before it
-# does anything else (FD 3 is inherited unchanged). The script sees the
-# same stack depth either way: the recorder's bottom frame is then `source`
-# instead of `main`, and the traps count frames, not names. The marker
+# does anything else but put the script's options aside (FD 3 is inherited
+# unchanged). The script sees the same stack depth either way: the
+# recorder's bottom frame is then `source` instead of `main`, and the
+# traps count frames, not names. The marker
 # variable is a shell variable, not exported, and exists before the
 # variable baseline is taken, so it is never recorded as the script's.
 # `BASH_EXECUTION_STRING`, which only a `-c` shell has, is removed, as a
 # direct run has none.
 # See: https://www.gnu.org/software/bash/manual/html_node/Bash-Variables.html#index-BASH_005fARGV0
 # See: https://www.gnu.org/software/bash/manual/html_node/Invoking-Bash.html (-c)
+#
+# The options the script starts with, and POSIXLY_CORRECT, are those this
+# shell kept as it started (see "The script's shell options"). They are
+# handed to the new shell in its environment rather than through the
+# options it starts with: with SHELLOPTS exported, those would be the
+# options this shell has as it re-enters, and from a POSIXLY_CORRECT this
+# shell exported (`allexport` and `posix`) the new shell would take POSIX
+# mode alone. So the new shell starts with the options of
+# `_ct_startup_opts` off, as this one has them now, and nothing before the
+# re-entry turns an option on (the recorder's `functrace`, `errtrace` and
+# `extdebug` come after it).
 #
 # `_ct_reentry_command` is the text of that shell's `source` command, as
 # BASH_COMMAND gives it: the DEBUG trap recognises it as the recorder's own
@@ -80,11 +168,28 @@ fi
 _ct_reentry_command='source "$1" "$0" "${@:2}"'
 if (( BASH_VERSINFO[0] < 5 )); then
     if [[ -z "${_ct_reentered_with_argv0:-}" ]]; then
-        exec "$BASH" -c "_ct_reentered_with_argv0=1; _ct_reentered_errtrace=$_ct_script_errtrace; $_ct_reentry_command" \
+        export _ct_script_shellopts _ct_script_posixly_correct _ct_script_posixly_correct_exported
+        exec "$BASH" -c "_ct_reentered_with_argv0=1; $_ct_reentry_command" \
             "$_ct_target_script" "$_ct_recorder_file" "$@"
     fi
     unset BASH_EXECUTION_STRING
 fi
+
+# Whether the script has `errtrace` (`set -E`) of its own as it starts (an
+# exported SHELLOPTS can turn it on, as for a direct run): taken from the
+# options it starts with, before the recorder turns `errtrace` on for its
+# own ERR trap below. The script's ERR action runs only where it does
+# without the recorder (see "The script's own `errtrace`"). The shell Bash
+# 4 re-enters the recorder in is handed the options the first one started
+# with (see above).
+case ":$_ct_script_shellopts:" in
+    *:errtrace:*) _ct_script_errtrace=1 ;;
+    *) _ct_script_errtrace=0 ;;
+esac
+
+set -o functrace    # DEBUG trap inherited by functions
+set -o errtrace     # the recorder's ERR trap inherited by functions
+shopt -s extdebug   # Required for DEBUG trap in functions + RETURN trap
 
 # Whether Bash keeps the status of each element of a pipeline when a DEBUG
 # trap runs between them. Bash 4.3.0 and 4.3.1 do not: Bash runs the DEBUG
@@ -2184,6 +2289,13 @@ _ct_vars_ready && _ct_scan_declarations baseline
 # BASH_REMATCH is Bash's, set by the script's own `[[ =~ ]]`, never a
 # variable of the script to record.
 _ct_baseline_vars["BASH_REMATCH"]=1
+# POSIXLY_CORRECT, when the script starts in POSIX mode, exists before the
+# script runs, as in a direct run; the recorder unset it for its own
+# startup and puts it back just before the script (see "The script's shell
+# options").
+case ":$_ct_script_shellopts:" in
+    *:posix:*) _ct_baseline_vars["POSIXLY_CORRECT"]=1 ;;
+esac
 
 # Remove one pair of quotes around $1, double or single, if it has them:
 # sets `_ct_sv`.
@@ -4748,6 +4860,9 @@ set -- "$@"
 # the DEBUG trap compares BASH_COMMAND against it to recognise trap actions.
 # shellcheck disable=SC2016 # the unexpanded command text is the point
 _ct_load_command='source "$_ct_target_script"'
+# The script starts with all of its options (see "The script's shell
+# options").
+_ct_restore_script_options
 source "$_ct_target_script"
 _ct_exit_code=$?
 

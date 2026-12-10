@@ -1300,11 +1300,10 @@ fn test_bash_script_err_action_runs_only_where_bash_runs_it() {
 /// not be taken for the script's. Both runs get the same environment. On
 /// Bash 5 there is no re-entry; the old-Bash suites run this test too.
 ///
-/// Ignored for now: with SHELLOPTS exported the recorder itself exits with
-/// status 1 in its startup probes, before the script runs, on every Bash
-/// the suite uses (a defect older than this test, tracked as a follow-up).
+/// The launcher's own `set -euo pipefail` used to reach the recorder
+/// through the exported SHELLOPTS, and `errexit` ended the recorder in its
+/// startup probes, before the script ran, on every Bash the suite uses.
 #[test]
-#[ignore = "with SHELLOPTS exported the recorder exits 1 in its startup probes, before the script runs; tracked as follow-up task iss-31-shellopts-exported"]
 fn test_bash_script_err_action_scope_with_exported_shellopts() {
     let shell = &common::BASH;
     let fixture = shell.fixture("err_action_scope");
@@ -1331,6 +1330,149 @@ fn test_bash_script_err_action_scope_with_exported_shellopts() {
         String::from_utf8_lossy(&native.stdout),
         "with SHELLOPTS exported, the recorded script must print what it prints without the recorder; stderr={stderr}"
     );
+}
+
+/// The minimal reproduction of the exported SHELLOPTS issue: a script that
+/// only echoes, recorded with SHELLOPTS exported, holding Bash's default
+/// options so that the export is the only difference from an ordinary run.
+/// The launcher's own `errexit` reached the recorder through it and ended
+/// it in its startup probes: no output, status 1, and a stream without its
+/// EXIT event. The script must print what it prints without the recorder,
+/// and the recording be complete.
+#[test]
+fn test_bash_records_with_shellopts_exported() {
+    let shell = &common::BASH;
+    let env = [("SHELLOPTS", "braceexpand:hashall:interactive-comments")];
+    let (_out, output) = common::record_like_native_with_env(shell, "echo_only", &env);
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "hi\n",
+        "stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.status.code(), Some(0));
+}
+
+/// The options the recorder turns off for its own startup, but `keyword`,
+/// exported in SHELLOPTS. `errexit` ended the recorder in its startup
+/// probes and POSIX mode in its probe for a free descriptor, `noclobber`
+/// kept the launcher from redirecting onto its event file, and `nounset`
+/// broke the shell Bash 4.0 re-enters the recorder in for a script without
+/// arguments. The script must start with every one of them on and with
+/// POSIXLY_CORRECT as POSIX mode sets it (exported, as `allexport` comes
+/// first), and end at its failing pipeline (`pipefail` and `errexit`) with
+/// status 1, as it does without the recorder; and the recording must be
+/// complete. The POSIXLY_CORRECT that the launcher's Bash exported as it
+/// started, passed on, made the recorder's Bash ignore SHELLOPTS and start
+/// with POSIX mode alone. (`keyword` takes the assignments off the
+/// recorder's own `local`s, so that a script under it, exported or set by
+/// the script itself, is not recorded completely.)
+#[test]
+fn test_bash_script_starts_with_its_exported_options() {
+    let shell = &common::BASH;
+    let env = [(
+        "SHELLOPTS",
+        "allexport:braceexpand:errexit:hashall:interactive-comments:noclobber:noglob:nounset:pipefail:posix:verbose:xtrace",
+    )];
+    let (_out, output) = common::record_like_native_with_env(shell, "exported_options", &env);
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "allexport on\nerrexit on\nkeyword off\nnoclobber on\nnoglob on\nnounset on\n\
+         pipefail on\nposix on\nverbose on\nxtrace on\nPOSIXLY_CORRECT=y, exported\n",
+        "the options must be on in both runs"
+    );
+    assert_eq!(output.status.code(), Some(1));
+}
+
+/// An exported SHELLOPTS that lists `posix` before `allexport`, an order
+/// Bash does not write but a caller may: Bash then sets POSIXLY_CORRECT
+/// before it exports what is assigned, and the programs the script starts
+/// do not get it. The launcher passes SHELLOPTS on in Bash's order, which
+/// would export it, unless it keeps `posix` first.
+#[test]
+fn test_bash_script_gets_posixly_correct_unexported_with_posix_listed_first() {
+    let shell = &common::BASH;
+    let env = [(
+        "SHELLOPTS",
+        "posix:allexport:braceexpand:hashall:interactive-comments",
+    )];
+    let (_out, output) = common::record_like_native_with_env(shell, "exported_options", &env);
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "allexport on\nerrexit off\nkeyword off\nnoclobber off\nnoglob off\nnounset off\n\
+         pipefail off\nposix on\nverbose off\nxtrace off\nPOSIXLY_CORRECT=y, not exported\n\
+         ran on after the failing pipeline\n",
+        "the options must be on in both runs"
+    );
+    assert_eq!(output.status.code(), Some(0));
+}
+
+/// POSIXLY_CORRECT exported by the caller with SHELLOPTS: Bash then starts
+/// in POSIX mode and ignores the other options SHELLOPTS lists, without the
+/// recorder and under it alike. Bash 5.3 keeps the value it is given;
+/// Bash 4.0 to 4.3 set it to `y` again as they read the `posix` that
+/// SHELLOPTS then lists. The recorder, whose startup POSIX mode ended,
+/// must take that mode for the script's and give it back to the script,
+/// with POSIXLY_CORRECT as Bash left it, before the script starts.
+#[test]
+fn test_bash_script_gets_posix_mode_from_an_exported_posixly_correct() {
+    let shell = &common::BASH;
+    let env = [
+        ("POSIXLY_CORRECT", "1"),
+        (
+            "SHELLOPTS",
+            "braceexpand:errexit:hashall:interactive-comments:nounset:pipefail",
+        ),
+    ];
+    let (_out, output) = common::record_like_native_with_env(shell, "exported_options", &env);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let options = "allexport off\nerrexit off\nkeyword off\nnoclobber off\nnoglob off\n\
+                   nounset off\npipefail off\nposix on\nverbose off\nxtrace off\n";
+    let end = "ran on after the failing pipeline\n";
+    assert!(
+        [
+            format!("{options}POSIXLY_CORRECT=1, exported\n{end}"),
+            format!("{options}POSIXLY_CORRECT=y, exported\n{end}"),
+        ]
+        .contains(&stdout.to_string()),
+        "POSIX mode alone, in both runs: {stdout}"
+    );
+    assert_eq!(output.status.code(), Some(0));
+}
+
+/// With CODETRACER_BASH_RECORDER_DISABLED the launcher runs the script
+/// directly, and with SHELLOPTS exported the script must get the caller's
+/// options, not the launcher's own `errexit`, `nounset` and `pipefail`
+/// (with those it ended at its failing pipeline, with status 1).
+#[test]
+fn test_bash_disabled_launcher_gives_the_script_the_callers_shellopts() {
+    let shell = &common::BASH;
+    let shellopts = ("SHELLOPTS", "braceexpand:hashall:interactive-comments");
+    let native = common::native_output_with_env(shell, "exported_options", &[shellopts]);
+    let (out, output) = common::run_launcher_with_env(
+        shell,
+        &shell.fixture("exported_options"),
+        &[shellopts, ("CODETRACER_BASH_RECORDER_DISABLED", "1")],
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        stdout,
+        String::from_utf8_lossy(&native.stdout),
+        "the script must run with the caller's options; stderr={stderr}"
+    );
+    assert!(
+        stdout.contains("errexit off\n")
+            && stdout.contains("nounset off\n")
+            && stdout.contains("pipefail off\n")
+            && stdout.ends_with("ran on after the failing pipeline\n"),
+        "the launcher's own options must not reach the script: {stdout}"
+    );
+    assert_eq!(output.status.code(), Some(0), "stderr={stderr}");
+    let left: Vec<_> = std::fs::read_dir(out.path())
+        .expect("failed to read the output dir")
+        .collect();
+    assert!(left.is_empty(), "nothing is recorded: {left:?}");
 }
 
 /// The script's `errtrace` as `set -E` after an assignment, `command -p`
