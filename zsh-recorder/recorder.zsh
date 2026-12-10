@@ -291,6 +291,28 @@ _ct_mentions_exit() {
     [[ "$_ct_text" =~ $_ct_exit_re ]]
 }
 
+# Whether the command $1, as ZSH_DEBUG_CMD holds it, is an output command
+# (`echo`, `printf` or `print`) that writes to standard output as far as its
+# text shows: no `|`, `;` or `&` in it (ZSH_DEBUG_CMD is a whole pipeline or
+# list, see `_ct_exit_re`), and none of the redirections that send its output
+# elsewhere (`>>`, `>&`, `>/`, ` >`, `1>`, `2>`). Options that do (`print -u`,
+# `print -s`, `print -z`, `print -v`, `printf -v`) are not looked at. Returns
+# 0 when it is.
+#
+# The step's WRITE event is that text, unexpanded (the DEBUG action). The
+# recorder never runs the command to see what it prints, because running it
+# again does twice whatever else it does (a function named `echo` or `print`,
+# `print -u` to a descriptor the script opened), and expands its words again,
+# in a subshell, where `$ZSH_SUBSHELL` and `$sysparams[pid]` are not what the
+# script printed. A pattern test starts no process.
+# See: https://zsh.sourceforge.io/Doc/Release/Shell-Builtin-Commands.html (print)
+_ct_prints_to_stdout() {
+    [[ "$1" == echo\ * || "$1" == printf\ * || "$1" == print\ * ]] || return 1
+    [[ "$1" != *'|'* && "$1" != *';'* && "$1" != *'&'* && "$1" != *'>>'* &&
+       "$1" != *'>&'* && "$1" != *'>/'* && "$1" != *' >'* && "$1" != *'1>'* &&
+       "$1" != *'2>'* ]]
+}
+
 # The subshell level the frame arrays belong to, and how many of their
 # entries it inherited from its parent. Updated by the first DEBUG trap of a
 # subshell. `_ct_subshell_closed` is set once a subshell that exits has
@@ -2784,14 +2806,11 @@ _ct_debug_action='
             printf '\''STEP file=%s line=%d\n'\'' "$_ct_file_q" "$_ct_line" >&$_ct_events_fd
             (( _ct_depth == 1 )) && _ct_last_top_line=$_ct_line
 
-            # Capture real expanded output for pure stdout echo/printf/print commands
-            if [[ "$_ct_cmd" == echo\ * ]] || [[ "$_ct_cmd" == printf\ * ]] || [[ "$_ct_cmd" == print\ * ]]; then
-                if [[ "$_ct_cmd" != *'\''|'\''* && "$_ct_cmd" != *'\'';'\''* && "$_ct_cmd" != *'\''&'\''* && "$_ct_cmd" != *'\''$('\''* && "$_ct_cmd" != *'\''`'\''* && "$_ct_cmd" != *'\''>>'\''* && "$_ct_cmd" != *'\''>&'\''* && "$_ct_cmd" != *'\''>/'\''* && "$_ct_cmd" != *'\'' >'\''* && "$_ct_cmd" != *'\''1>'\''* && "$_ct_cmd" != *'\''2>'\''* ]]; then
-                    local _ct_rendered=""
-                    _ct_rendered=$(builtin trap - DEBUG ZERR EXIT; _ct_in_trap=1; eval "$_ct_cmd" 2>/dev/null) || _ct_rendered="$_ct_cmd"
-                    _ct_inline_quote "$_ct_rendered"
-                    printf '\''WRITE content=%s\n'\'' "$_ct_qv" >&$_ct_events_fd
-                fi
+            # An output command: its WRITE event is its text, which is
+            # never run to see what it prints (see _ct_prints_to_stdout).
+            if _ct_prints_to_stdout "$_ct_cmd"; then
+                _ct_inline_quote "$_ct_cmd"
+                printf '\''WRITE content=%s\n'\'' "$_ct_qv" >&$_ct_events_fd
             fi
 
             # Capture variables at this step

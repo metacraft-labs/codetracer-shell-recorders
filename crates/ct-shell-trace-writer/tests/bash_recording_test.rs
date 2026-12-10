@@ -1942,13 +1942,10 @@ fn test_bash_pipeline_status_loss_is_warned_about() {
         "events: {:#?}",
         forced.events
     );
-    assert!(
-        forced
-            .events
-            .iter()
-            .any(|e| e.starts_with("WRITE ") && e.contains("override=unset")),
-        "the variable must not reach the script: {:#?}",
-        forced.events
+    assert_eq!(
+        forced.stdout, "override=unset\n",
+        "the variable must not reach the script; stderr={}",
+        forced.stderr
     );
 
     for (what, run) in [
@@ -2277,7 +2274,7 @@ fn test_bash_variable_capture_edges_are_recorded() {
     let has = |event: &str| run.events.iter().any(|e| e == event);
     for event in [
         // The last command ran: the script was not ended by `set -e`.
-        "WRITE content=done",
+        "WRITE content=\"echo \\\"done\\\"\"",
         "VAR name=brace1 value= type=s",
         "VAR name=brace2 value= type=s",
         "VAR name=brace3 value= type=s",
@@ -2292,12 +2289,14 @@ fn test_bash_variable_capture_edges_are_recorded() {
     }
 }
 
-/// Pure stdout `echo`/`printf` commands emit `WRITE` *after* the `STEP` of the
-/// printing line with the expanded output text (not the raw command string),
-/// while piped or redirected output commands do not emit spurious stdout
-/// `WRITE` events.
+/// An `echo`/`printf` command that prints to standard output emits its
+/// `WRITE` *after* the `STEP` of the printing line, with the command's text
+/// as `BASH_COMMAND` holds it (`echo "hello $x"`, unexpanded): the recorder
+/// never runs the command again to capture what it prints (see
+/// `test_bash_output_command_runs_once`). An output command whose output
+/// the text shows going elsewhere (`>/dev/null`, `>&2`) emits no `WRITE`.
 #[test]
-fn test_bash_write_event_is_expanded_and_emitted_after_step() {
+fn test_bash_write_event_is_the_command_text_after_its_step() {
     let dir = tempfile::TempDir::new().unwrap();
     let script = dir.path().join("write_order.sh");
     std::fs::write(
@@ -2317,8 +2316,13 @@ fn test_bash_write_event_is_expanded_and_emitted_after_step() {
     let write_idx = run
         .events
         .iter()
-        .position(|e| e == "WRITE content=\"hello 42\"")
-        .unwrap_or_else(|| panic!("no expanded WRITE for line 2:\n{}", run.events.join("\n")));
+        .position(|e| e == r#"WRITE content="echo \"hello $x\"""#)
+        .unwrap_or_else(|| {
+            panic!(
+                "no WRITE with the command's text for line 2:\n{}",
+                run.events.join("\n")
+            )
+        });
     assert_eq!(
         write_idx,
         step_idx + 1,
@@ -2336,6 +2340,57 @@ fn test_bash_write_event_is_expanded_and_emitted_after_step() {
         "piped/redirected echo must not emit WRITE:\n{}",
         run.events.join("\n")
     );
+}
+
+/// A command whose text starts like an output command but runs the
+/// script's own code runs once, as without the recorder: a helper named
+/// `print` (Bash has no such builtin) or `echo` writes its arguments to a
+/// copy of standard output, one line per call. The recorder takes the WRITE
+/// event of such a command from its text and runs nothing of the script's
+/// itself. Running the command again in the DEBUG trap, to capture what it
+/// prints, ran the helper at the call and once more where the function is
+/// entered, and the copy of standard output showed each line three times.
+#[test]
+fn test_bash_output_command_runs_once() {
+    let shell = &common::BASH;
+    assert_eq!(
+        common::native_stdout(shell, "output_command_runs_once"),
+        "one\ntwo\n",
+        "without the recorder, each call prints one line"
+    );
+    common::record_like_native(shell, "output_command_runs_once");
+}
+
+/// A failing pipeline whose last command is an `echo`, under
+/// `set -eo pipefail`, ends the script with status 1 after `piped`, as
+/// without the recorder. Bash runs the DEBUG trap of the `echo` in the
+/// shell that runs the pipeline, before it forks the `echo`, and before
+/// Bash 5.1 a child process started there takes the place of `false` in
+/// the pipeline's statuses (see `_ct_vars_file` in the recorder):
+/// the script then runs on to `not reached` and exits with status 0. So
+/// this holds only while that trap starts no process, which the old-Bash
+/// legs (`just test-bash-4-0`, `-4-2` and `-4-3`) check on such releases.
+#[test]
+fn test_bash_errexit_stops_at_a_failing_pipeline_that_ends_in_echo() {
+    let shell = &common::BASH;
+    let stem = "exit_status_errexit_echo_last";
+    let native = common::native_output(shell, stem);
+    assert_eq!(
+        (
+            native.status.code(),
+            String::from_utf8_lossy(&native.stdout).into_owned()
+        ),
+        (Some(1), "piped\n".to_string()),
+        "{stem}: without the recorder, `set -e` ends the script at the pipeline; stderr={}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+    let run = common::assert_recorder_exit(shell, stem, 1);
+    assert_eq!(
+        run.stdout, "piped\n",
+        "{stem}: the recorded script must stop where it stops without the recorder; stderr={}",
+        run.stderr
+    );
+    common::assert_last_step_line(shell, stem, &run, 9);
 }
 
 /// The recorder runs between any two commands of the script, and Bash keeps

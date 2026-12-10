@@ -87,6 +87,9 @@ pub struct RecorderRun {
     pub events_file: PathBuf,
     pub events: Vec<String>,
     pub status: Option<i32>,
+    /// What the script printed: the recorder leaves standard output to the
+    /// script, so this is the script's own output.
+    pub stdout: String,
     pub stderr: String,
 }
 
@@ -145,6 +148,7 @@ pub fn run_recorder_with_env(shell: &Shell, script: &Path, env: &[(&str, &str)])
         events_file,
         events,
         status: output.status.code(),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
         stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
     }
 }

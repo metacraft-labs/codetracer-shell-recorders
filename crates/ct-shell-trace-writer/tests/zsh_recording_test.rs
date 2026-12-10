@@ -2181,12 +2181,14 @@ fn test_zsh_non_ascii_names_are_recorded() {
     }
 }
 
-/// Pure stdout `echo`/`printf`/`print` commands emit `WRITE` *after* the
-/// `STEP` of the printing line with the expanded output text (not the raw
-/// command string), while piped or redirected output commands do not emit
-/// spurious stdout `WRITE` events.
+/// An `echo`/`printf`/`print` command that prints to standard output emits
+/// its `WRITE` *after* the `STEP` of the printing line, with the command's
+/// text as `ZSH_DEBUG_CMD` holds it (`print "hello $x"`, unexpanded): the
+/// recorder never runs the command again to capture what it prints (see
+/// `test_zsh_output_command_runs_once`). An output command whose output the
+/// text shows going elsewhere (`| cat >/dev/null`, `>&2`) emits no `WRITE`.
 #[test]
-fn test_zsh_write_event_is_expanded_and_emitted_after_step() {
+fn test_zsh_write_event_is_the_command_text_after_its_step() {
     require_zsh!();
     let dir = tempfile::TempDir::new().unwrap();
     let script = dir.path().join("write_order.zsh");
@@ -2207,8 +2209,13 @@ fn test_zsh_write_event_is_expanded_and_emitted_after_step() {
     let write_idx = run
         .events
         .iter()
-        .position(|e| e == "WRITE content=\"hello 42\"")
-        .unwrap_or_else(|| panic!("no expanded WRITE for line 2:\n{}", run.events.join("\n")));
+        .position(|e| e == r#"WRITE content="print \"hello $x\"""#)
+        .unwrap_or_else(|| {
+            panic!(
+                "no WRITE with the command's text for line 2:\n{}",
+                run.events.join("\n")
+            )
+        });
     assert_eq!(
         write_idx,
         step_idx + 1,
@@ -2226,4 +2233,23 @@ fn test_zsh_write_event_is_expanded_and_emitted_after_step() {
         "piped/redirected echo must not emit WRITE:\n{}",
         run.events.join("\n")
     );
+}
+
+/// A command whose text starts like an output command but does more than
+/// print to its own standard output runs once, as without the recorder:
+/// `print -u` to a copy of standard output the script opened, and a helper
+/// named `echo` that writes to that copy, print one line each. The recorder
+/// takes the WRITE event of such a command from its text and runs nothing
+/// of the script's itself. Running the command again in the DEBUG trap, to
+/// capture what it prints, printed each line twice.
+#[test]
+fn test_zsh_output_command_runs_once() {
+    require_zsh!();
+    let shell = &common::ZSH;
+    assert_eq!(
+        common::native_stdout(shell, "output_command_runs_once"),
+        "one\ntwo\n",
+        "without the recorder, each command prints one line"
+    );
+    common::record_like_native(shell, "output_command_runs_once");
 }
