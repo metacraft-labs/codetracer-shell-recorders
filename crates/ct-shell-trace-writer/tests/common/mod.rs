@@ -148,7 +148,7 @@ pub fn run_recorder_with_env(shell: &Shell, script: &Path, env: &[(&str, &str)])
     .collect();
     let events = wire_lines
         .iter()
-        .map(|line| split_producer(line).0.to_string())
+        .map(|line| split_producer(line).0)
         .collect();
     RecorderRun {
         dir,
@@ -170,42 +170,40 @@ pub struct LineProducer {
     pub parent: Option<u64>,
 }
 
-/// Split `line` into the event and its producer fields, or return it whole
-/// with `None` when it does not end with them. Only a suffix of plain
-/// ` key=<digits>` pairs is taken, so a quoted value is never cut into.
-pub fn split_producer(line: &str) -> (&str, Option<LineProducer>) {
-    let mut rest = line;
-    let mut fields: Vec<(&str, u64)> = Vec::new();
-    while fields.len() < 3 {
-        let Some(space) = rest.rfind(' ') else { break };
-        let Some((key, value)) = rest[space + 1..].split_once('=') else {
-            break;
+/// Split `line` into the event without its producer fields and those
+/// fields, which the recorders write right after the type
+/// (`TYPE p=<pid> seq=<n>[ pp=<pid>] ...`); return it whole with `None`
+/// when they are not there.
+pub fn split_producer(line: &str) -> (String, Option<LineProducer>) {
+    let parsed = line.split_once(' ').and_then(|(kind, rest)| {
+        let (pid, rest) = take_number_field(rest, "p")?;
+        let (seq, rest) = take_number_field(rest, "seq")?;
+        let (parent, rest) = match take_number_field(rest, "pp") {
+            Some((parent, rest)) => (Some(parent), rest),
+            None => (None, rest),
         };
-        let Ok(number) = value.parse::<u64>() else {
-            break;
+        let event = if rest.is_empty() {
+            kind.to_string()
+        } else {
+            format!("{kind} {rest}")
         };
-        if !matches!(key, "p" | "seq" | "pp") || !value.bytes().all(|b| b.is_ascii_digit()) {
-            break;
-        }
-        fields.push((key, number));
-        rest = &rest[..space];
+        Some((event, LineProducer { pid, seq, parent }))
+    });
+    match parsed {
+        Some((event, producer)) => (event, Some(producer)),
+        None => (line.to_string(), None),
     }
-    fields.reverse();
-    let keys: Vec<&str> = fields.iter().map(|(k, _)| *k).collect();
-    let producer = match keys.as_slice() {
-        ["p", "seq"] => LineProducer {
-            pid: fields[0].1,
-            seq: fields[1].1,
-            parent: None,
-        },
-        ["p", "seq", "pp"] => LineProducer {
-            pid: fields[0].1,
-            seq: fields[1].1,
-            parent: Some(fields[2].1),
-        },
-        _ => return (line, None),
-    };
-    (rest, Some(producer))
+}
+
+/// The `<digits>` of a leading `key=<digits>` field of `rest`, and what
+/// follows it after its space.
+fn take_number_field<'a>(rest: &'a str, key: &str) -> Option<(u64, &'a str)> {
+    let value = rest.strip_prefix(key)?.strip_prefix('=')?;
+    let (digits, after) = value.split_once(' ').unwrap_or((value, ""));
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some((digits.parse().ok()?, after))
 }
 
 /// Assert the recorder's event stream for `script` ends with exactly one
@@ -2306,6 +2304,17 @@ pub fn check_every_line_names_its_producer(shell: &Shell) {
     let mut next_seq: HashMap<u64, u64> = HashMap::new();
     let mut wrong = Vec::new();
     for (n, line) in run.wire_lines.iter().enumerate() {
+        // The producer fields come right after the type, so that a line
+        // cut short by another shell's write still names its own producer.
+        let mut tokens = line.split(' ').skip(1);
+        let (second, third) = (tokens.next(), tokens.next());
+        if !(second.is_some_and(|t| t.starts_with("p="))
+            && third.is_some_and(|t| t.starts_with("seq=")))
+        {
+            wrong.push(format!(
+                "line {n}: p= and seq= are not the keys right after the type: {line:?}"
+            ));
+        }
         let Some(p) = split_producer(line).1 else {
             wrong.push(format!("line {n} names no producer: {line:?}"));
             continue;

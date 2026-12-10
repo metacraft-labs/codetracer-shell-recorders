@@ -370,12 +370,17 @@ _ct_wire_pid=$BASHPID
 _ct_wire_seq=0
 
 # Write one event line: the `printf` format $1, without its newline, with
-# the arguments after it, followed by the producer fields. One `printf`, so
-# the line is one write and lines of concurrent shells do not mix. Returns
-# the status of the write.
+# the arguments after it, and the producer fields right after the event
+# type (the format's first word), so that a line another shell's write cut
+# into still names its own producer at its start. One `printf`, so the line
+# is one write and lines of concurrent shells do not mix. Returns the
+# status of the write.
 _ct_send() {
-    local _ct_format=$1 _ct_parent=""
+    local _ct_format=$1 _ct_parent="" _ct_rest=""
     shift
+    if [[ $_ct_format == *' '* ]]; then
+        _ct_rest=" ${_ct_format#* }"
+    fi
     if (( _ct_wire_pid != BASHPID )); then
         _ct_parent=" pp=$_ct_wire_pid"
         _ct_wire_pid=$BASHPID
@@ -385,7 +390,7 @@ _ct_send() {
     # `${1+"$@"}`: an empty "$@" is an unbound variable under `set -u`
     # before Bash 4.4, and the script's options are in effect here.
     # shellcheck disable=SC2059 # the format is the caller's, the values are arguments
-    printf "$_ct_format p=%d seq=%d%s\n" ${1+"$@"} "$_ct_wire_pid" "$_ct_wire_seq" "$_ct_parent" >&"$_ct_events_fd"
+    printf "%s p=%d seq=%d%s$_ct_rest\n" "${_ct_format%% *}" "$_ct_wire_pid" "$_ct_wire_seq" "$_ct_parent" ${1+"$@"} >&"$_ct_events_fd"
 }
 
 

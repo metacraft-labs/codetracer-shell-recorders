@@ -21,8 +21,10 @@
 // (a background job, a `$(...)`, a pipeline element) writes to the same
 // descriptor as the shell that started it, so without these the lines of
 // two concurrent shells cannot be told apart. The first line of a subshell
-// adds `pp=<pid>`, the producer it was started from. The three keys may
-// stand anywhere among the others; the recorders put them last. A line
+// adds `pp=<pid>`, the producer it was started from. The recorders put
+// them right after the type (`STEP p=4242 seq=7 file=... line=3`), so that
+// a line cut short by another shell's write keeps its own producer; the
+// parser takes them from anywhere among the other keys all the same. A line
 // without them belongs to the shell that wrote `START` (see
 // `trace_bridge::producers`).
 //
@@ -826,7 +828,7 @@ mod tests {
     #[test]
     fn test_parse_record_names_the_producer() {
         assert_eq!(
-            parse_record("STEP file=/a.sh line=3 p=4242 seq=7").unwrap(),
+            parse_record("STEP p=4242 seq=7 file=/a.sh line=3").unwrap(),
             WireRecord {
                 producer: Some(Producer {
                     pid: 4242,
