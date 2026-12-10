@@ -21,8 +21,11 @@
 //   place it runs at: the frame of the shell it was started from, taken
 //   when its first event is delivered;
 // * a new producer starts where the shell it was started from (`pp=`) is,
-//   once that shell could run; its parent is the shell that wrote `START`
-//   when `pp=` is missing or names a shell the writer has not seen.
+//   once that shell could run and has returned from every call it made
+//   after starting it (its first line can be read after such a `CALL`;
+//   `ps=` says which of the parent's lines came before the fork); its
+//   parent is the shell that wrote `START` when `pp=` is missing or names
+//   a shell the writer has not seen.
 //
 // Among the producers that may run, the event that arrived first goes
 // first, so a stream with one producer, or with subshells that their parent
@@ -121,10 +124,14 @@ struct Instance {
     /// How many frames were open below this producer's own: set when its
     /// first event is delivered.
     base: Option<usize>,
-    /// Frames this producer opened and has not closed.
-    open_frames: usize,
-    /// Events held back, each with its arrival number.
-    queue: VecDeque<(u64, WireEvent)>,
+    /// Frames this producer opened and has not closed, outermost first:
+    /// the `seq=` of the `CALL` that opened each.
+    frames: Vec<Option<u64>>,
+    /// `ps=`: the `seq=` of the parent's last line before this producer was
+    /// started, when its first line gave it.
+    fork_seq: Option<u64>,
+    /// Events held back, each with its arrival number and its `seq=`.
+    queue: VecDeque<(u64, Option<u64>, WireEvent)>,
     /// `seq=` of its last line.
     last_seq: Option<u64>,
     thread: ThreadState,
@@ -139,7 +146,8 @@ impl Instance {
             pid,
             parent,
             base: None,
-            open_frames: 0,
+            frames: Vec::new(),
+            fork_seq: None,
             queue: VecDeque::new(),
             last_seq: None,
             thread: ThreadState::NotStarted,
@@ -236,17 +244,18 @@ impl Scheduler {
     /// Take one event of `producer` (`None`: a line that names none, taken
     /// as the first producer's) and return what can be written now.
     pub fn push(&mut self, producer: Option<Producer>, event: WireEvent) -> Vec<Delivery> {
+        let seq = producer.map(|p| p.seq);
         let id = self.producer_for(producer);
         let main_exit = id == MAIN && matches!(event, WireEvent::Exit { .. });
         let arrival = self.arrival;
         self.arrival += 1;
         if self.waiting.is_empty() && !main_exit && self.can_run(id) {
-            self.deliver(id, event);
+            self.deliver(id, seq, event);
         } else {
             if self.instances[id].queue.is_empty() {
                 self.waiting.push(id);
             }
-            self.instances[id].queue.push_back((arrival, event));
+            self.instances[id].queue.push_back((arrival, seq, event));
             self.held += 1;
             // The script is exiting: nothing more comes before its EXIT,
             // so everything held back is written now.
@@ -290,18 +299,18 @@ impl Scheduler {
                 return id;
             }
         }
+        let known_parent = p.parent.and_then(|pp| self.by_pid.get(&pp).copied());
         let parent = if self.instances.is_empty() {
             None
         } else {
-            Some(
-                p.parent
-                    .and_then(|pp| self.by_pid.get(&pp).copied())
-                    .unwrap_or(MAIN),
-            )
+            Some(known_parent.unwrap_or(MAIN))
         };
         let id = self.instances.len();
         let mut inst = Instance::new(Some(p.pid), parent);
         inst.last_seq = Some(p.seq);
+        // `ps=` counts the lines of the shell `pp=` names: of no use when
+        // that shell is not known.
+        inst.fork_seq = known_parent.and(p.fork_seq);
         self.report_seq_gap(p.pid, 1, p.seq);
         self.instances.push(inst);
         self.by_pid.insert(p.pid, id);
@@ -322,23 +331,38 @@ impl Scheduler {
     /// comment).
     fn can_run(&self, id: ProducerId) -> bool {
         let inst = &self.instances[id];
-        if inst.open_frames > 0 {
+        if !inst.frames.is_empty() {
             return self.holders.last() == Some(&id);
         }
         match (inst.base, inst.parent) {
             (Some(base), _) => self.height <= base,
             // Not started yet: it starts where its parent is, once its
-            // parent could run there.
-            (None, Some(parent)) => self.is_at_top(parent),
+            // parent could run there and has left the frames it opened
+            // after starting it.
+            (None, Some(parent)) => self.is_at_top(parent) && self.is_back_at_fork(id, parent),
             (None, None) => true,
         }
+    }
+
+    /// Whether `parent` has no frame open that it opened after it started
+    /// the not yet started `id`: its first line can be read after such a
+    /// `CALL` of its parent's, and must not be written inside that frame.
+    /// Known only when `id`'s first line gave `ps=`.
+    fn is_back_at_fork(&self, id: ProducerId, parent: ProducerId) -> bool {
+        let Some(fork_seq) = self.instances[id].fork_seq else {
+            return true;
+        };
+        self.instances[parent]
+            .frames
+            .last()
+            .is_none_or(|opened| opened.is_none_or(|seq| seq <= fork_seq))
     }
 
     /// Whether `id`'s place is the top of the stack: its frames are the
     /// innermost, or it has none and none is open above its place.
     fn is_at_top(&self, id: ProducerId) -> bool {
         let inst = &self.instances[id];
-        if inst.open_frames > 0 {
+        if !inst.frames.is_empty() {
             self.holders.last() == Some(&id)
         } else {
             inst.base.is_some_and(|base| self.height <= base)
@@ -359,10 +383,10 @@ impl Scheduler {
                     && id == MAIN
                     && matches!(
                         self.instances[id].queue.front(),
-                        Some((_, WireEvent::Exit { .. }))
+                        Some((_, _, WireEvent::Exit { .. }))
                     ))
             })
-            .min_by_key(|&id| self.instances[id].queue.front().map(|(a, _)| *a))
+            .min_by_key(|&id| self.instances[id].queue.front().map(|(a, _, _)| *a))
     }
 
     /// Deliver every held-back event that can be written. With `force`,
@@ -372,8 +396,8 @@ impl Scheduler {
     fn pump(&mut self, force: bool) {
         loop {
             if let Some(id) = self.next_runnable() {
-                let event = self.take_held(id);
-                self.deliver(id, event);
+                let (seq, event) = self.take_held(id);
+                self.deliver(id, seq, event);
                 continue;
             }
             if !force || self.waiting.is_empty() {
@@ -385,7 +409,7 @@ impl Scheduler {
                     // ends that function with the exit status, as `EXIT`
                     // would; any other producer is left inside its frames.
                     let status = match self.instances[top].queue.front() {
-                        Some((_, WireEvent::Exit { code })) if top == MAIN => Some(*code),
+                        Some((_, _, WireEvent::Exit { code })) if top == MAIN => Some(*code),
                         _ => None,
                     };
                     self.close_frames(top, status);
@@ -398,18 +422,19 @@ impl Scheduler {
                         .waiting
                         .iter()
                         .copied()
-                        .min_by_key(|&id| self.instances[id].queue.front().map(|(a, _)| *a))
+                        .min_by_key(|&id| self.instances[id].queue.front().map(|(a, _, _)| *a))
                         .expect("waiting is not empty");
-                    let event = self.take_held(id);
-                    self.deliver(id, event);
+                    let (seq, event) = self.take_held(id);
+                    self.deliver(id, seq, event);
                 }
             }
         }
     }
 
-    /// Remove the oldest event held back of `id`, which is waiting.
-    fn take_held(&mut self, id: ProducerId) -> WireEvent {
-        let (_, event) = self.instances[id]
+    /// Remove the oldest event held back of `id`, which is waiting, with
+    /// its `seq=`.
+    fn take_held(&mut self, id: ProducerId) -> (Option<u64>, WireEvent) {
+        let (_, seq, event) = self.instances[id]
             .queue
             .pop_front()
             .expect("a waiting producer has an event");
@@ -417,7 +442,7 @@ impl Scheduler {
         if self.instances[id].queue.is_empty() {
             self.waiting.retain(|&w| w != id);
         }
-        event
+        (seq, event)
     }
 
     /// More events are held back than the limit allows: write all of them,
@@ -452,13 +477,13 @@ impl Scheduler {
         }
     }
 
-    /// Write one event of `id`, which can run.
-    fn deliver(&mut self, id: ProducerId, event: WireEvent) {
+    /// Write one event of `id`, which can run; `seq` is its `seq=`.
+    fn deliver(&mut self, id: ProducerId, seq: Option<u64>, event: WireEvent) {
         // Take the place to run at: a new producer starts here, and one
         // whose place was closed under it (its parent returned) moves down.
         let height = self.height;
         let inst = &mut self.instances[id];
-        if inst.open_frames == 0 && inst.base.is_none_or(|base| base > height) {
+        if inst.frames.is_empty() && inst.base.is_none_or(|base| base > height) {
             inst.base = Some(height);
         }
         match event {
@@ -490,10 +515,10 @@ impl Scheduler {
         match event {
             WireEvent::Call { .. } => {
                 let inst = &mut self.instances[id];
-                if inst.open_frames == 0 {
+                if inst.frames.is_empty() {
                     self.holders.push(id);
                 }
-                inst.open_frames += 1;
+                inst.frames.push(seq);
                 self.height += 1;
                 self.out.push(Delivery::Event {
                     producer: id,
@@ -501,7 +526,7 @@ impl Scheduler {
                 });
             }
             WireEvent::Return { status } => {
-                if self.instances[id].open_frames == 0 {
+                if self.instances[id].frames.is_empty() {
                     self.out.push(Delivery::StrayReturn {
                         producer: id,
                         status,
@@ -535,9 +560,9 @@ impl Scheduler {
     /// Account for the innermost frame of `id` closing.
     fn pop_frame(&mut self, id: ProducerId) {
         let inst = &mut self.instances[id];
-        inst.open_frames -= 1;
+        inst.frames.pop();
         self.height -= 1;
-        if inst.open_frames == 0 {
+        if inst.frames.is_empty() {
             debug_assert_eq!(self.holders.last(), Some(&id));
             self.holders.pop();
         }
@@ -545,11 +570,11 @@ impl Scheduler {
 
     /// Close every frame of `id`, whose frames are on top.
     fn close_frames(&mut self, id: ProducerId, status: Option<i64>) {
-        if self.instances[id].open_frames == 0 {
+        if self.instances[id].frames.is_empty() {
             return;
         }
         self.switch_to(id);
-        while self.instances[id].open_frames > 0 {
+        while !self.instances[id].frames.is_empty() {
             self.pop_frame(id);
             self.out.push(Delivery::CloseFrame {
                 producer: id,
@@ -588,12 +613,13 @@ impl Scheduler {
 mod tests {
     use super::*;
 
-    /// A producer field set: pid, seq, and `pp=` when given.
+    /// A producer field set: pid, seq, and `pp=` (and `ps=`) when given.
     fn p(pid: u64, seq: u64) -> Option<Producer> {
         Some(Producer {
             pid,
             seq,
             parent: None,
+            fork_seq: None,
         })
     }
 
@@ -602,6 +628,16 @@ mod tests {
             pid,
             seq,
             parent: Some(parent),
+            fork_seq: None,
+        })
+    }
+
+    fn forked(pid: u64, seq: u64, parent: u64, fork_seq: u64) -> Option<Producer> {
+        Some(Producer {
+            pid,
+            seq,
+            parent: Some(parent),
+            fork_seq: Some(fork_seq),
         })
     }
 
@@ -985,6 +1021,83 @@ mod tests {
                 "1: STEP 4",
                 "switch 0",
                 "thread-exit 1",
+                "0: EXIT 0",
+            ]
+        );
+    }
+
+    /// `m() { f & h; }`, where the job's first line is read after `m`'s
+    /// `CALL h`: the job was started in `m`, before `h`, so its call is
+    /// written in `m` once `h` has returned, not inside `h`.
+    #[test]
+    fn a_subshell_read_after_its_parent_opened_a_frame_starts_where_it_was_forked() {
+        let out = run(vec![
+            (p(10, 1), start()),
+            (p(10, 2), call("m")),
+            (p(10, 3), step(1)),
+            (p(10, 4), call("h")),
+            (forked(11, 1, 10, 3), call("f")),
+            (p(11, 2), step(5)),
+            (p(10, 5), step(2)),
+            (p(10, 6), ret(0)),
+            (p(11, 3), ret(0)),
+            (p(10, 7), ret(0)),
+            (p(10, 8), exit(0)),
+        ]);
+        assert_eq!(
+            out,
+            [
+                "0: START",
+                "0: CALL m",
+                "0: STEP 1",
+                "0: CALL h",
+                "0: STEP 2",
+                "0: RETURN 0",
+                "thread-start 1",
+                "switch 1",
+                "1: CALL f",
+                "1: STEP 5",
+                "1: RETURN 0",
+                "switch 0",
+                "0: RETURN 0",
+                "thread-exit 1",
+                "0: EXIT 0",
+            ]
+        );
+    }
+
+    /// A subshell whose parent's line before the fork is still held back
+    /// starts after that line, not before it.
+    #[test]
+    fn a_subshell_starts_after_its_parents_line_before_the_fork() {
+        let out = run(vec![
+            (p(10, 1), start()),
+            (pp(11, 1, 10), call("job")),
+            (p(10, 2), call("m")),
+            (forked(12, 1, 10, 2), call("f")),
+            (p(11, 2), ret(0)),
+            (p(12, 2), ret(0)),
+            (p(10, 3), ret(0)),
+            (p(10, 4), exit(0)),
+        ]);
+        assert_eq!(
+            out,
+            [
+                "0: START",
+                "thread-start 1",
+                "switch 1",
+                "1: CALL job",
+                "1: RETURN 0",
+                "switch 0",
+                "0: CALL m",
+                "thread-start 2",
+                "switch 2",
+                "2: CALL f",
+                "2: RETURN 0",
+                "switch 0",
+                "0: RETURN 0",
+                "thread-exit 1",
+                "thread-exit 2",
                 "0: EXIT 0",
             ]
         );

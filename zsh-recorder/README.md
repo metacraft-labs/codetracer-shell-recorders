@@ -39,7 +39,9 @@ A subshell of the script (a background job, a `$(...)`, a pipeline
 element, a `( ... )`) is recorded too: it writes its events to the same
 stream as the shell that started it. Every event line names the shell
 process that wrote it (`$sysparams[pid]`, as `p=`, with a per-process line number
-`seq=`), and the trace writer records each such process as a thread of the
+`seq=`; a subshell's first line also names the shell it was started from,
+`pp=`, and that shell's last line before the fork, `ps=`), and the trace
+writer records each such process as a thread of the
 trace, with its own frames, written one call after another (the trace
 has one call stack): the script's own shell is thread 0,
 and the others are numbered 1, 2, ... in the order they first write, so

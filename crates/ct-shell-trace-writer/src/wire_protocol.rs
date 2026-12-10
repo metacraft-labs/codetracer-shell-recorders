@@ -21,7 +21,10 @@
 // (a background job, a `$(...)`, a pipeline element) writes to the same
 // descriptor as the shell that started it, so without these the lines of
 // two concurrent shells cannot be told apart. The first line of a subshell
-// adds `pp=<pid>`, the producer it was started from. The recorders put
+// adds `pp=<pid>`, the producer it was started from, and `ps=<n>`, the
+// `seq` of that producer's last line before the subshell was started, so
+// that the writer can start it where it was forked even when its first
+// line is read after a later call of its parent's. The recorders put
 // them right after the type (`STEP p=4242 seq=7 file=... line=3`), so that
 // a line cut short by another shell's write keeps its own producer; the
 // parser takes them from anywhere among the other keys all the same. A line
@@ -268,6 +271,9 @@ pub struct Producer {
     /// `pp=`: on the first line of a subshell, the process id of the
     /// producer it was started from.
     pub parent: Option<u64>,
+    /// `ps=`: with `pp=`, the `seq` of the parent's last line before the
+    /// subshell was started: where in the parent's lines it was forked.
+    pub fork_seq: Option<u64>,
 }
 
 /// One parsed line: the event and, when the line names it, its producer.
@@ -302,6 +308,10 @@ fn parse_producer(kv: &HashMap<String, String>) -> Result<Option<Producer>, Pars
     let pid = optional_u64_field(kv, "p")?;
     let seq = optional_u64_field(kv, "seq")?;
     let parent = optional_u64_field(kv, "pp")?;
+    let fork_seq = optional_u64_field(kv, "ps")?;
+    if fork_seq.is_some() && parent.is_none() {
+        return Err(ParseError::MissingField("pp".to_string()));
+    }
     match (pid, seq) {
         (None, None) if parent.is_none() => Ok(None),
         (None, _) => Err(ParseError::MissingField("p".to_string())),
@@ -310,7 +320,12 @@ fn parse_producer(kv: &HashMap<String, String>) -> Result<Option<Producer>, Pars
             field: "seq".to_string(),
             value: "0".to_string(),
         }),
-        (Some(pid), Some(seq)) => Ok(Some(Producer { pid, seq, parent })),
+        (Some(pid), Some(seq)) => Ok(Some(Producer {
+            pid,
+            seq,
+            parent,
+            fork_seq,
+        })),
     }
 }
 
@@ -833,7 +848,8 @@ mod tests {
                 producer: Some(Producer {
                     pid: 4242,
                     seq: 7,
-                    parent: None
+                    parent: None,
+                    fork_seq: None,
                 }),
                 event: WireEvent::Step {
                     file: "/a.sh".to_string(),
@@ -849,7 +865,8 @@ mod tests {
                 producer: Some(Producer {
                     pid: 5,
                     seq: 1,
-                    parent: Some(4242)
+                    parent: Some(4242),
+                    fork_seq: None,
                 }),
                 event: WireEvent::Var {
                     name: "x".to_string(),
@@ -857,6 +874,18 @@ mod tests {
                     type_flag: "s".to_string(),
                 },
             }
+        );
+        // `ps=`, where in its parent's lines the subshell was started.
+        assert_eq!(
+            parse_record("CALL p=5 seq=1 pp=4242 ps=17 name=f")
+                .unwrap()
+                .producer,
+            Some(Producer {
+                pid: 5,
+                seq: 1,
+                parent: Some(4242),
+                fork_seq: Some(17),
+            })
         );
         // A line without them names no producer, and `parse_line` leaves
         // them out.
@@ -887,11 +916,16 @@ mod tests {
             parse_record("EXIT code=0 pp=1").unwrap_err(),
             ParseError::MissingField("p".to_string())
         );
+        assert_eq!(
+            parse_record("EXIT code=0 p=9 seq=1 ps=3").unwrap_err(),
+            ParseError::MissingField("pp".to_string())
+        );
         for line in [
             "EXIT code=0 p=9 seq=0",
             "EXIT code=0 p=x seq=1",
             "EXIT code=0 p=9 seq=-1",
             "EXIT code=0 p=9 seq=1 pp=",
+            "EXIT code=0 p=9 seq=1 pp=3 ps=x",
         ] {
             assert!(
                 matches!(

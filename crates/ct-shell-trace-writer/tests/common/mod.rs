@@ -168,11 +168,13 @@ pub struct LineProducer {
     pub pid: u64,
     pub seq: u64,
     pub parent: Option<u64>,
+    /// `ps=`, after `pp=`: the parent's `seq` when it started this shell.
+    pub fork_seq: Option<u64>,
 }
 
 /// Split `line` into the event without its producer fields and those
 /// fields, which the recorders write right after the type
-/// (`TYPE p=<pid> seq=<n>[ pp=<pid>] ...`); return it whole with `None`
+/// (`TYPE p=<pid> seq=<n>[ pp=<pid>[ ps=<n>]] ...`); return it whole with `None`
 /// when they are not there.
 pub fn split_producer(line: &str) -> (String, Option<LineProducer>) {
     let parsed = line.split_once(' ').and_then(|(kind, rest)| {
@@ -182,12 +184,24 @@ pub fn split_producer(line: &str) -> (String, Option<LineProducer>) {
             Some((parent, rest)) => (Some(parent), rest),
             None => (None, rest),
         };
+        let (fork_seq, rest) = match take_number_field(rest, "ps") {
+            Some((fork_seq, rest)) if parent.is_some() => (Some(fork_seq), rest),
+            _ => (None, rest),
+        };
         let event = if rest.is_empty() {
             kind.to_string()
         } else {
             format!("{kind} {rest}")
         };
-        Some((event, LineProducer { pid, seq, parent }))
+        Some((
+            event,
+            LineProducer {
+                pid,
+                seq,
+                parent,
+                fork_seq,
+            },
+        ))
     });
     match parsed {
         Some((event, producer)) => (event, Some(producer)),
@@ -2330,9 +2344,14 @@ pub fn check_every_line_names_its_producer(shell: &Shell) {
                 match (n, p.parent) {
                     (0, None) => {}
                     (0, Some(_)) => wrong.push(format!("START names a parent: {line:?}")),
-                    (_, Some(parent)) if next_seq.contains_key(&parent) => {}
+                    // `ps=` names a line of the parent's, written before
+                    // the fork and so read before this one.
+                    (_, Some(parent))
+                        if next_seq.get(&parent).is_some_and(|&due| {
+                            p.fork_seq.is_some_and(|fork_seq| fork_seq < due)
+                        }) => {}
                     (_, parent) => wrong.push(format!(
-                        "line {n}: first line of {} names parent {parent:?}, not a producer seen before: {line:?}",
+                        "line {n}: first line of {} names parent {parent:?} with no ps= of a line of that producer read before: {line:?}",
                         p.pid
                     )),
                 }
