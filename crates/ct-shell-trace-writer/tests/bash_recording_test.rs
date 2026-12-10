@@ -956,7 +956,8 @@ fn bash_version() -> u32 {
 // left by `break` or `continue` must not depend on the Bash release, which
 // before 5.1 tells a DEBUG trap less about trap actions and subshells: each
 // expected stream below is what Bash 5.1 and later record, and the suite
-// checks it under Bash 4.0 as well (`just test-bash-4-0`).
+// checks it under Bash 4.0, 4.2 and 4.3 as well (`just test-bash-4-0`,
+// `test-bash-4-2`, `test-bash-4-3`).
 
 /// An ERR action left early by `break` is over once the loop is: the
 /// commands after the loop (lines 11 and 12, in `f`) are the script's and
@@ -1341,18 +1342,20 @@ fn test_bash_exit_action_plain_exit_keeps_the_trap_status() {
 ///   `EX_SHERRBASE`, so the builtin returns), the action goes on, and its
 ///   plain `exit` exits with the trap's status, 5. Measured with 5.3.3,
 ///   5.3.9, 5.3.15 and 5.3.20.
-/// - Bash 4.1 to 5.2: exits there with 2. Measured with 4.4.23, 5.0.11,
-///   5.1.16, 5.2.15 and 5.2.37; 4.1 to 4.3 were not measured and are taken
-///   to match 4.4.
-/// - Bash 4.0 and earlier: exits there with 255. Measured with 3.2.0 and
-///   4.0.0.
+/// - Bash 4.3 to 5.2: exits there with 2, `EX_BADUSAGE`, which
+///   `get_exitstat` (`builtins/common.c`) returns for a non-numeric
+///   argument since bash-4.3. Measured with 4.3.0, 4.4.23, 5.0.11, 5.1.16,
+///   5.2.15 and 5.2.37.
+/// - Bash 4.2 and earlier: exits there with 255, which `get_exitstat`
+///   returned before. Measured with 3.2.0, 4.0.0 and 4.2.0; 4.1 was not
+///   measured, and its `get_exitstat` returns 255 as 4.2's does.
 ///
 /// Each was a nixpkgs build, run as [`common::native_output`] runs the
 /// fixture, on x86_64-linux.
 fn plain_exit_status(version: u32) -> i32 {
     match version {
         503.. => 5,
-        401..=502 => 2,
+        403..=502 => 2,
         _ => 255,
     }
 }
@@ -1751,9 +1754,10 @@ fn test_bash_recorded_script_dollar_zero_is_script_path() {
 /// The Bash every test here runs is the first `bash` on `PATH`: the
 /// recorder (`run_recorder`), the launcher, the launcher's own
 /// `bash recorder.sh`, and the baseline the recordings are compared with
-/// (`native_stdout`). `tests/test_bash_suite_under_bash_4_0.sh` runs the
-/// suite with Bash 4.0, the specification's floor, put first on `PATH`
-/// that way, and sets `CT_TEST_EXPECT_BASH_VERSION` to `4.0.`. This test
+/// (`native_stdout`). `tests/test_bash_suite_under_old_bash.sh` runs the
+/// suite with Bash 4.0 (the specification's floor), 4.2 or 4.3 put first
+/// on `PATH` that way, and sets `CT_TEST_EXPECT_BASH_VERSION` to that
+/// release (`4.0.`, `4.2.`, `4.3.`). This test
 /// then checks that the recorder really ran on that Bash, as its `START`
 /// event and the launcher's metadata report it, so that a `PATH` that
 /// failed to select it cannot pass the suite on the installed Bash. With
@@ -1794,6 +1798,67 @@ fn test_bash_suite_runs_on_the_expected_bash() {
         launcher_bash.starts_with(&expected),
         "the launcher ran on Bash {launcher_bash}, expected {expected}*"
     );
+}
+
+/// The recorder's warning for a Bash that loses the status of pipeline
+/// elements while a DEBUG trap is set (Bash 4.3.0 and 4.3.1, before
+/// upstream's patch bash43-002), which no recorder can work around: the
+/// recorder probes for the loss at startup and says it once on standard
+/// error, and the recording goes on.
+///
+/// The probe's answer is forced with
+/// `_CT_BASH_RECORDER_TEST_PIPELINE_STATUS_LOST`, so that the warning is
+/// checked on the Bash the suite runs on, which has the fix: forced to 1,
+/// the warning is printed once, the script still runs to its exit, and the
+/// variable does not reach the script; forced to 0, and with the probe
+/// itself (every Bash the suite runs on keeps the status), nothing is
+/// printed.
+#[test]
+fn test_bash_pipeline_status_loss_is_warned_about() {
+    const WARNING: &str = "loses the status of pipeline elements while a DEBUG trap is set";
+    const FORCE: &str = "_CT_BASH_RECORDER_TEST_PIPELINE_STATUS_LOST";
+    let shell = &common::BASH;
+    let script = shell.fixture("exit_zero");
+
+    let forced = common::run_recorder_with_env(shell, &script, &[(FORCE, "1")]);
+    assert_eq!(
+        forced.stderr.matches(WARNING).count(),
+        1,
+        "the warning, once; stderr={}",
+        forced.stderr
+    );
+    assert!(
+        forced.stderr.contains("bash43-002"),
+        "the warning names the fix: {}",
+        forced.stderr
+    );
+    assert_eq!(forced.status, Some(0), "stderr={}", forced.stderr);
+    assert_eq!(
+        forced.events.last().map(String::as_str),
+        Some("EXIT code=0"),
+        "events: {:#?}",
+        forced.events
+    );
+    assert!(
+        !forced.events.iter().any(|e| e.contains(FORCE)),
+        "the variable must not reach the script: {:#?}",
+        forced.events
+    );
+
+    for (what, run) in [
+        (
+            "forced to 0",
+            common::run_recorder_with_env(shell, &script, &[(FORCE, "0")]),
+        ),
+        ("probed", common::run_recorder(shell, &script)),
+    ] {
+        assert!(
+            !run.stderr.contains(WARNING),
+            "{what}: no warning on a Bash that keeps the status; stderr={}",
+            run.stderr
+        );
+        assert_eq!(run.status, Some(0), "{what}: stderr={}", run.stderr);
+    }
 }
 
 /// A script that `exec`s another program ends the recording shell without

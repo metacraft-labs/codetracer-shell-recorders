@@ -52,14 +52,56 @@ fi
 # direct run has none.
 # See: https://www.gnu.org/software/bash/manual/html_node/Bash-Variables.html#index-BASH_005fARGV0
 # See: https://www.gnu.org/software/bash/manual/html_node/Invoking-Bash.html (-c)
+#
+# `_ct_reentry_command` is the text of that shell's `source` command, as
+# BASH_COMMAND gives it: the DEBUG trap recognises it as the recorder's own
+# (see `_ct_load_command`).
+# shellcheck disable=SC2016 # expanded by the re-entered shell
+_ct_reentry_command='source "$1" "$0" "${@:2}"'
 if (( BASH_VERSINFO[0] < 5 )); then
     if [[ -z "${_ct_reentered_with_argv0:-}" ]]; then
-        # shellcheck disable=SC2016 # expanded by the re-entered shell
-        exec "$BASH" -c '_ct_reentered_with_argv0=1; source "$1" "$0" "${@:2}"' \
+        exec "$BASH" -c "_ct_reentered_with_argv0=1; $_ct_reentry_command" \
             "$_ct_target_script" "$_ct_recorder_file" "$@"
     fi
     unset BASH_EXECUTION_STRING
 fi
+
+# Whether Bash keeps the status of each element of a pipeline when a DEBUG
+# trap runs between them. Bash 4.3.0 and 4.3.1 do not: Bash runs the DEBUG
+# trap in this shell before it starts each later element, and there the
+# trap runner saved the pipeline a second time over the first save and put
+# back nothing, so `$?` under `pipefail`, `set -e` and PIPESTATUS see the
+# last element alone (`false | true` gives 0). Upstream's patch bash43-002
+# fixed it, and every distributed 4.3 carries that fix. The recorder cannot
+# run without its DEBUG trap, so on such a Bash the script may not behave
+# as it does without the recorder. That is probed here, as the spec has
+# the trap behaviours that changed between releases probed rather than
+# decided by version number, in a command substitution that sets a DEBUG
+# trap and `pipefail` and runs `false | true`; the recording goes on, and
+# the loss is said once on standard error.
+#
+# `_CT_BASH_RECORDER_TEST_PIPELINE_STATUS_LOST`, when set, stands for the
+# probe's answer (1: lost, 0: kept), so that the warning can be tested on a
+# Bash that has the fix; it is not passed on to the script.
+# See: https://ftp.gnu.org/gnu/bash/bash-4.3-patches/bash43-002
+_ct_check_pipeline_status() {
+    local _ct_lost
+    if [[ -n "${_CT_BASH_RECORDER_TEST_PIPELINE_STATUS_LOST:-}" ]]; then
+        _ct_lost=$_CT_BASH_RECORDER_TEST_PIPELINE_STATUS_LOST
+    else
+        local _ct_probe
+        _ct_probe=$(\builtin trap ':' DEBUG; set -o pipefail; false | true; printf %s "$?")
+        _ct_lost=0
+        [[ "$_ct_probe" == 0 ]] && _ct_lost=1
+    fi
+    [[ "$_ct_lost" == 1 ]] || return 0
+    # shellcheck disable=SC2016 # the backquotes mark names, not commands
+    printf 'codetracer-bash-recorder: warning: Bash %s loses the status of pipeline elements while a DEBUG trap is set (fixed by the upstream patch bash43-002, in Bash 4.3.2); under the recorder, `pipefail`, `set -e` and PIPESTATUS may not see a failing element of a pipeline\n' "$BASH_VERSION" >&2
+}
+# After the re-entry above, so that it is said once.
+_ct_check_pipeline_status
+unset -f _ct_check_pipeline_status
+unset _CT_BASH_RECORDER_TEST_PIPELINE_STATUS_LOST
 
 # Move the event channel off FD 3 before the script runs.
 #
@@ -2241,6 +2283,51 @@ _ct_set_status() {
     return "$1"
 }
 
+# Whether a command substitution run inside an ERR or RETURN trap action
+# leaves the shell to free memory it goes on using (1), as Bash 4.3.2 to
+# 4.3.48 do while a DEBUG trap is set, which the recorder's always is.
+#
+# Bash keeps one saved pipeline (jobs.c, `save_pipeline`: "only provides one
+# save level"). The ERR or RETURN trap saves the pipeline as its action
+# starts, and puts it back as the action ends, freeing the one current
+# then. A command substitution leaves its child in the current pipeline
+# until the next one starts, and every DEBUG trap of the action saves the
+# current pipeline over the trap's save and puts it back. So once the
+# action has run a command substitution, the trap's end puts back that
+# child's entry and frees it in the same step, and the next command
+# substitution of the shell reads the freed entry: Bash aborts ("malloc():
+# unaligned fastbin chunk detected") or dies of SIGSEGV. 4.3.0 and 4.3.1
+# save the pipeline once more inside each DEBUG trap, which hides it
+# (bash43-002 removed that save). Reproduced without the recorder:
+# `set -T; h() { v=$(echo 2); :; }; trap : DEBUG; trap h RETURN; p() { :; };
+# p; r=$(true); r=$(true)` crashes 4.3.2 and 4.3.48, not 4.0, 4.2, 4.3.0 or
+# 4.4.0.
+#
+# A forked command that is not a command substitution moves the current
+# pipeline into a job of its own and clears it, and the shell then frees
+# the job's entries when it has reaped them, not twice. So where this
+# holds, the recorder runs `( : )` after each command substitution it runs
+# itself where it can be in an ERR or RETURN action (`_ct_forget_comsub`);
+# the next DEBUG trap then saves an empty pipeline. Bash runs no DEBUG
+# trap in this shell for the `( : )` itself.
+# See: https://git.savannah.gnu.org/cgit/bash.git/tree/jobs.c?h=bash-4.3 (save_pipeline, restore_pipeline)
+#      https://ftp.gnu.org/gnu/bash/bash-4.3-patches/bash43-002
+if (( BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] == 3 && BASH_VERSINFO[2] >= 2 )); then
+    _ct_comsub_dangles=1
+else
+    _ct_comsub_dangles=0
+fi
+
+# Clear the current pipeline after a command substitution the recorder ran,
+# where a trap action would otherwise free it twice (see
+# `_ct_comsub_dangles`). Returns 0.
+_ct_forget_comsub() {
+    if (( _ct_comsub_dangles )); then
+        ( : )
+    fi
+    return 0
+}
+
 # Evaluate $1, the argument of a `return` command, to the status it returns,
 # into `_ct_evaluated_status`; $2 is the `$?` the argument saw and the rest
 # are the positional parameters it saw. Returns non-zero when the value
@@ -2267,7 +2354,9 @@ _ct_eval_status() {
         *'$('* | *'`'* | *'<('* | *'>('*) return 1 ;;
     esac
     local _ct_ev
-    _ct_ev=$(\_ct_set_status "$_ct_es"; \builtin eval "\\printf '%s' $_ct_et" 2>/dev/null) || return 1
+    _ct_ev=$(\_ct_set_status "$_ct_es"; \builtin eval "\\printf '%s' $_ct_et" 2>/dev/null) || { _ct_forget_comsub; return 1; }
+    # Run by the RETURN handler (see `_ct_comsub_dangles`).
+    _ct_forget_comsub
     _ct_parse_status_int "$_ct_ev"
 }
 
@@ -2403,6 +2492,9 @@ _ct_emit_step() {
             if [[ "$3" != *'|'* && "$3" != *';'* && "$3" != *'&'* && "$3" != *'$('* && "$3" != *'`'* && "$3" != *'>>'* && "$3" != *'>&'* && "$3" != *'>/'* && "$3" != *' >'* && "$3" != *'1>'* && "$3" != *'2>'* ]]; then
                 local _ct_rendered="" _ct_qv="" _ct_out_cmd="$3"
                 _ct_rendered=$(builtin trap - DEBUG ERR RETURN EXIT; _ct_in_trap=1; eval "exec ${_ct_events_fd}>&-"; eval "$_ct_out_cmd" 2>/dev/null) || _ct_rendered="$_ct_out_cmd"
+                # A step held back is written by the ERR or RETURN handler
+                # (see `_ct_comsub_dangles`).
+                _ct_forget_comsub
                 _ct_inline_quote "$_ct_rendered"
                 printf 'WRITE content=%s\n' "$_ct_qv" >&"$_ct_events_fd"
             fi
@@ -2565,13 +2657,34 @@ _ct_debug_trap() {
     # the DEBUG trap before each of them. They are not script commands to
     # record (nor to hand to the script's DEBUG action: see
     # `_ct_begin_script_action`).
-    _ct_in_script_action_command "$_ct_depth" "$_ct_file" "$_ct_line" && return 0
+    if _ct_in_script_action_command "$_ct_depth" "$_ct_file" "$_ct_line"; then
+        # A `return` of the script's ERR action, at the action's own depth
+        # (not one of a function it calls): before Bash 4.4 the function
+        # the action returns from ends with the `$?` it runs with (see
+        # `_ct_err_action_return_status`).
+        if (( _ct_return_jump_keeps_status && _ct_depth == _ct_script_action_depth &&
+              BASHPID == _ct_script_action_pid )) &&
+           [[ "$_ct_script_action_owner" == ERR ]] && _ct_is_return_command "$BASH_COMMAND"; then
+            _ct_err_action_return_status=$_ct_status
+        fi
+        return 0
+    fi
 
     # The command this DEBUG trap runs for. A leftover of the recorder's
     # last trap action means a trap action is starting, with no script
     # command run since (see `_ct_leftover_command`).
     local _ct_command="$BASH_COMMAND" _ct_action_start=0
     case "$_ct_command" in
+        "$_ct_reentry_command")
+            # Bash 4.3 gives the DEBUG trap before the first command of the
+            # EXIT action, after the script's `exit`, the command of the
+            # outermost frame: the `source` of the shell the recorder
+            # re-entered itself in (see "Give the script its own `$0`").
+            # It is the recorder's script-load command one frame out, and
+            # never a command of the script (measured: 4.0 and 4.2 give the
+            # `exit` there, 5.0 and later the load command).
+            _ct_command=$_ct_load_command
+            ;;
         "$_ct_debug_restore_command")
             _ct_command=$_ct_debug_command
             ;;
@@ -3097,9 +3210,14 @@ _ct_return_trap() {
     # A `return` run by the script's ERR action (`trap '...; return 1' ERR`)
     # ends the action together with the function the error happened in; this
     # is that function returning. Its RETURN is recorded as any other.
+    # Before Bash 4.4 the function ends with the status
+    # `_ct_err_action_return_status` gives, not the `return`'s; `$?` here
+    # stays what the script's RETURN action sees.
+    local _ct_frame_rc=$_ct_status
     if (( _ct_in_script_action && BASHPID == _ct_script_action_pid &&
           ${#FUNCNAME[@]} <= _ct_script_action_depth )) &&
        [[ "$_ct_script_action_owner" == ERR ]]; then
+        (( _ct_err_action_return_status >= 0 )) && _ct_frame_rc=$_ct_err_action_return_status
         _ct_end_script_action
     fi
 
@@ -3153,7 +3271,7 @@ _ct_return_trap() {
         _ct_returned_into=$_ct_depth
     elif [[ "$_ct_top_kind" == f && "$_ct_top_name" == "${FUNCNAME[1]}" ]] &&
          (( _ct_top_depth == _ct_depth )); then
-        _ct_frame_status "$_ct_depth" f "$_ct_status" ${1+"$@"}
+        _ct_frame_status "$_ct_depth" f "$_ct_frame_rc" ${1+"$@"}
         _ct_pop_frame "$_ct_frame_status_result"
         _ct_prev_depth=$(( _ct_depth - 1 ))
         _ct_returned_into=$_ct_prev_depth
@@ -3302,10 +3420,20 @@ _ct_exit_trap() {
 # An action that turned `set -e` off goes on, with the status `exit`
 # without an argument uses put back to the one the EXIT trap was entered
 # with, which entering this trap replaced (see `_ct_restore_trap_status`).
+#
+# Not where Bash keeps one saved status for every trap action and sets
+# `$?` back from it when the ERR action ends (Bash 4.2, see
+# `_ct_err_status_lost`): the DEBUG trap that restores it would leave the
+# action's `$?` after the failing command at the EXIT trap's status
+# (`( exit 9 ); echo $?` would print the trap's status instead of 9).
+# Nothing is lost by that there: before Bash 5.1 `exit` without an
+# argument does not use the saved status once another trap ran inside the
+# EXIT trap, and the `exit` function gives it the trap's status itself
+# (see `_ct_define_exit_function`).
 _ct_exit_action_failed() {
     if [[ $- == *e* ]]; then
         _ct_emit_exit "$1"
-    else
+    elif (( ! _ct_err_status_lost )); then
         _ct_restore_trap_status "$_ct_script_status_EXIT"
     fi
     return 0
@@ -3543,6 +3671,29 @@ _ct_script_action_file=""
 _ct_script_action_first=0
 _ct_script_action_last=0
 
+# Bash before 4.4: the status a function ends with when the script's ERR
+# action returns from it (`trap '...; return 1' ERR`), or -1 when the
+# action ran no `return` at its own depth (yet).
+#
+# There the `return` does not set the function's status: the trap runner
+# catches its jump, and hands the function the status of the last command
+# the action completed, the `$?` the `return` saw, whatever its argument
+# (trap.c, `_run_trap_internal`: `return_catch_value = trap_exit_value`,
+# which is `last_command_exit_value`). `trap 'echo caught; return 1' ERR`
+# thus makes the function return 0, the status of `echo`, and the RETURN
+# trap that follows sees neither (it sees the status the ERR trap was
+# entered with). Measured with Bash 4.0.0, 4.2.0 and 4.3.0, with an action
+# `(exit 5); return 7`: the function returns 5, where 5.2 returns 7. The
+# DEBUG trap, which Bash runs before each command of the action, sees that
+# `$?` before the `return`, and keeps it here.
+# See: https://git.savannah.gnu.org/cgit/bash.git/tree/trap.c?h=bash-4.3 (_run_trap_internal)
+_ct_err_action_return_status=-1
+if (( BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 4 )); then
+    _ct_return_jump_keeps_status=1
+else
+    _ct_return_jump_keeps_status=0
+fi
+
 # Set while the script's DEBUG action runs. Bash runs no DEBUG or RETURN
 # trap inside a DEBUG action, but it runs the ERR trap.
 _ct_in_script_debug=0
@@ -3574,6 +3725,7 @@ _ct_begin_script_action() {
     local _ct_breaks="${_ct_script_traps[$1]-}"
     _ct_breaks="${_ct_breaks//[!$'\n']/}"
     _ct_script_action_last=$(( _ct_script_action_first + ${#_ct_breaks} ))
+    _ct_err_action_return_status=-1
 }
 
 _ct_end_script_action() {
@@ -3586,6 +3738,7 @@ _ct_end_script_action() {
     _ct_script_action_file=""
     _ct_script_action_first=0
     _ct_script_action_last=0
+    _ct_err_action_return_status=-1
 }
 
 # The last command of every composed trap action: the script's action for
@@ -3678,7 +3831,8 @@ _ct_in_script_action_command() {
     # shellcheck disable=SC2016 # the recorder's own command texts
     case "$BASH_COMMAND" in
         "\\_ct_script_action_end $_ct_script_action_owner" | '\_ct_set_status '* | '(( _ct_run_script_'* | \
-        'LINENO=$_ct_eval_line_'* | '\builtin eval "${_ct_script_eval['* | '_ct_loop_msg='*)
+        'LINENO=$_ct_eval_line_'* | '\builtin eval "${_ct_script_eval['* | '_ct_loop_msg='* | \
+        '\_ct_forget_comsub')
             return 0
             ;;
     esac
@@ -3826,7 +3980,8 @@ _ct_compose_trap_action() {
     # action, not in a function of the recorder's.
     if (( ! _ct_trap_action_keeps_command )) && [[ -n "${_ct_script_trap_breaks_out[$_ct_sig]-}" ]]; then
         # shellcheck disable=SC2016 # expanded when the trap runs
-        _ct_prologue+='_ct_loop_msg=$(\builtin break 2>&1); '
+        # The action is an ERR or RETURN action (see `_ct_comsub_dangles`).
+        _ct_prologue+='_ct_loop_msg=$(\builtin break 2>&1); \_ct_forget_comsub; '
     fi
     _ct_prologue+="\\_ct_set_status \"\$_ct_script_status_${_ct_sig}\" && \\_ct_set_status 0; "
     # After the action, on a line of its own, a command that succeeds, so
@@ -3917,6 +4072,9 @@ _ct_install_trap() {
 _ct_trap_action_of() {
     local _ct_line
     _ct_line=$(\builtin trap -p "$1")
+    # Also run by the ERR handler and in the script's trap actions (see
+    # `_ct_comsub_dangles`).
+    _ct_forget_comsub
     [[ -n "$_ct_line" ]] || return 1
     # `trap -p` prints `trap -- 'action' NAME`, quoted for reuse as input.
     local -a _ct_words
@@ -3981,6 +4139,9 @@ _ct_print_all_traps() {
         _ct_print_script_trap EXIT -p
     fi
     _ct_line=$(\builtin trap -p DEBUG ERR RETURN)
+    # The script's `trap` can run in its own trap actions (see
+    # `_ct_comsub_dangles`).
+    _ct_forget_comsub
     if [[ -n "$_ct_line" && "$_ct_all" == *"$_ct_line" ]]; then
         _ct_all="${_ct_all%"$_ct_line"}"
         _ct_all="${_ct_all%$'\n'}"
@@ -4023,6 +4184,8 @@ _ct_builtin_trap() {
     local _ct_rc=$? _ct_messages
     # shellcheck disable=SC2064 # the same arguments, for the message
     _ct_messages=$(\builtin trap "$@" 2>&1 >/dev/null)
+    # See `_ct_comsub_dangles`.
+    _ct_forget_comsub
     _ct_print_builtin_messages "$_ct_messages" "${BASH_SOURCE[2]}: line ${BASH_LINENO[1]}: "
     return "$_ct_rc"
 }
