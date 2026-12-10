@@ -2166,3 +2166,40 @@ fn test_bash_write_event_is_expanded_and_emitted_after_step() {
         run.events.join("\n")
     );
 }
+
+/// The recorder runs between any two commands of the script, and Bash keeps
+/// one global BASH_REMATCH that every `[[ =~ ]]` replaces, the recorder's
+/// included (and it is read-only before Bash 5.1, so it cannot be put
+/// back). So the recorder matches with globs only: the fixture reads
+/// BASH_REMATCH after steps of every kind the recorder handles (variables
+/// of each type, `return`, `source`, an exiting subshell, `break`, an ERR
+/// action, the wrapped `trap` builtin), and its output under the recorder
+/// must be the output of a plain run.
+#[test]
+fn test_bash_script_bash_rematch_is_kept() {
+    let fixture = common::BASH.fixture("bash_rematch_kept");
+    let plain = Command::new("bash")
+        .arg(&fixture)
+        .output()
+        .expect("Failed to run the fixture with bash");
+    assert!(plain.status.success(), "plain run failed: {plain:?}");
+    let expected = String::from_utf8_lossy(&plain.stdout).to_string();
+    // Positive control: the plain run really matched, and kept the match.
+    assert!(
+        expected.starts_with("start: 0 []\nmatched: 3 [key=42 key 42]\n")
+            && expected.ends_with("end: 3 [key=42 key 42]\n"),
+        "unexpected plain output: {expected:?}"
+    );
+
+    let (_out, recorded) = common::run_launcher(&common::BASH, &fixture);
+    let stderr = String::from_utf8_lossy(&recorded.stderr);
+    assert!(
+        recorded.status.success(),
+        "launcher failed: stderr={stderr}"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&recorded.stdout),
+        expected,
+        "BASH_REMATCH seen by the recorded script differs from a plain run; stderr={stderr}"
+    );
+}
