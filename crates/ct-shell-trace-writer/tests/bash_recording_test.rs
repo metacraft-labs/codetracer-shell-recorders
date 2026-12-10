@@ -913,6 +913,74 @@ fn test_bash_script_return_trap_is_chained() {
     common::assert_calls(&calls, "f", 2, &[3, 3]);
 }
 
+/// A `RETURN` action the script sets inside a function runs when that
+/// function returns, and not when a function called later returns: the
+/// recorder turns `functrace` on for its own traps, and that must not make
+/// every function inherit the script's `RETURN` trap. Without the recorder
+/// the script prints `r` once and exits with the status of `g`, 3; recorded,
+/// it must do the same (stdout, stderr and exit status compared with the
+/// plain run), and both calls are still recorded with their statuses.
+#[test]
+fn test_bash_script_return_trap_stays_in_the_function_that_set_it() {
+    let shell = &common::BASH;
+    let plain = common::plain_output(shell, "return_trap_set_in_function");
+    assert_eq!(
+        (
+            String::from_utf8_lossy(&plain.stdout).as_ref(),
+            plain.status.code()
+        ),
+        ("r\n", Some(3)),
+        "the fixture's plain run; stderr={}",
+        String::from_utf8_lossy(&plain.stderr)
+    );
+    common::assert_stream_balanced(shell, "return_trap_set_in_function");
+    let out = common::record_like_plain(shell, "return_trap_set_in_function");
+    let calls = common::recorded_calls(out.path());
+    common::assert_calls(&calls, "f", 2, &[0]);
+    common::assert_calls(&calls, "g", 2, &[3]);
+}
+
+/// The same script after its own `set -T`: every function inherits the
+/// `RETURN` trap, so the action set in `f` runs when `g` returns too, as
+/// without the recorder.
+#[test]
+fn test_bash_script_return_trap_follows_the_scripts_functrace() {
+    let shell = &common::BASH;
+    common::assert_stream_balanced(shell, "return_trap_script_functrace");
+    let out = common::record_like_plain(shell, "return_trap_script_functrace");
+    let calls = common::recorded_calls(out.path());
+    common::assert_calls(&calls, "f", 2, &[0]);
+    common::assert_calls(&calls, "g", 2, &[3]);
+}
+
+/// The same script where `g` has the trace attribute (`declare -ft g`): `g`
+/// inherits the action set in `f` and runs it, as without the recorder,
+/// while `h`, named by `declare -t h` (which gives the attribute to a
+/// variable `h`, not to the function), does not.
+#[test]
+fn test_bash_script_return_trap_reaches_traced_functions() {
+    let shell = &common::BASH;
+    common::assert_stream_balanced(shell, "return_trap_traced_function");
+    let out = common::record_like_plain(shell, "return_trap_traced_function");
+    let calls = common::recorded_calls(out.path());
+    common::assert_calls(&calls, "f", 2, &[0]);
+    common::assert_calls(&calls, "h", 2, &[4]);
+    common::assert_calls(&calls, "g", 2, &[3]);
+}
+
+/// Where the script's `RETURN` action runs: set in a function and run as
+/// its callers return, set at the top level and run by a sourced file but
+/// not by a function, reset and replaced inside functions, set in a
+/// subshell, reaching a traced function, and with `functrace` turned on and
+/// off and `extdebug` set in subshells. The recorded script prints, reports
+/// and exits as the plain run does.
+#[test]
+fn test_bash_script_return_trap_runs_where_plain_bash_runs_it() {
+    let shell = &common::BASH;
+    common::assert_stream_balanced(shell, "return_trap_scope");
+    common::record_like_plain(shell, "return_trap_scope");
+}
+
 /// `trap '... $LINENO ...; return 1' ERR` and a failure inside a function:
 /// `$LINENO` is the line of the failing command, the `return` ends that
 /// function, and the recording goes on after it (the last step is the
