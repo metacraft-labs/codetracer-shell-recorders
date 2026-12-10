@@ -54,6 +54,22 @@ done
 WORK_DIR="$(mktemp -d "${TMP_ROOT}/ct-zsh-cli-XXXXXX")"
 trap 'rm -rf "${WORK_DIR}"' EXIT
 
+# Keep the user's zsh startup files out of every zsh this test starts: the
+# launcher, the recorder and the fixtures it records. zsh reads them from
+# $ZDOTDIR, or from $HOME when ZDOTDIR is unset, and a non-interactive zsh
+# still reads `.zshenv` there. A user's `.zshenv` would change what the
+# assertions see: one that opens files takes descriptors the T13 runs under
+# `ulimit -n` count on, and one that prints changes outputs compared byte for
+# byte. ZDOTDIR points at an empty directory, so no such file exists, and it
+# is exported, so every zsh below inherits it. The system-wide `/etc/zshenv`
+# (`/etc/zsh/zshenv` on Debian and Ubuntu) still runs: zsh reads it before
+# ZDOTDIR matters, and no option turns it off (not even `zsh -f`). T0 checks
+# that a `.zshenv` in the home directory is not read.
+# https://zsh.sourceforge.io/Doc/Release/Files.html#Startup_002fShutdown-Files
+ZDOTDIR="${WORK_DIR}/zdotdir"
+mkdir "${ZDOTDIR}"
+export ZDOTDIR
+
 # Build the trace writer once up-front, and record with that build: name it
 # to the launcher through CODETRACER_ZSH_RECORDER_TRACE_WRITER instead of
 # leaving it to the launcher's lookup, which prefers a writer on PATH and a
@@ -105,6 +121,25 @@ greet() {
 greet "world"
 EOF
 chmod +x "${FIXTURE_FULL}"
+
+# ---------------------------------------------------------------------------
+# T0. The zsh runs of this test read none of the user's startup files. A
+# home directory whose `.zshenv` leaves a mark when it runs is put in place
+# of the user's; the launcher run with it must leave no mark and print what
+# it prints without it.
+# ---------------------------------------------------------------------------
+
+T0_HOME="${WORK_DIR}/t0-home"
+T0_MARK="${WORK_DIR}/t0-zshenv-was-read"
+mkdir -p "${T0_HOME}"
+printf ': > %q\n' "${T0_MARK}" > "${T0_HOME}/.zshenv"
+T0_REF="$(zsh "${LAUNCHER}" --version)"
+T0_OUT="$(HOME="${T0_HOME}" zsh "${LAUNCHER}" --version)"
+[[ ! -e "${T0_MARK}" ]] \
+  || fail "T0: a zsh started by this test ran \$HOME/.zshenv (ZDOTDIR=${ZDOTDIR-unset})"
+[[ "${T0_OUT}" == "${T0_REF}" ]] \
+  || fail "T0: --version under a home with a .zshenv printed '${T0_OUT}', not '${T0_REF}'"
+pass "T0 the user's zsh startup files are not read"
 
 # ---------------------------------------------------------------------------
 # T1. --help: --format absent, --out-dir + --version + `ct print` present.
