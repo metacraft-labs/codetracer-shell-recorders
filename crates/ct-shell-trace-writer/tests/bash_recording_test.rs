@@ -2277,3 +2277,51 @@ fn test_bash_script_bash_rematch_is_kept() {
         "BASH_REMATCH seen by the recorded script differs from a plain run; stderr={stderr}"
     );
 }
+
+/// Two more paths in which the recorder reads a command's text, which
+/// `bash_rematch_kept.sh` does not reach: the check for the script's `exit`
+/// in the main shell (`_ct_debug_trap`), whose EXIT action then reads
+/// BASH_REMATCH, and the check of a `break` with a count that the script's
+/// ERR action runs inside a loop (`_ct_is_loop_exit_command` and
+/// `_ct_loop_count_leaves`). A `[[ =~ ]]` in either would replace the
+/// script's BASH_REMATCH, and the recorded output would differ from a plain
+/// run's.
+///
+/// The recorder takes the second path only on Bash before 5.1, whose trap
+/// actions do not keep BASH_COMMAND (`_ct_trap_action_keeps_command` in
+/// bash-recorder/recorder.sh); `just test-bash-4-0` (and `-4-2`, `-4-3`)
+/// runs this test under such a release. On a later Bash it checks the first
+/// path only.
+#[test]
+fn test_bash_script_bash_rematch_is_kept_after_exit_and_trap_break() {
+    let fixture = common::BASH.fixture("bash_rematch_kept_exit_break");
+    let plain = Command::new("bash")
+        .arg(&fixture)
+        .output()
+        .expect("Failed to run the fixture with bash");
+    let expected = String::from_utf8_lossy(&plain.stdout).to_string();
+    // Positive control: the plain run matched, its ERR action's `break` left
+    // the loop at the first iteration, and its EXIT action ran after the
+    // `exit 4`, the match kept throughout.
+    assert_eq!(
+        (plain.status.code(), expected.as_str()),
+        (
+            Some(4),
+            "matched: 3 [x2 x 2]\nafter-break i=1: 3 [x2 x 2]\nexit-action: 3 [x2 x 2]\n"
+        ),
+        "unexpected plain run: {plain:?}"
+    );
+
+    let (_out, recorded) = common::run_launcher(&common::BASH, &fixture);
+    let stderr = String::from_utf8_lossy(&recorded.stderr);
+    assert_eq!(
+        recorded.status.code(),
+        Some(4),
+        "the launcher must exit with the script's status; stderr={stderr}"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&recorded.stdout),
+        expected,
+        "BASH_REMATCH seen by the recorded script differs from a plain run; stderr={stderr}"
+    );
+}

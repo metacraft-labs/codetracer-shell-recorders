@@ -113,12 +113,19 @@ lint-rust:
 lint-nix:
     if command -v nixfmt >/dev/null; then find . -name '*.nix' -print0 | xargs -0 nixfmt --check; fi
 
+# The Bash recorder runs no `[[ =~ ]]`: Bash keeps one global BASH_REMATCH,
+# and a match of the recorder's own would replace the script's between two
+# of its commands. See the script's header.
+verify-bash-recorder-has-no-regex-match:
+    bash tests/verify-bash-recorder-has-no-regex-match.sh
+
 # Lint all code
 lint:
     just lint-rust
     just lint-nix
     just verify-cli-convention
     just verify-cross-repo-gate
+    just verify-bash-recorder-has-no-regex-match
 
 # Run cross-repo integration tests against sibling codetracer repo
 cross-test *ARGS:
