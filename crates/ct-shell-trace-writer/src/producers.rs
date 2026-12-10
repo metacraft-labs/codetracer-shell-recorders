@@ -31,11 +31,14 @@
 // one comes whole, between the calls of the other.
 //
 // Each producer is a thread of the trace: the shell that wrote `START` is
-// the trace's initial thread, and any other producer gets `ThreadStart`
-// (its pid as the thread id) before its first event. `ThreadSwitch` is
-// written whenever the producer whose events are written changes, and
-// `ThreadExit` when the recording ends (a subshell's end is not on the
-// wire). A stream with one producer gets no thread events at all.
+// the trace's initial thread, 0, and any other producer gets `ThreadStart`
+// before its first event. A thread's id is its producer's number, in the
+// order the producers' first lines were read, not its pid: a recording of
+// the same script then has the same thread ids every time, and a pid that
+// a later shell reuses names a new thread. `ThreadSwitch` is written
+// whenever the producer whose events are written changes, and `ThreadExit`
+// when the recording ends (a subshell's end is not on the wire). A stream
+// with one producer gets no thread events at all.
 //
 // When the script exits (the `EXIT` of the shell that wrote `START`), every
 // event held back is written first. A producer whose frames are on top and
@@ -53,7 +56,7 @@ use crate::wire_protocol::{Producer, WireEvent};
 
 /// A producer of the stream: one shell process, from its first line on.
 /// Dense, in the order producers were first seen; the shell that wrote
-/// `START` is 0.
+/// `START` is 0. It is also the producer's thread id in the trace.
 pub type ProducerId = usize;
 
 /// What the scheduler hands the trace bridge, in order.
@@ -129,9 +132,10 @@ impl Instance {
         }
     }
 
-    /// The trace thread id: the pid, or 0 for a producer that names none.
-    fn tid(&self) -> u64 {
-        self.pid.unwrap_or(0)
+    /// How a warning names the producer: by its pid.
+    fn label(&self) -> String {
+        self.pid
+            .map_or_else(|| "without p=".to_string(), |pid| pid.to_string())
     }
 }
 
@@ -159,6 +163,11 @@ pub struct Scheduler {
 
 /// The first producer: the shell that wrote `START`.
 const MAIN: ProducerId = 0;
+
+/// The trace thread id of producer `id` (see the module comment).
+fn thread_id(id: ProducerId) -> u64 {
+    id as u64
+}
 
 impl Scheduler {
     pub fn new() -> Self {
@@ -371,7 +380,7 @@ impl Scheduler {
             WireEvent::Start { .. } | WireEvent::Exit { .. } if id != MAIN => {
                 self.out.push(Delivery::Warning(format!(
                     "producer {}: {} from a subshell; ignored",
-                    self.instances[id].tid(),
+                    self.instances[id].label(),
                     if matches!(event, WireEvent::Start { .. }) {
                         "START"
                     } else {
@@ -460,15 +469,8 @@ impl Scheduler {
         if id == self.current {
             return;
         }
-        let tid = self.instances[id].tid();
+        let tid = thread_id(id);
         if id != MAIN && self.instances[id].thread == ThreadState::NotStarted {
-            // A reused pid: the shell that had it is over.
-            if let Some(old) = self.instances.iter().position(|other| {
-                other.thread == ThreadState::Running && other.pid == self.instances[id].pid
-            }) {
-                self.instances[old].thread = ThreadState::Exited;
-                self.out.push(Delivery::ThreadExit(tid));
-            }
             self.instances[id].thread = ThreadState::Running;
             self.out.push(Delivery::ThreadStart(tid));
         }
@@ -478,10 +480,10 @@ impl Scheduler {
 
     /// End every thread but the first.
     fn exit_threads(&mut self) {
-        for inst in self.instances.iter_mut().skip(1) {
+        for (id, inst) in self.instances.iter_mut().enumerate().skip(1) {
             if inst.thread == ThreadState::Running {
                 inst.thread = ThreadState::Exited;
-                self.out.push(Delivery::ThreadExit(inst.tid()));
+                self.out.push(Delivery::ThreadExit(thread_id(id)));
             }
         }
     }
@@ -640,23 +642,23 @@ mod tests {
             [
                 "0: START",
                 "0: STEP 3",
-                "thread-start 20",
-                "switch 20",
+                "thread-start 1",
+                "switch 1",
                 "1: CALL f",
                 "1: STEP 1",
                 "1: VAR a",
                 "1: RETURN 0",
                 // `g`'s call arrived before the script's step.
-                "thread-start 30",
-                "switch 30",
+                "thread-start 2",
+                "switch 2",
                 "2: CALL g",
                 "2: STEP 2",
                 "2: VAR b",
                 "2: RETURN 0",
-                "switch 10",
+                "switch 0",
                 "0: STEP 3",
-                "thread-exit 20",
-                "thread-exit 30",
+                "thread-exit 1",
+                "thread-exit 2",
                 "0: EXIT 0",
             ]
         );
@@ -683,15 +685,15 @@ mod tests {
                 "0: START",
                 "0: CALL h",
                 "0: STEP 1",
-                "thread-start 20",
-                "switch 20",
+                "thread-start 1",
+                "switch 1",
                 "1: CALL f",
                 "1: STEP 2",
                 "1: RETURN 0",
-                "switch 10",
+                "switch 0",
                 "0: STEP 3",
                 "0: RETURN 0",
-                "thread-exit 20",
+                "thread-exit 1",
                 "0: EXIT 0",
             ]
         );
@@ -717,17 +719,17 @@ mod tests {
             [
                 "0: START",
                 "0: CALL h",
-                "thread-start 20",
-                "switch 20",
+                "thread-start 1",
+                "switch 1",
                 "1: STEP 5",
-                "switch 10",
+                "switch 0",
                 "0: CALL k",
                 "0: RETURN 0",
-                "switch 20",
+                "switch 1",
                 "1: STEP 6",
-                "switch 10",
+                "switch 0",
                 "0: RETURN 0",
-                "thread-exit 20",
+                "thread-exit 1",
                 "0: EXIT 0",
             ]
         );
@@ -749,14 +751,14 @@ mod tests {
             out,
             [
                 "0: START",
-                "thread-start 20",
-                "switch 20",
+                "thread-start 1",
+                "switch 1",
                 "1: CALL server",
                 "1: STEP 1",
                 "1: close None",
-                "switch 10",
+                "switch 0",
                 "0: STEP 4",
-                "thread-exit 20",
+                "thread-exit 1",
                 "0: EXIT 0",
             ]
         );
@@ -801,16 +803,16 @@ mod tests {
             out,
             [
                 "0: START",
-                "thread-start 20",
-                "switch 20",
+                "thread-start 1",
+                "switch 1",
                 "1: STEP 7",
-                "switch 10",
+                "switch 0",
                 "0: CALL die",
                 "0: close Some(4)",
-                "switch 20",
+                "switch 1",
                 "1: STEP 8",
-                "switch 10",
-                "thread-exit 20",
+                "switch 0",
+                "thread-exit 1",
                 "0: EXIT 4",
             ]
         );
@@ -832,13 +834,13 @@ mod tests {
             [
                 "0: START",
                 "0: CALL f",
-                "thread-start 20",
-                "switch 20",
+                "thread-start 1",
+                "switch 1",
                 "1: stray RETURN 1",
-                "switch 10",
+                "switch 0",
                 "0: RETURN 0",
                 "0: stray RETURN 5",
-                "thread-exit 20",
+                "thread-exit 1",
                 "0: EXIT 0",
             ]
         );
@@ -883,7 +885,7 @@ mod tests {
     }
 
     /// A pid that a new shell got after the old one ended: its `seq=1` line
-    /// starts a new producer, and a new thread with the same id.
+    /// starts a new producer, and a new thread.
     #[test]
     fn a_reused_pid_is_a_new_producer() {
         let out = run(vec![
@@ -898,17 +900,17 @@ mod tests {
             out,
             [
                 "0: START",
-                "thread-start 20",
-                "switch 20",
+                "thread-start 1",
+                "switch 1",
                 "1: CALL f",
                 "1: RETURN 0",
-                "thread-exit 20",
-                "thread-start 20",
-                "switch 20",
+                "thread-start 2",
+                "switch 2",
                 "2: CALL g",
                 "2: RETURN 0",
-                "switch 10",
-                "thread-exit 20",
+                "switch 0",
+                "thread-exit 1",
+                "thread-exit 2",
                 "0: EXIT 0",
             ]
         );
@@ -941,13 +943,13 @@ mod tests {
             [
                 "0: START",
                 "0: CALL main_fn",
-                "thread-start 20",
-                "switch 20",
+                "thread-start 1",
+                "switch 1",
                 "1: CALL f",
                 "1: close None",
-                "switch 10",
+                "switch 0",
                 "0: STEP 2",
-                "thread-exit 20",
+                "thread-exit 1",
             ]
         );
     }
@@ -970,23 +972,23 @@ mod tests {
             out,
             [
                 "0: START",
-                "thread-start 20",
-                "switch 20",
+                "thread-start 1",
+                "switch 1",
                 "1: CALL f",
                 "1: RETURN 0",
-                "thread-start 30",
-                "switch 30",
+                "thread-start 2",
+                "switch 2",
                 "2: CALL g",
-                "thread-start 40",
-                "switch 40",
+                "thread-start 3",
+                "switch 3",
                 "3: CALL inner",
                 "3: RETURN 0",
-                "switch 30",
+                "switch 2",
                 "2: RETURN 0",
-                "switch 10",
-                "thread-exit 20",
-                "thread-exit 30",
-                "thread-exit 40",
+                "switch 0",
+                "thread-exit 1",
+                "thread-exit 2",
+                "thread-exit 3",
                 "0: EXIT 0",
             ]
         );

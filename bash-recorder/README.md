@@ -63,7 +63,9 @@ element, a `( ... )`) is recorded too: it writes its events to the same
 stream as the shell that started it. Every event line names the shell
 process that wrote it (`$BASHPID`, as `p=`, with a per-process line number
 `seq=`), and the trace writer records each such process as a thread of the
-trace, with a call stack of its own. Two background jobs that run at the
+trace, with a call stack of its own: the script's own shell is thread 0,
+and the others are numbered 1, 2, ... in the order they first write, so
+recording the same script again gives the same thread ids. Two background jobs that run at the
 same time are written one call after the other, each call whole, so that
 their steps, variables and returns stay in their own frames. A background
 job that is still inside a function holds the script's later events back
