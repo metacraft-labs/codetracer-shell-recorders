@@ -1289,6 +1289,29 @@ fn test_zsh_script_function_exit_trap_is_chained() {
     common::assert_calls(&calls, "g", 2, &[3]);
 }
 
+/// A function's own `EXIT` trap that cleans up also runs when `exit`
+/// unwinds the function: zsh runs it, then exits. With `exit` pending, zsh
+/// ends the trap's list as soon as a shell function it calls returns, so
+/// the recorder's part of the trap must call none before the script's
+/// action. The fixture exits a subshell from two nested functions, returns
+/// 1 from a function whose last command could have run `exit`, then exits
+/// the shell from a function: every cleanup prints what it prints natively,
+/// the shell exits 3, the last step is the `exit` at line 28, and each
+/// frame is closed with its status (the subshell's exit status for the
+/// functions it unwound).
+#[test]
+fn test_zsh_script_function_exit_trap_runs_when_exit_unwinds_it() {
+    require_zsh!();
+    let shell = &common::ZSH;
+    let stem = "trap_fn_exit_unwound_by_exit";
+    common::check_exit_action_sets_exit_code(shell, stem, 3, 28);
+    let (out, _output) = common::run_launcher(shell, &shell.fixture(stem));
+    let calls = common::recorded_calls(out.path());
+    common::assert_calls(&calls, "outer", 2, &[4]);
+    common::assert_calls(&calls, "inner", 3, &[4]);
+    common::assert_calls(&calls, "may_exit", 2, &[1]);
+}
+
 /// `setopt localtraps` in a function: the `ZERR` trap it sets there is the
 /// script's until the function returns, then the outer one is back, and
 /// both failures (lines 8 and 11) are recorded.
