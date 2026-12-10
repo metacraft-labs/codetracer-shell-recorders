@@ -52,8 +52,8 @@ fi
 # that runs its entry point only when executed
 # (`[[ "${BASH_SOURCE[0]}" == "$0" ]] && main "$@"`) would then do nothing,
 # and one that finds files beside itself (`$(dirname "$0")`) would look
-# beside the recorder. Spec `Recording-Backends/Shell-Recorder.md`,
-# "Interactive Preservation": the script behaves as when run directly.
+# beside the recorder. Under the recorder the script must behave as it
+# does when run directly, so it must see its own path as `$0`.
 # `$0` is set to the absolute path the script is sourced by, so that it
 # equals `${BASH_SOURCE[0]}` in the script's top level, as in a direct run
 # (`bash ./x.sh` gives both as `./x.sh`; here both are absolute).
@@ -94,9 +94,9 @@ fi
 # last element alone (`false | true` gives 0). Upstream's patch bash43-002
 # fixed it, and every distributed 4.3 carries that fix. The recorder cannot
 # run without its DEBUG trap, so on such a Bash the script may not behave
-# as it does without the recorder. That is probed here, as the spec has
-# the trap behaviours that changed between releases probed rather than
-# decided by version number, in a command substitution that sets a DEBUG
+# as it does without the recorder. That is probed here, as the recorder
+# must probe the trap behaviours that changed between releases rather than
+# decide them by version number, in a command substitution that sets a DEBUG
 # trap and `pipefail` and runs `false | true`; the recording goes on, and
 # the loss is said once on standard error.
 #
@@ -129,15 +129,15 @@ unset _CT_BASH_RECORDER_TEST_PIPELINE_STATUS_LOST
 # is one scripts take for themselves (`exec 3>&1` keeps a handle on the
 # original standard output; `exec 3>&-` closes it), and every event written
 # to `>&3` would then go wherever the script pointed it -- onto the user's
-# terminal, or nowhere -- and the trace would end at that line. Spec
-# `Recording-Backends/Shell-Recorder.md`, "Interactive Preservation": the
-# trace channel is invisible to the script and the user.
+# terminal, or nowhere -- and the trace would end at that line. The trace
+# channel must stay invisible to both the script and the user, so the
+# recorder keeps it out of the script's way.
 #
 # The channel is duplicated onto the lowest free descriptor of 10 or above
 # and FD 3 is closed, leaving the script the descriptors a script normally
 # uses (0-9) and the state it would have without the recorder. A script can
-# still redirect or close a descriptor of 10 or above by number; that is
-# the residual risk the spec names. Bash's `exec {var}>&3`, which picks the
+# still redirect or close a descriptor of 10 or above by number; that
+# residual risk is accepted. Bash's `exec {var}>&3`, which picks the
 # descriptor the same way, needs Bash 4.1, and the recorder supports 4.0,
 # so the free descriptor is found by probing: `: >&N` fails exactly when N
 # is not open. A descriptor Bash itself holds during the probe (its saved
@@ -160,9 +160,9 @@ done
 # channel at all and the writer would get an empty stream. The probe above
 # cannot rule this out, because it reads a descriptor at or above the
 # open-files limit as free (`: >&N` fails there too), and `dup2` then refuses
-# it. Under `ulimit -n 12`, with 10 and 11 taken, that is FD 12. Spec
-# `CLI/recorders/shell.md`, "Rules": the recording fails rather than letting
-# the script run unrecorded. Bash's own diagnostic ("3: Bad file
+# it. Under `ulimit -n 12`, with 10 and 11 taken, that is FD 12. The
+# recorder must then fail the recording rather than let the script run
+# unrecorded. Bash's own diagnostic ("3: Bad file
 # descriptor") names the source, not the descriptor it could not open, so
 # it is replaced by one that does.
 # See: https://www.gnu.org/software/bash/manual/html_node/Bourne-Shell-Builtins.html (exec)
@@ -239,9 +239,9 @@ _ct_inline_quote() {
 # copies sources after the script has ended, from its own directory. So
 # the DEBUG trap resolves a file the first time it sees it, against the
 # directory the path is relative to (`_ct_resolve_source_file`), and every
-# event carries the result (spec `Recording-Backends/Shell-Recorder.md`, "Wire
-# Protocol (FD 3)"; codetracer-pm issue
-# `2026-11-15-shell-recorders-record-a-relatively-sourced-file-by-its-relative-path-and-may-not-copy-it`).
+# event carries the result: the wire protocol on FD 3 names each source file
+# by an absolute path, so that the writer can find and copy the file even
+# when the script sourced it by a relative one.
 #
 # The path is joined to the logical `$PWD` and normalised lexically: empty
 # and `.` components are dropped and `..` removes the component before it
@@ -1486,8 +1486,8 @@ _ct_trapped_command() {
 # create. A shell starts with two hundred or more of them (its own and the
 # environment's), and the recorder's own add as many again. Parsing a
 # `declare -p` of all of them at every step made a step cost 10 ms or more,
-# about ten thousand times a step of a loop of arithmetic (spec
-# `Recording-Backends/Shell-Recorder.md`, "Performance Overhead"). So a step
+# about ten thousand times a step of a loop of arithmetic, far more overhead
+# than a recording may add to a script. So a step
 # does two things:
 #
 # 1. It lists the names of the visible variables, without their values
@@ -3793,8 +3793,8 @@ _ct_exit_action_failed() {
 # Define the `exit` function of the script's EXIT action (see
 # `_ct_exit_trap`). It is defined only once the action is about to run,
 # since anywhere else a function named `exit` would be recorded as a call.
-# A function of that name the script defined itself is left in place (see
-# "Signal Handler Conflicts" in the spec).
+# A function of that name the script defined itself is left in place, so
+# that the recorder never overrides a definition the script made.
 _ct_define_exit_function() {
     declare -F exit >/dev/null && return 0
     exit() {
@@ -3854,7 +3854,7 @@ _ct_define_exit_function() {
 # The recorder works through its DEBUG, ERR and RETURN traps, and Bash has
 # one trap per condition: a `trap` command of the script would replace the
 # recorder's, and the recording would go on silently without the events it
-# produces (spec "Limitations", "Signal Handler Conflicts"). So the recorder
+# produces, a conflict the recorder must not leave unhandled. So the recorder
 # shadows the `trap` builtin with the function `trap` below.
 #
 # For DEBUG, ERR and RETURN the function does not replace the recorder's
