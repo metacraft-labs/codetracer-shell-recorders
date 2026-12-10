@@ -125,9 +125,8 @@ struct Instance {
     open_frames: usize,
     /// Events held back, each with its arrival number.
     queue: VecDeque<(u64, WireEvent)>,
-    /// `seq=` of its last line, and whether a gap was reported.
+    /// `seq=` of its last line.
     last_seq: Option<u64>,
-    seq_gap_reported: bool,
     thread: ThreadState,
     /// Its events were released past the held-back limit: the next one
     /// written is preceded by a `Degraded` notice.
@@ -143,7 +142,6 @@ impl Instance {
             open_frames: 0,
             queue: VecDeque::new(),
             last_seq: None,
-            seq_gap_reported: false,
             thread: ThreadState::NotStarted,
             released: false,
         }
@@ -286,16 +284,9 @@ impl Scheduler {
             // A first line from a pid seen before: a new shell got the pid
             // of one that ended.
             if !(p.seq == 1 && inst.last_seq.is_some()) {
-                if let Some(last) = inst.last_seq {
-                    if p.seq != last + 1 && !inst.seq_gap_reported {
-                        inst.seq_gap_reported = true;
-                        self.out.push(Delivery::Warning(format!(
-                            "producer {}: line seq={} follows seq={}: lines of this shell were lost or reordered",
-                            p.pid, p.seq, last
-                        )));
-                    }
-                }
+                let expected = inst.last_seq.map_or(1, |last| last + 1);
                 inst.last_seq = Some(p.seq);
+                self.report_seq_gap(p.pid, expected, p.seq);
                 return id;
             }
         }
@@ -311,16 +302,20 @@ impl Scheduler {
         let id = self.instances.len();
         let mut inst = Instance::new(Some(p.pid), parent);
         inst.last_seq = Some(p.seq);
-        if p.seq != 1 {
-            inst.seq_gap_reported = true;
-            self.out.push(Delivery::Warning(format!(
-                "producer {}: its first line has seq={}: earlier lines of this shell were lost",
-                p.pid, p.seq
-            )));
-        }
+        self.report_seq_gap(p.pid, 1, p.seq);
         self.instances.push(inst);
         self.by_pid.insert(p.pid, id);
         id
+    }
+
+    /// Report a line of producer `pid` whose `seq=` is not the one due:
+    /// every such gap, each with the `seq` expected and the one received.
+    fn report_seq_gap(&mut self, pid: u64, expected: u64, got: u64) {
+        if got != expected {
+            self.out.push(Delivery::Warning(format!(
+                "producer {pid}: expected seq={expected}, got seq={got}: lines of this shell were lost or reordered"
+            )));
+        }
     }
 
     /// Whether `id`'s next event may be written now (see the module
@@ -966,20 +961,30 @@ mod tests {
     }
 
     #[test]
-    fn a_gap_in_a_producers_seq_is_reported_once() {
+    fn each_gap_in_a_producers_seq_is_reported() {
         let out = run(vec![
             (p(10, 1), start()),
             (p(10, 3), step(1)),
-            (p(10, 7), step(2)),
+            (p(10, 4), step(2)),
+            (p(10, 7), step(3)),
+            (pp(11, 2, 10), step(4)),
             (p(10, 8), exit(0)),
         ]);
         assert_eq!(
             out,
             [
                 "0: START",
-                "warning: producer 10: line seq=3 follows seq=1: lines of this shell were lost or reordered",
+                "warning: producer 10: expected seq=2, got seq=3: lines of this shell were lost or reordered",
                 "0: STEP 1",
                 "0: STEP 2",
+                "warning: producer 10: expected seq=5, got seq=7: lines of this shell were lost or reordered",
+                "0: STEP 3",
+                "warning: producer 11: expected seq=1, got seq=2: lines of this shell were lost or reordered",
+                "thread-start 1",
+                "switch 1",
+                "1: STEP 4",
+                "switch 0",
+                "thread-exit 1",
                 "0: EXIT 0",
             ]
         );
