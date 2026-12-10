@@ -253,6 +253,15 @@ fn test_zsh_string_values_are_recorded_exactly() {
     common::check_string_values_are_recorded_exactly(&common::ZSH);
 }
 
+/// Values holding a Unicode space that the recorder writes bare are
+/// recorded whole, in the C locale and in a UTF-8 one (see the
+/// `unicode_spaces` fixture).
+#[test]
+fn test_zsh_values_holding_unicode_spaces_are_recorded() {
+    require_zsh!();
+    common::check_unicode_spaces_are_recorded(&common::ZSH);
+}
+
 /// Environment for the exported-variable tests: an inherited `HOME` the test
 /// controls, so that "HOME is not recorded" is a claim about a variable that
 /// really is in the script's environment, and one more inherited variable
@@ -1964,6 +1973,15 @@ fn test_zsh_records_script_path_containing_a_tab() {
 fn test_zsh_records_script_path_containing_a_quote_and_a_backslash() {
     require_zsh!();
     common::check_records_script_in_dir(&common::ZSH, "we\"ird\\dir");
+}
+
+/// A no-break space is not whitespace to the wire protocol, and the
+/// recorder writes the path bare: the writer must read it whole, or the
+/// `START` line is dropped and no trace is written.
+#[test]
+fn test_zsh_records_script_path_containing_a_no_break_space() {
+    require_zsh!();
+    common::check_records_script_in_dir(&common::ZSH, "no\u{00A0}break\u{202F}dir");
 }
 
 #[test]

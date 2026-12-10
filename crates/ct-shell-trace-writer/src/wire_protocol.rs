@@ -3,6 +3,12 @@
 // The wire protocol is a line-oriented text format where each line represents
 // one event. Format: `TYPE key=value key=value ...`
 //
+// Whitespace separates the event type and the pairs. It is the space, the
+// tab, the newline and the carriage return, and no other character
+// (`is_wire_whitespace`): not the other characters Unicode counts as
+// whitespace, such as U+00A0 NO-BREAK SPACE, which a value written unquoted
+// may hold.
+//
 // An unquoted value ends at the first whitespace. A value containing
 // whitespace, a double quote or a backslash must be written double-quoted,
 // with `"` escaped as \" and `\` as \\ inside the quotes. This holds for
@@ -135,12 +141,32 @@ impl fmt::Display for ParseError {
 
 impl std::error::Error for ParseError {}
 
+/// Whether `c` is whitespace to the wire protocol: the space, the tab, the
+/// newline or the carriage return, and no other character.
+///
+/// Whitespace separates the event type and the pairs, ends a key and an
+/// unquoted value, and is trimmed from either end of a line. It is not
+/// `char::is_whitespace`, the Unicode `White_Space` property, which also
+/// holds the vertical tab, the form feed and non-ASCII spaces such as
+/// U+00A0 NO-BREAK SPACE and U+202F NARROW NO-BREAK SPACE; nor
+/// `char::is_ascii_whitespace`, which also holds the form feed. A producer
+/// need not quote a value holding those, and the recorders do not always:
+/// they quote a value when the shell's `[[:space:]]` matches in it, which in
+/// the C locale matches no byte of a multibyte character, and in glibc's
+/// UTF-8 locales leaves out U+0085, U+00A0, U+2007 and U+202F. Such a value
+/// arrives unquoted and must be read whole.
+/// See: https://doc.rust-lang.org/std/primitive.char.html#method.is_whitespace
+/// and https://www.unicode.org/Public/UCD/latest/ucd/PropList.txt (`White_Space`).
+fn is_wire_whitespace(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\n' | '\r')
+}
+
 /// Parse a sequence of `key=value` pairs from the remainder of a line.
 ///
-/// Values may be unquoted (no spaces) or double-quoted (spaces allowed).
-/// Inside quoted values, `\"` produces a literal `"`, `\\` produces `\` and
-/// `\n` produces a newline; any other backslash is kept with the character
-/// after it.
+/// Values may be unquoted (up to the first whitespace, `is_wire_whitespace`)
+/// or double-quoted (holding any character). Inside quoted values, `\"`
+/// produces a literal `"`, `\\` produces `\` and `\n` produces a newline;
+/// any other backslash is kept with the character after it.
 pub fn parse_key_values(rest: &str) -> Result<HashMap<String, String>, ParseError> {
     let mut map = HashMap::new();
     let chars: Vec<char> = rest.chars().collect();
@@ -149,7 +175,7 @@ pub fn parse_key_values(rest: &str) -> Result<HashMap<String, String>, ParseErro
 
     while i < len {
         // Skip whitespace
-        while i < len && chars[i].is_whitespace() {
+        while i < len && is_wire_whitespace(chars[i]) {
             i += 1;
         }
         if i >= len {
@@ -158,7 +184,7 @@ pub fn parse_key_values(rest: &str) -> Result<HashMap<String, String>, ParseErro
 
         // Read key (up to '=')
         let key_start = i;
-        while i < len && chars[i] != '=' && !chars[i].is_whitespace() {
+        while i < len && chars[i] != '=' && !is_wire_whitespace(chars[i]) {
             i += 1;
         }
         if i >= len || chars[i] != '=' {
@@ -215,7 +241,7 @@ pub fn parse_key_values(rest: &str) -> Result<HashMap<String, String>, ParseErro
         } else {
             // Unquoted value (until next whitespace)
             let val_start = i;
-            while i < len && !chars[i].is_whitespace() {
+            while i < len && !is_wire_whitespace(chars[i]) {
                 i += 1;
             }
             let value: String = chars[val_start..i].iter().collect();
@@ -243,14 +269,17 @@ fn require_int_field(kv: &HashMap<String, String>, field: &str) -> Result<i64, P
 }
 
 /// Parse one line of the wire protocol into a `WireEvent`.
+///
+/// A line that is empty once whitespace (`is_wire_whitespace`) is trimmed
+/// from it is `ParseError::EmptyLine`.
 pub fn parse_line(line: &str) -> Result<WireEvent, ParseError> {
-    let line = line.trim();
+    let line = line.trim_matches(is_wire_whitespace);
     if line.is_empty() {
         return Err(ParseError::EmptyLine);
     }
 
     // Split into event type and the rest
-    let (event_type, rest) = match line.find(char::is_whitespace) {
+    let (event_type, rest) = match line.find(is_wire_whitespace) {
         Some(pos) => (&line[..pos], &line[pos..]),
         None => (line, ""),
     };
@@ -776,5 +805,209 @@ mod tests {
             parse_line(r#"WRITE content="unterminated"#).unwrap_err(),
             ParseError::UnterminatedQuote
         ));
+    }
+
+    // The protocol's whitespace is the space, the tab, the newline and the
+    // carriage return, and nothing else: only those end a bare value, end a
+    // key or the event type, or are trimmed from the line. The recorders
+    // quote a value when the shell's `[[:space:]]` matches in it, which in
+    // the C locale matches no byte of a multibyte character, and in glibc's
+    // UTF-8 locales leaves out U+0085, U+00A0, U+2007 and U+202F; so values
+    // holding these characters reach the writer bare (a thousands separator
+    // under `LC_NUMERIC=fr_FR.UTF-8` is U+202F; text from a web page often
+    // holds U+00A0). Read up to `char::is_whitespace`, the Unicode
+    // `White_Space` property, such a value was cut short or read as empty,
+    // or left a malformed pair that dropped its line: a dropped `START`
+    // loses the whole recording.
+
+    /// Every character `char::is_whitespace` accepts except the four the
+    /// protocol separates on: the ASCII vertical tab and form feed (which
+    /// the recorders quote anyway, and which another producer may write
+    /// bare), U+0085, U+00A0, U+1680, U+2000 to U+200A, U+2028, U+2029,
+    /// U+202F, U+205F and U+3000.
+    /// See: https://www.unicode.org/Public/UCD/latest/ucd/PropList.txt
+    /// (`White_Space`) and
+    /// https://doc.rust-lang.org/std/primitive.char.html#method.is_whitespace
+    fn whitespace_that_does_not_separate() -> Vec<char> {
+        let chars: Vec<char> = (0..=u32::from(char::MAX))
+            .filter_map(char::from_u32)
+            .filter(|&c| c.is_whitespace() && !matches!(c, ' ' | '\t' | '\n' | '\r'))
+            .collect();
+        // The ones a recorder writes bare in a UTF-8 locale too must be
+        // among them, or the tests below would check less than they claim.
+        for expected in ['\u{0085}', '\u{00A0}', '\u{2007}', '\u{202F}'] {
+            assert!(
+                chars.contains(&expected),
+                "U+{:04X} is not `char::is_whitespace`",
+                u32::from(expected)
+            );
+        }
+        chars
+    }
+
+    /// One line of each event that carries text, with `text` written bare
+    /// in every text field (and in a path, at its end), paired with the
+    /// event the line must parse to.
+    fn lines_with_bare_text(text: &str) -> Vec<(String, WireEvent)> {
+        let path = format!("/tmp/{text}");
+        vec![
+            (
+                format!("START p=1 seq=1 program={path} shell=bash shell_version=5.2.21"),
+                WireEvent::Start {
+                    program: path.clone(),
+                    shell: "bash".to_string(),
+                    shell_version: Some("5.2.21".to_string()),
+                },
+            ),
+            (
+                format!("PATH p=1 seq=2 file={path}"),
+                WireEvent::Path { file: path.clone() },
+            ),
+            (
+                format!("FUNC p=1 seq=3 name={text} file={path} line=3"),
+                WireEvent::Func {
+                    name: text.to_string(),
+                    file: path.clone(),
+                    line: 3,
+                },
+            ),
+            (
+                format!("STEP p=1 seq=4 file={path} line=4"),
+                WireEvent::Step {
+                    file: path.clone(),
+                    line: 4,
+                },
+            ),
+            (
+                format!("ARG p=1 seq=5 name=1 value={text} type=s"),
+                WireEvent::Arg {
+                    name: "1".to_string(),
+                    value: text.to_string(),
+                    type_flag: "s".to_string(),
+                },
+            ),
+            (
+                format!("CALL p=1 seq=6 name={text}"),
+                WireEvent::Call {
+                    name: text.to_string(),
+                },
+            ),
+            (
+                format!("VAR p=1 seq=7 name=x value={text} type=s"),
+                WireEvent::Var {
+                    name: "x".to_string(),
+                    value: text.to_string(),
+                    type_flag: "s".to_string(),
+                },
+            ),
+            (
+                format!("WRITE p=1 seq=8 content={text}"),
+                WireEvent::Write {
+                    content: text.to_string(),
+                },
+            ),
+            (
+                format!("ERROR p=1 seq=9 cmd={text} status=1"),
+                WireEvent::Error {
+                    cmd: text.to_string(),
+                    status: 1,
+                },
+            ),
+        ]
+    }
+
+    /// A bare value holding a no-break space is read whole, as the line
+    /// text and as the bytes `x=$'a\xc2\xa0b'` puts on the wire. It was
+    /// read as `a`, followed by the malformed pair `b type=s`, and the line
+    /// was dropped.
+    #[test]
+    fn test_parse_bare_value_with_no_break_space() {
+        let expected = WireEvent::Var {
+            name: "x".to_string(),
+            value: "a\u{00A0}b".to_string(),
+            type_flag: "s".to_string(),
+        };
+        assert_eq!(
+            parse_line("VAR name=x value=a\u{00A0}b type=s"),
+            Ok(expected.clone())
+        );
+
+        let mut reader = io::BufReader::new(&b"VAR name=x value=a\xc2\xa0b type=s\n"[..]);
+        let line = read_event_line(&mut reader, &mut Vec::new())
+            .unwrap()
+            .unwrap();
+        assert_eq!(parse_line(&line), Ok(expected));
+    }
+
+    /// Every other `White_Space` character is part of a bare value, in
+    /// every field that carries text: inside it, as the whole of it, and at
+    /// either end of it, also where it ends the line.
+    #[test]
+    fn test_parse_bare_text_holding_whitespace_that_does_not_separate() {
+        for ws in whitespace_that_does_not_separate() {
+            for text in [format!("a{ws}b"), ws.to_string(), format!("{ws}a{ws}")] {
+                for (line, expected) in lines_with_bare_text(&text) {
+                    assert_eq!(
+                        parse_line(&line),
+                        Ok(expected),
+                        "U+{:04X} in {line:?}",
+                        u32::from(ws)
+                    );
+                }
+            }
+        }
+    }
+
+    /// Nor does such a character end a key or the event type, or make a
+    /// line blank: a line of nothing else is not an event of any type.
+    #[test]
+    fn test_whitespace_that_does_not_separate_ends_no_key_or_event_type() {
+        for ws in whitespace_that_does_not_separate() {
+            let key = format!("{ws}k{ws}");
+            assert_eq!(
+                parse_key_values(&format!("{key}=v x=y")),
+                Ok(HashMap::from([
+                    (key, "v".to_string()),
+                    ("x".to_string(), "y".to_string()),
+                ])),
+                "U+{:04X} around a key",
+                u32::from(ws)
+            );
+            for line in [format!("EXIT{ws}code=0"), format!("{ws}EXIT code=0")] {
+                let event_type = line.split(' ').next().unwrap().to_string();
+                assert_eq!(
+                    parse_line(&line),
+                    Err(ParseError::UnknownEventType(event_type)),
+                    "U+{:04X} in {line:?}",
+                    u32::from(ws)
+                );
+            }
+            assert_eq!(
+                parse_line(&ws.to_string()),
+                Err(ParseError::UnknownEventType(ws.to_string())),
+                "a line of U+{:04X} alone",
+                u32::from(ws)
+            );
+        }
+    }
+
+    /// The four separators still separate the event type and the pairs,
+    /// any number of them in a row, and are trimmed from either end of the
+    /// line; a line of nothing else is blank.
+    #[test]
+    fn test_parse_ascii_whitespace_separates() {
+        assert_eq!(
+            parse_line("\t\r\n VAR\tname=x \t\r\nvalue=1  type=i \t\r\n"),
+            Ok(WireEvent::Var {
+                name: "x".to_string(),
+                value: "1".to_string(),
+                type_flag: "i".to_string(),
+            })
+        );
+        assert_eq!(
+            parse_line("WRITE content=a\tb"),
+            Err(ParseError::MalformedKeyValue("b".to_string()))
+        );
+        assert_eq!(parse_line(" \t\r\n"), Err(ParseError::EmptyLine));
     }
 }

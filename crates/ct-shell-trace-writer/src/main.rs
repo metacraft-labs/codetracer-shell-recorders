@@ -159,13 +159,12 @@ fn main() {
             }
         };
 
-        // Skip empty lines
-        if line.trim().is_empty() {
-            continue;
-        }
-
         let event = match wire_protocol::parse_line(&line) {
             Ok(e) => e,
+            // A blank line carries no event. The parser says which lines are
+            // blank, so the writer has one notion of whitespace, the wire
+            // protocol's (`str::trim` would also skip a line of U+00A0).
+            Err(wire_protocol::ParseError::EmptyLine) => continue,
             Err(e) => {
                 eprintln!(
                     "ct-shell-trace-writer: warning: line {}: parse error: {}",
