@@ -371,7 +371,13 @@ _ct_function_returned() {
     if (( $1 != 0 && _ct_zerr_done )); then
         _ct_keep_zerr_done=1
     fi
-    if _ct_in_tracked_function "$2"; then
+    # `_ct_in_tracked_function`, inline: while an `exit` is pending, zsh
+    # ends this function as soon as a function it calls returns (see
+    # `_ct_deferred_fn_returns`), and the frame would not be closed.
+    if (( _ct_frames_subshell == ZSH_SUBSHELL &&
+          ${#_ct_frame_depths} > _ct_subshell_base &&
+          _ct_frame_depths[-1] == $2 )) &&
+       [[ "${_ct_frame_kinds[-1]}" == f ]]; then
         _ct_fn_exit_lost_depth=$2
         _ct_fn_exit_lost_name="${funcstack[2]}"
         return 0
@@ -416,10 +422,23 @@ _ct_run_deferred_fn_returns() {
     local -a _ct_entries
     _ct_entries=("${_ct_deferred_fn_returns[@]}")
     _ct_deferred_fn_returns=()
+    local -a _ct_e
     for _ct_entry in "${_ct_entries[@]}"; do
-        if (( ! _ct_exit_emitted && ! _ct_subshell_closed )); then
-            _ct_close_function_frame ${=_ct_entry}
+        (( _ct_exit_emitted || _ct_subshell_closed )) && continue
+        _ct_e=(${=_ct_entry})
+        # An early run (see `_ct_fn_exit_lost_depth`): the function, at
+        # depth _ct_e[2], still has the innermost open frame. It closes no
+        # frame; the function's next DEBUG or ZERR trap sets the recorder's
+        # EXIT trap again. Tested inline, as in `_ct_function_returned`.
+        if (( _ct_frames_subshell == ZSH_SUBSHELL &&
+              ${#_ct_frame_depths} > _ct_subshell_base &&
+              _ct_frame_depths[-1] == _ct_e[2] )) &&
+           [[ "${_ct_frame_kinds[-1]}" == f ]]; then
+            _ct_fn_exit_lost_depth=$_ct_e[2]
+            _ct_fn_exit_lost_name="${_ct_entry#* * }"
+            continue
         fi
+        _ct_close_function_frame $_ct_e[1] $_ct_e[2]
     done
     return 0
 }
@@ -2010,7 +2029,7 @@ _ct_fn_exit_trap="${_ct_fn_exit_action}"$'\n_ct_function_trap_end'
 # (`_ct_is_recorder_action`).
 _ct_fn_exit_composed_prefix='_ct_fn_exit_status=$?
 if (( _ct_fn_exit_status == 0 )); then
-_ct_deferred_fn_returns+=("0 ${#funcstack[@]}")
+_ct_deferred_fn_returns+=("0 ${#funcstack[@]} ${funcstack[@]:0:1}")
 _ct_run_script_EXIT=2
 _ct_script_status_EXIT=0
 _ct_keep_zerr_done=0

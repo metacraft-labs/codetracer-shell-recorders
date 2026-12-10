@@ -1527,6 +1527,56 @@ fn test_zsh_err_return_through_always_at_top_level_ends_the_script() {
     );
 }
 
+/// As above, with an EXIT trap of the script's in the function: zsh runs
+/// the trap, composed with the recorder's, with `$?` 0 at the end of the
+/// `always` block, and that early run must be noted like the one of the
+/// recorder's own trap, so that the caller still returns.
+#[test]
+fn test_zsh_err_return_leaves_the_caller_of_a_function_with_an_exit_trap() {
+    require_zsh!();
+    let shell = &common::ZSH;
+    let stem = "err_return_through_always_with_exit_trap";
+    let native = common::native_stdout(shell, stem);
+    assert!(
+        !native.contains("(wrong)")
+            && native.contains("after m_cmd: 1\n")
+            && native.contains("after n_two: 1\n"),
+        "native output: {native:?}"
+    );
+    common::assert_stream_balanced(shell, stem);
+    common::record_like_native(shell, stem);
+}
+
+/// The same at the top level of the script: ERR_RETURN ends it with
+/// status 1 after the function returns.
+#[test]
+fn test_zsh_err_return_through_always_with_exit_trap_at_top_level_ends_the_script() {
+    require_zsh!();
+    common::check_exit_action_sets_exit_code(
+        &common::ZSH,
+        "err_return_through_always_with_exit_trap_top_level",
+        1,
+        7,
+    );
+}
+
+/// An `exit` three functions deep in a command substitution and in a
+/// subshell closes every frame it unwinds: while the `exit` is pending,
+/// zsh ends the recorder's per-function EXIT trap as soon as a function it
+/// calls returns, so the trap must close the frame before any such call.
+#[test]
+fn test_zsh_exit_three_functions_deep_in_subshells_closes_every_frame() {
+    require_zsh!();
+    let shell = &common::ZSH;
+    let stem = "exit_unwinds_three_functions_in_subshells";
+    common::assert_stream_balanced(shell, stem);
+    let out = common::record_like_native(shell, stem);
+    let calls = common::recorded_calls(out.path());
+    common::assert_calls(&calls, "a", 2, &[5, 5]);
+    common::assert_calls(&calls, "b", 3, &[5, 5]);
+    common::assert_calls(&calls, "c", 4, &[5, 5]);
+}
+
 #[test]
 fn test_zsh_script_exit_trap_is_chained() {
     require_zsh!();
