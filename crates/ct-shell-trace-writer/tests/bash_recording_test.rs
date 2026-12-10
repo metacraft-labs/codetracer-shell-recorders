@@ -1810,9 +1810,11 @@ fn test_bash_suite_runs_on_the_expected_bash() {
 /// `_CT_BASH_RECORDER_TEST_PIPELINE_STATUS_LOST`, so that the warning is
 /// checked on the Bash the suite runs on, which has the fix: forced to 1,
 /// the warning is printed once, the script still runs to its exit, and the
-/// variable does not reach the script; forced to 0, and with the probe
-/// itself (every Bash the suite runs on keeps the status), nothing is
-/// printed.
+/// variable does not reach the script (the fixture prints it as it sees it,
+/// and the recorder never records a variable inherited from its
+/// environment, so only the script's own output can show it); forced to 0,
+/// and with the probe itself (every Bash the suite runs on keeps the
+/// status), nothing is printed.
 #[test]
 fn test_bash_pipeline_status_loss_is_warned_about() {
     const WARNING: &str = "loses the status of pipeline elements while a DEBUG trap is set";
@@ -1820,7 +1822,11 @@ fn test_bash_pipeline_status_loss_is_warned_about() {
     let shell = &common::BASH;
     let script = shell.fixture("exit_zero");
 
-    let forced = common::run_recorder_with_env(shell, &script, &[(FORCE, "1")]);
+    let forced = common::run_recorder_with_env(
+        shell,
+        &shell.fixture("print_pipeline_status_override"),
+        &[(FORCE, "1")],
+    );
     assert_eq!(
         forced.stderr.matches(WARNING).count(),
         1,
@@ -1840,7 +1846,10 @@ fn test_bash_pipeline_status_loss_is_warned_about() {
         forced.events
     );
     assert!(
-        !forced.events.iter().any(|e| e.contains(FORCE)),
+        forced
+            .events
+            .iter()
+            .any(|e| e.starts_with("WRITE ") && e.contains("override=unset")),
         "the variable must not reach the script: {:#?}",
         forced.events
     );

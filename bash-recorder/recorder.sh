@@ -2493,7 +2493,9 @@ _ct_emit_step() {
                 local _ct_rendered="" _ct_qv="" _ct_out_cmd="$3"
                 _ct_rendered=$(builtin trap - DEBUG ERR RETURN EXIT; _ct_in_trap=1; eval "exec ${_ct_events_fd}>&-"; eval "$_ct_out_cmd" 2>/dev/null) || _ct_rendered="$_ct_out_cmd"
                 # A step held back is written by the ERR or RETURN handler
-                # (see `_ct_comsub_dangles`).
+                # (see `_ct_comsub_dangles`). The DEBUG trap writes the
+                # others, and runs this too: one more fork per output step,
+                # on the releases that need it only.
                 _ct_forget_comsub
                 _ct_inline_quote "$_ct_rendered"
                 printf 'WRITE content=%s\n' "$_ct_qv" >&"$_ct_events_fd"
@@ -3688,11 +3690,32 @@ _ct_script_action_last=0
 # `$?` before the `return`, and keeps it here.
 # See: https://git.savannah.gnu.org/cgit/bash.git/tree/trap.c?h=bash-4.3 (_run_trap_internal)
 _ct_err_action_return_status=-1
-if (( BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 4 )); then
-    _ct_return_jump_keeps_status=1
-else
-    _ct_return_jump_keeps_status=0
-fi
+
+# Whether this Bash behaves so (1), probed rather than decided by version
+# number, as the trap behaviours above are: in a command substitution, with
+# a DEBUG trap and the recorder's `functrace` and `errtrace`, an ERR action
+# `(exit 5); return 7` returns from a function whose `false` failed, and
+# the status the function ends with is printed: 5 where the jump keeps the
+# `$?` the `return` saw, 7 where the `return` sets it. The action clears
+# the ERR trap first, so that no ERR action runs again at the top level
+# and the shared trap status of Bash 4.2 (see `_ct_err_status_lost`)
+# cannot reach the printed `$?`; `errexit` is turned off so that the
+# function's failure does not end the probe before it prints. No recorder
+# trap is set yet.
+# shellcheck disable=SC2016 # expanded by the probe
+_ct_probe=$(
+    set +o errexit -o functrace -o errtrace
+    _ct_probe_f() {
+        false
+    }
+    builtin trap ':' DEBUG
+    builtin trap 'builtin trap - ERR; (exit 5); return 7' ERR
+    _ct_probe_f
+    printf %s "$?"
+)
+_ct_return_jump_keeps_status=0
+[[ "$_ct_probe" == 5 ]] && _ct_return_jump_keeps_status=1
+unset _ct_probe
 
 # Set while the script's DEBUG action runs. Bash runs no DEBUG or RETURN
 # trap inside a DEBUG action, but it runs the ERR trap.
