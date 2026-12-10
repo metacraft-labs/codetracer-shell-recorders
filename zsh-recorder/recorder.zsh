@@ -869,7 +869,7 @@ _ct_zshexit_first() {
         return 0
     fi
     _ct_restore_script_options $_ct_hooks_status && :
-    _ct_run_script_hooks
+    _ct_run_script_hooks "${zshexit_functions[@]}"
     _ct_exit_finish
     return 0
 }
@@ -885,13 +885,14 @@ _ct_exit_finish() {
     _ct_emit_exit "${_ct_exit_action_status:-$_ct_exit_action_entry_status}"
 }
 
-# Run the hooks of `zshexit_functions` but the recorder's, in order, with
-# `$?` at `_ct_hooks_status`, as zsh would, and then keep zsh from running
-# them again (see `_ct_zshexit_first`): they are removed, at the exit. In
-# the script's options.
+# Run the hooks named by the arguments (those of `zshexit_functions`) but
+# the recorder's, in order, with `$?` at `_ct_hooks_status`, as zsh would,
+# and then keep zsh from running any hook of `zshexit_functions` again (see
+# `_ct_zshexit_first`): they are removed, at the exit. In the script's
+# options.
 _ct_run_script_hooks() {
     local _ct_h
-    for _ct_h in "${zshexit_functions[@]}"; do
+    for _ct_h in "$@"; do
         [[ "$_ct_h" == _ct_zshexit_hook ]] && continue
         if (( ${+functions[$_ct_h]} )); then
             # An `exit` in an earlier hook ended that hook only.
@@ -900,7 +901,9 @@ _ct_run_script_hooks() {
             "$_ct_h"
         fi
     done
-    _ct_suppress_script_hooks
+    # Also those run here that a hook took out of the array: zsh may hold a
+    # copy of it that still names them (see `_ct_exit_through_hooks`).
+    _ct_suppress_script_hooks "$@"
 }
 
 # Note the script's options, for `_ct_restore_script_options`: called in
@@ -1068,15 +1071,33 @@ _ct_exit_action_failed() {
 # (`_ct_exit_action_teardown` removes them).
 _ct_run_exit_action() {
     emulate -L zsh
-    setopt nolocaltraps
     local _ct_keep=${3:-0}
     _ct_exit_action_id=$1
-    _ct_exit_action_entry_status=$2
+    {
+        _ct_exit_action_setup "$2"
+        _ct_exit_action_traps=(EXIT "$1")
+        _ct_exit_action_list "$1"
+    } always {
+        emulate -L zsh
+        (( _ct_keep )) || _ct_exit_action_teardown
+    }
+}
+
+# Put in place what lets the recorder see what the script's code run at the
+# exit does (its EXIT action, `zshexit`, the hooks of `zshexit_functions`),
+# with the shell exiting with status $1 so far: the recorder's `exit`
+# function (`_ct_exit_function`), which sets `_ct_exit_action_status`, and
+# the DEBUG and ZERR traps of the action (`_ct_exit_continue_action`,
+# `_ct_exit_action_failed`). `_ct_exit_action_teardown` removes them.
+_ct_exit_action_setup() {
+    emulate -L zsh
+    setopt nolocaltraps
+    _ct_exit_action_entry_status=$1
     _ct_exit_action_status=""
     _ct_exit_action_stop_depth=-1
     _ct_exit_action_top_exit=0
     _ct_exit_action_try_error=0
-    _ct_exit_action_traps=(EXIT "$1")
+    _ct_exit_action_traps=()
     # A function of the script's named `exit` stays what `exit` runs; the
     # status of an `exit` it makes is then not seen.
     if (( ! ${+functions[exit]} )); then
@@ -1084,17 +1105,11 @@ _ct_run_exit_action() {
         _ct_exit_function_defined=1
     fi
     _ct_exit_action_running=1
-    {
-        # The recorder's traps were removed (`_ct_stop_recording`), and no
-        # trap of the script's runs inside its EXIT action: these two are
-        # the only ones while it runs.
-        builtin trap -- "$_ct_exit_continue_action" DEBUG
-        builtin trap -- '_ct_exit_action_failed $? "${funcstack[@]:0:2}"' ZERR
-        _ct_exit_action_list "$1"
-    } always {
-        emulate -L zsh
-        (( _ct_keep )) || _ct_exit_action_teardown
-    }
+    # The recorder's traps were removed (`_ct_stop_recording`), and no
+    # trap of the script's runs inside its EXIT action or the zshexit hooks:
+    # these two are the only ones while they run.
+    builtin trap -- "$_ct_exit_continue_action" DEBUG
+    builtin trap -- '_ct_exit_action_failed $? "${funcstack[@]:0:2}"' ZERR
 }
 
 # Remove the recorder's `exit` function and traps of the action.
@@ -1259,13 +1274,14 @@ _ct_exit_action_list() {
 # Stop the script's zshexit hooks: zsh ends the shell after an ERR_EXIT
 # exit without them, unless the EXIT action ends it with an `exit` in its
 # own list. Those in
-# `zshexit_functions` are removed before zsh reaches them; the script's
-# `zshexit` is skipped by `_ct_zshexit_first`.
+# `zshexit_functions`, and those named by the arguments, are removed before
+# zsh reaches them; the script's `zshexit` is skipped by
+# `_ct_zshexit_first`.
 _ct_suppress_script_hooks() {
     emulate -L zsh
     local _ct_h
     _ct_exit_hooks_suppressed=1
-    for _ct_h in "${zshexit_functions[@]}"; do
+    for _ct_h in "${zshexit_functions[@]}" "$@"; do
         [[ "$_ct_h" == _ct_zshexit_hook ]] && continue
         (( ${+functions[$_ct_h]} )) && unfunction -- "$_ct_h"
     done
@@ -1297,7 +1313,8 @@ _ct_suppress_script_hooks() {
 # See: https://zsh.sourceforge.io/Doc/Release/Functions.html#Hook-Functions
 _ct_zshexit_hook() {
     local _ct_code=$? _ct_id
-    if [[ -n "$_ct_shell_exit_pending" ]] && (( ZSH_SUBSHELL == 0 && ! _ct_exit_probing && ! _ct_options_saved )); then
+    local -a _ct_later
+    if (( ZSH_SUBSHELL == 0 && ! _ct_exit_probing && ! _ct_options_saved && ! _ct_exit_emitted )); then
         _ct_save_script_options
     fi
     emulate -L zsh
@@ -1354,8 +1371,38 @@ _ct_zshexit_hook() {
         }
         return 0
     fi
+    # No EXIT action: zsh runs the hooks after the recorder's entry (the
+    # script's own, added with `zshexit_functions+=(...)`) once this one
+    # returns, and an `exit` there still sets the status the process exits
+    # with. zsh iterates over a copy of the array, so they are run from here
+    # instead (`_ct_exit_through_hooks`), where the recorder sees their
+    # `exit`, and the EXIT event is written after the last of them.
+    _ct_later=("${(@)zshexit_functions[${zshexit_functions[(ie)_ct_zshexit_hook]}+1,-1]}")
+    if (( ${#_ct_later} > 0 )); then
+        _ct_stop_recording
+        _ct_exit_through_hooks "$_ct_code" "${_ct_later[@]}"
+        return 0
+    fi
     _ct_emit_exit "$_ct_code"
     return 0
+}
+
+# For a script without an EXIT action, from the recorder's zshexit hook:
+# run the hooks named by the arguments, those after the recorder's in
+# `zshexit_functions`, with `$?` at $1, the status the shell is exiting
+# with, and then write the EXIT event, with the status the last `exit` of
+# a hook set, or $1. An `exit` in a hook ends that hook only, as it does
+# natively (see `_ct_exit_continue_action`), and the hooks after it still
+# run. The hooks run under the script's options
+# (`_ct_restore_script_options`), as in `_ct_zshexit_first`.
+_ct_exit_through_hooks() {
+    setopt localoptions noerrexit noerrreturn
+    _ct_hooks_status=$1
+    shift
+    _ct_exit_action_setup "$_ct_hooks_status"
+    _ct_restore_script_options $_ct_hooks_status && :
+    _ct_run_script_hooks "$@"
+    _ct_exit_finish
 }
 # Registered before the variable baseline below, so that the recorder's own
 # `zshexit_functions` entry is not reported as a variable of the script.

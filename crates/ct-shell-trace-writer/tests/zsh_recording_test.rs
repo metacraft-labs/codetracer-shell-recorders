@@ -1653,6 +1653,24 @@ fn test_zsh_exit_action_exit_in_a_hook_lets_the_next_hooks_run() {
     common::check_exit_action_sets_exit_code(&common::ZSH, "trap_exit_hook_calls_exit", 9, 8);
 }
 
+/// Without an EXIT action, an `exit` in a hook of `zshexit_functions` run
+/// after the script's own `exit` sets the status the process exits with,
+/// and the EXIT event says that status, not the script's.
+#[test]
+fn test_zsh_exit_in_a_hook_without_exit_action_sets_the_exit_code() {
+    require_zsh!();
+    common::check_exit_action_sets_exit_code(&common::ZSH, "zshexit_hook_calls_exit", 6, 9);
+}
+
+/// Without an EXIT action, a hook that takes the next one out of
+/// `zshexit_functions` does not stop it: zsh runs the hooks the array held
+/// when they started, each once.
+#[test]
+fn test_zsh_hook_rewriting_the_hooks_without_exit_action_runs_each_once() {
+    require_zsh!();
+    common::check_exit_action_sets_exit_code(&common::ZSH, "zshexit_hook_rewrites_hooks", 6, 8);
+}
+
 /// An `exit` in an `always` block of the EXIT action ends that block.
 #[test]
 fn test_zsh_exit_action_exit_in_an_always_block_ends_it() {
