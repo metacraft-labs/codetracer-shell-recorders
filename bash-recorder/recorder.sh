@@ -8,11 +8,21 @@
 # was started (an exported SHELLOPTS can turn it on, as for a direct run),
 # before the recorder turns it on for its own ERR trap below. The script's
 # ERR action runs only where it does without the recorder (see "The
-# script's own `errtrace`").
-case $- in
-    *E*) _ct_script_errtrace=1 ;;
-    *) _ct_script_errtrace=0 ;;
-esac
+# script's own `errtrace`"). In the shell Bash 4 re-enters the recorder in
+# (see "Give the script its own `$0`"), `$-` cannot tell: when SHELLOPTS is
+# exported, that shell starts with the option the first one turned on below
+# for the recorder. The first shell's answer is passed on instead
+# (`_ct_reentered_errtrace`, 0 or 1).
+if [[ -n "${_ct_reentered_with_argv0:-}" &&
+      ( "${_ct_reentered_errtrace-}" == 0 || "${_ct_reentered_errtrace-}" == 1 ) ]]; then
+    _ct_script_errtrace=$_ct_reentered_errtrace
+    unset _ct_reentered_errtrace
+else
+    case $- in
+        *E*) _ct_script_errtrace=1 ;;
+        *) _ct_script_errtrace=0 ;;
+    esac
+fi
 
 set -o functrace    # DEBUG trap inherited by functions
 set -o errtrace     # the recorder's ERR trap inherited by functions
@@ -70,7 +80,7 @@ fi
 _ct_reentry_command='source "$1" "$0" "${@:2}"'
 if (( BASH_VERSINFO[0] < 5 )); then
     if [[ -z "${_ct_reentered_with_argv0:-}" ]]; then
-        exec "$BASH" -c "_ct_reentered_with_argv0=1; $_ct_reentry_command" \
+        exec "$BASH" -c "_ct_reentered_with_argv0=1; _ct_reentered_errtrace=$_ct_script_errtrace; $_ct_reentry_command" \
             "$_ct_target_script" "$_ct_recorder_file" "$@"
     fi
     unset BASH_EXECUTION_STRING
@@ -478,8 +488,9 @@ _ct_handler_pid=0
 # (bash puts a `source` frame on FUNCNAME for `source` and `.`), and the
 # command of the caller's that opened it: the step last recorded at the
 # caller's depth when the frame's CALL was written (see `_ct_return_trap`),
-# and the script's ERR action the frame put aside, or nothing (see "The
-# script's own `errtrace`").
+# the script's ERR action the frame put aside, or nothing, and the script's
+# `errtrace` when the function ran `local -`, or nothing (see "The script's
+# own `errtrace`").
 #
 # Every RETURN the recorder writes pops one entry, so the event stream holds
 # exactly one RETURN per CALL. A subshell (`( ... )`, `$( ... )`) inherits a
@@ -491,6 +502,7 @@ _ct_frame_names=()
 _ct_frame_kinds=()
 _ct_frame_cmds=()
 _ct_frame_errs=()
+_ct_frame_opts=()
 
 # Who closes a frame. A function's frame is closed by the RETURN trap, which
 # bash runs in the returning function's own shell, subshell or not, before
@@ -2432,9 +2444,8 @@ _ct_frame_status() {
 #
 # The recorder keeps `errtrace` on for itself, so that its own ERR trap
 # records every failure, inside functions and subshells too, and keeps the
-# script's own setting apart (`_ct_script_errtrace`), as it does with the
-# script's `functrace`. The script's ERR action then runs where Bash runs it
-# without the recorder:
+# script's own setting apart, in `_ct_script_errtrace`. The script's ERR
+# action then runs where Bash runs it without the recorder:
 #
 # - A function the script calls without `errtrace` runs without the
 #   script's ERR action: the action is put aside as its frame opens
@@ -2446,6 +2457,15 @@ _ct_frame_status() {
 # - A subshell started without the script's `errtrace` runs no ERR action
 #   of its parent's (`_ct_err_hidden`) until it sets one, and lists it.
 #
+# - `local -` in a function (Bash 4.4 and later; `declare -` and
+#   `typeset -` too where this Bash saves the options for them,
+#   `_ct_has_declare_dash`) makes Bash put the function's caller's options
+#   back as it returns. Under the recorder the
+#   options it saves always have `errtrace` on (the recorder's), so the
+#   restore changes nothing Bash shows: the DEBUG trap keeps the script's
+#   `errtrace` of that moment in the frame (`_ct_note_local_options`, into
+#   `_ct_frame_opts`), and `_ct_pop_frame` makes it the script's again.
+#
 # The script's setting is read where Bash keeps it, not parsed from the
 # commands that change it. A `set` or `shopt` command (`set -E`, `set -eE`,
 # `set +o errtrace`, `shopt -s extdebug`, which turns `errtrace` on in Bash
@@ -2453,9 +2473,23 @@ _ct_frame_status() {
 # has it: the DEBUG trap before it turns the option off when the script has
 # it off (`_ct_errtrace_probe`), and the next of the recorder's handlers
 # reads what the command left in `$-`, and turns it on again
-# (`_ct_track_errtrace`). Bash runs no DEBUG trap for the commands of the
-# script's own DEBUG action: `errtrace` turned off there is seen at the next
-# handler, turned on there it is not.
+# (`_ct_track_errtrace`). The command is recognised after assignments
+# (`X=1 set -E`), after `builtin`, `command` and `command -p`, and with a
+# backslash before either name. Bash runs no DEBUG trap for the commands of
+# the script's own DEBUG action: `errtrace` turned off there is seen at the
+# next handler, turned on there it is not.
+#
+# What the script can still tell apart:
+#
+# - `set -o`, `set +o` and `shopt -o` report the script's `errtrace` as the
+#   script has it, but `$-`, `[[ -o errtrace ]]` and `$SHELLOPTS` report the
+#   recorder's, which is always on.
+# - No function frame opens, so the action is not put aside, for a function
+#   called from the script's own DEBUG, ERR or RETURN action, and after the
+#   script runs `set +T`. A failing command in the script's RETURN action
+#   under `set -T` runs the ERR action Bash would not run yet. On Bash 5,
+#   after `shopt -u extdebug`, the failures inside a function still run the
+#   action (the recorder warns about that mode).
 
 # Set by the DEBUG trap before a `set` or `shopt` command: the next handler
 # reads the script's `errtrace` from `$-`.
@@ -2492,12 +2526,111 @@ _ct_err_restore_always=1
 [[ "$_ct_probe" == *"'x'"* ]] && _ct_err_restore_always=0
 unset _ct_probe
 
+# Whether this Bash has `local -` (Bash 4.4 and later): a function that runs
+# it gets its caller's options back as it returns. Probed with `noglob`,
+# which the function turns off: the caller has it again only where
+# `local -` saved it. Earlier releases refuse `-` as a name, and the
+# function's `set +f` then stays.
+# See: https://www.gnu.org/software/bash/manual/html_node/Bash-Builtins.html (local)
+_ct_probe=$(
+    _ct_probe_g() {
+        local - 2>/dev/null
+        set +f
+    }
+    set -f
+    _ct_probe_g
+    [[ $- == *f* ]] && printf 1
+)
+_ct_has_local_dash=0
+[[ "$_ct_probe" == 1 ]] && _ct_has_local_dash=1
+# Whether `declare -` (and `typeset -`) saves the options as `local -`
+# does (Bash 5.3 refuses `-` there), and whether a second `local -` in the
+# same function saves them again (the last one counts) or not (the first
+# one does; Bash 5.3). Probed the same way.
+_ct_probe=$(
+    _ct_probe_d() {
+        declare - 2>/dev/null
+        set +f
+    }
+    _ct_probe_l() {
+        local - 2>/dev/null
+        set +f
+        local - 2>/dev/null
+    }
+    set -f
+    _ct_probe_d
+    [[ $- == *f* ]] && printf d
+    set -f
+    _ct_probe_l
+    [[ $- == *f* ]] || printf l
+)
+_ct_has_declare_dash=0
+[[ "$_ct_probe" == *d* ]] && _ct_has_declare_dash=1
+_ct_local_dash_last=0
+[[ "$_ct_probe" == *l* ]] && _ct_local_dash_last=1
+unset _ct_probe
+
+# The script's command $1: when it is `local` (or, where this Bash saves
+# the options for it, `declare` or `typeset`) with a `-` operand, run inside
+# a function, keep the script's `errtrace` of this moment in the innermost
+# function's frame (a sourced file's frame may lie above it), so that it is
+# the script's again when that frame closes, as Bash puts the option back
+# (see "The script's own `errtrace`"). A second such command in the same
+# function counts only where this Bash saves the options again
+# (`_ct_local_dash_last`). `case` patterns, not `=~`, which would overwrite
+# the script's BASH_REMATCH.
+_ct_note_local_options() {
+    (( _ct_has_local_dash )) || return 0
+    case " $1 " in
+        " local - "* | " local "*" - "*) ;;
+        " declare - "* | " declare "*" - "* | " typeset - "* | " typeset "*" - "*)
+            (( _ct_has_declare_dash )) || return 0
+            ;;
+        *) return 0 ;;
+    esac
+    local _ct_i=$(( ${#_ct_frame_depths[@]} - 1 ))
+    while (( _ct_i >= 0 )) && [[ "${_ct_frame_kinds[_ct_i]}" != f ]]; do
+        _ct_i=$(( _ct_i - 1 ))
+    done
+    if (( _ct_i >= 0 )) &&
+       { (( _ct_local_dash_last )) || [[ -z "${_ct_frame_opts[_ct_i]-}" ]]; }; then
+        _ct_frame_opts[_ct_i]=$_ct_script_errtrace
+    fi
+    return 0
+}
+
 # Status 0 when $1, the text of a command as BASH_COMMAND shows it, runs the
-# `set` or `shopt` builtin: possibly after `builtin` or `command`, or with a
-# backslash before its name (`\set`, which no alias stands for).
+# `set` or `shopt` builtin: possibly after assignments (`X=1 set -E`), after
+# `builtin`, `command` or `command -p`, or with a backslash before any of
+# those names (`\set`, `\command`, which no alias stands for). An
+# assignment whose value is quoted or expanded is not followed (the command
+# is then not recognised, as before).
 _ct_is_option_command() {
     local IFS=' '
-    _ct_split_command_prefix "$1"
+    local _ct_t=$1 _ct_w
+    while :; do
+        _ct_w=${_ct_t%%[[:space:]]*}
+        case "$_ct_w" in
+            *[\'\"\\\$\`]*) break ;;
+            [A-Za-z_]*=*) ;;
+            *) break ;;
+        esac
+        case "${_ct_w%%=*}" in
+            *[!A-Za-z0-9_]*) break ;;
+        esac
+        [[ "$_ct_t" == *[[:space:]]* ]] || return 1
+        _ct_t=${_ct_t#"$_ct_w"}
+        _ct_t=${_ct_t#"${_ct_t%%[![:space:]]*}"}
+    done
+    _ct_split_command_prefix "${_ct_t#\\}"
+    if (( _ct_cw_prefixed )); then
+        case "$_ct_cw_rest" in
+            -p[[:space:]]*)
+                _ct_cw_rest=${_ct_cw_rest#-p}
+                _ct_cw_rest=${_ct_cw_rest#"${_ct_cw_rest%%[![:space:]]*}"}
+                ;;
+        esac
+    fi
     case "${_ct_cw_rest#\\}" in
         set | set[[:space:]]* | shopt[[:space:]]*) return 0 ;;
     esac
@@ -2572,16 +2705,23 @@ _ct_push_frame() {
         unset '_ct_script_traps[ERR]'
     fi
     _ct_frame_errs+=("$_ct_aside")
+    _ct_frame_opts+=("")
 }
 
 # Close the innermost open frame with status $1.
 _ct_pop_frame() {
     local _ct_last=$(( ${#_ct_frame_depths[@]} - 1 ))
     local _ct_aside=${_ct_frame_errs[_ct_last]-}
+    local _ct_opts=${_ct_frame_opts[_ct_last]-}
     unset "_ct_frame_depths[$_ct_last]" "_ct_frame_names[$_ct_last]" "_ct_frame_kinds[$_ct_last]" \
-        "_ct_frame_cmds[$_ct_last]" "_ct_frame_errs[$_ct_last]"
+        "_ct_frame_cmds[$_ct_last]" "_ct_frame_errs[$_ct_last]" "_ct_frame_opts[$_ct_last]"
     _ct_deferred_pop=-1
     printf 'RETURN status=%d\n' "$1" >&"$_ct_events_fd"
+    # The function ran `local -`: Bash puts its caller's options back, the
+    # script's `errtrace` included (see "The script's own `errtrace`").
+    if [[ -n "$_ct_opts" ]]; then
+        _ct_script_errtrace=$_ct_opts
+    fi
     if [[ -n "$_ct_aside" ]]; then
         _ct_err_put_back "$_ct_aside"
     fi
@@ -2824,16 +2964,24 @@ _ct_debug_trap() {
     # A `set` or `shopt` command, of the script or of one of its trap
     # actions, runs with `errtrace` as the script has it, and the next
     # handler reads what it left (see "The script's own `errtrace`").
+    # An assignment-led command (`X=1 set -E`) is looked at only when it
+    # names `set` or `shopt` somewhere: two linear patterns, not one with
+    # several `*`, which could backtrack on a long command.
+    local _ct_option_candidate=0
     case "$BASH_COMMAND" in
-        set* | shopt* | builtin* | command* | \\*)
-            if _ct_is_option_command "$BASH_COMMAND"; then
-                _ct_errtrace_probe=1
-                if (( ! _ct_script_errtrace )); then
-                    set +o errtrace
-                fi
-            fi
+        set* | shopt* | builtin* | command* | \\*) _ct_option_candidate=1 ;;
+        [A-Za-z_]*=*)
+            case "$BASH_COMMAND" in
+                *set* | *shopt*) _ct_option_candidate=1 ;;
+            esac
             ;;
     esac
+    if (( _ct_option_candidate )) && _ct_is_option_command "$BASH_COMMAND"; then
+        _ct_errtrace_probe=1
+        if (( ! _ct_script_errtrace )); then
+            set +o errtrace
+        fi
+    fi
 
     # A script command: a step a DEBUG trap held back was not one before an
     # ERR action.
@@ -3178,6 +3326,11 @@ _ct_debug_trap() {
     fi
 
     _ct_prev_depth=$_ct_depth
+
+    # `local -` in a function (see "The script's own `errtrace`").
+    case "$_ct_command" in
+        local* | declare* | typeset*) _ct_note_local_options "$_ct_command" ;;
+    esac
 
     # The script's `exit`, in the recorder's own shell: the next DEBUG trap
     # here is the one before the EXIT action (see `_ct_exit_pending`). Not
