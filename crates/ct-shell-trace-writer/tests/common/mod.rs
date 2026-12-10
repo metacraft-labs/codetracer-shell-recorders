@@ -3,10 +3,9 @@
 // recorded at a step back out of a `.ct` container, and the path
 // expectations (see "Path expectations" below).
 //
-// The exit-code claims are identical for both shells (spec
-// `Recording-Backends/Shell-Recorder.md`, "Bash Traps" / "Zsh Traps": the
-// `EXIT` trap records "Program exit with exit code"), so the assertions live
-// here once and each shell's test file calls them with its own recorder,
+// The exit-code claims are identical for both shells (in each, the
+// recorder's `EXIT` trap records the program's exit code), so the assertions
+// live here once and each shell's test file calls them with its own recorder,
 // launcher and fixture directory.
 //
 // No mocks: every helper runs the real shell on the real recorder script and
@@ -250,8 +249,7 @@ pub fn built_writer() -> &'static Path {
 /// left to find one. Its lookup prefers a writer on `PATH`, then a release
 /// build to a debug one, so a test that only rebuilt the debug profile
 /// would otherwise record with whatever release binary an earlier
-/// `just build` left in the tree (codetracer-pm issue
-/// `2026-11-15-shell-recorder-tests-run-a-leftover-release-writer-instead-of-the-one-they-just-built`).
+/// `just build` left in the tree, however old, without saying so.
 /// Every test that records through a launcher starts it here.
 pub fn launcher_command(shell: &Shell) -> Command {
     let writer = built_writer();
@@ -364,20 +362,17 @@ pub fn assert_string(value: Option<&ValueRecord>, expected: &str, what: &str) {
 // String values
 // ============================================================================
 //
-// Codetracer-pm issue
-// `2026-11-15-shell-recorders-record-string-values-in-declare-p-quoting-instead-of-the-value`:
-// the recorders took a value from the text `declare -p` (Bash) or
-// `typeset -p` (Zsh) prints and stripped one pair of outer quotes, so the
+// The recorders used to take a value from the text `declare -p` (Bash) or
+// `typeset -p` (Zsh) prints and strip one pair of outer quotes, so the
 // trace held the shell's quoting (`say \"hi\"`, `cost \$5`, `C:\\dir`,
-// `$'line1\nline2'`) instead of the value. Spec
-// `Recording-Backends/Shell-Recorder.md`, "Variable Capture": the recorded
-// string is the variable's value, byte for byte, and the same in both
-// shells; `CLI/recorders/shell.md`, "Rules": both shells produce
-// interchangeable traces.
+// `$'line1\nline2'`) instead of the value. The recorded string must be the
+// variable's value, byte for byte, and the same in both shells, so that the
+// two shells produce interchangeable traces.
 
 /// The string variables of the `string_values` fixtures, with their values.
-/// The first five are the issue's; the others are further characters the
-/// shells quote, a value whose second line looks like a declaration, and
+/// The first five are the original failing cases; the others are further
+/// characters the shells quote, a value whose second line looks like a
+/// declaration, and
 /// two bytes that are not UTF-8, which a trace String holds as U+FFFD each
 /// (`read_event_line` in wire_protocol.rs).
 pub const STRING_VALUES: &[(&str, &str)] = &[
@@ -503,9 +498,9 @@ pub fn assert_int(value: &ValueRecord, expected: i64, what: &str) {
     }
 }
 
-/// The full set of exit-code claims for one shell. Each assertion maps to
-/// one claim of the issue
-/// `2026-11-15-shell-recorders-emit-no-exit-event-when-the-script-calls-exit`.
+/// The full set of exit-code claims for one shell: the recorder must emit
+/// its `EXIT` event, with the right status, however the script ends,
+/// including when the script calls `exit`. Each assertion maps to one claim.
 pub fn check_exit_codes(shell: &Shell) {
     // A script that runs off its end still gets its EXIT event (regression
     // guard for the pre-existing path).
@@ -576,9 +571,8 @@ pub fn check_exit_codes(shell: &Shell) {
 /// Record the fixture `stem` through the launcher and assert the complete
 /// recording a launcher promises, whatever status the script ends with:
 ///
-/// - the launcher exits with exactly the script's status `status`
-///   (spec `Recorder-CLI-Conventions.md` §6 "Exit Codes": "N — Target
-///   program exit code (pass-through)");
+/// - the launcher exits with exactly the script's status `status`, which
+///   it passes through unchanged;
 /// - the output directory holds the `.ct` container, `symbols.json`,
 ///   `trace_db_metadata.json` and the script's copy under `files/`;
 /// - the writer saw the `EXIT` event (no missing-EXIT warning), and the
@@ -664,11 +658,9 @@ pub fn assert_launcher_records(shell: &Shell, stem: &str, status: i32, exit_line
 }
 
 /// Recording a script that ends with a non-zero status must still write the
-/// trace, and the launcher must still return the script's status (codetracer-pm
-/// issue `2026-11-15-shell-recorders-write-no-trace-when-the-recorded-script-exits-non-zero`;
-/// spec `CLI/recorders/shell.md` "Rules": "The recorded script's exit status
-/// is preserved", and `Recording-Backends/Shell-Recorder.md` "Invocation
-/// Flow" steps 10 and 11, which finalize the trace on any exit).
+/// trace, and the launcher must still return the script's status: the
+/// launcher preserves the recorded script's exit status, and the trace is
+/// finalized however the script exits.
 ///
 /// The control records `simple`, which ends with status 0 at line 5, through
 /// the same assertions, so a failure of the non-zero case cannot come from
@@ -683,13 +675,11 @@ pub fn check_nonzero_exit_keeps_trace(shell: &Shell, stem: &str, status: i32, ex
 // Function return recording
 // ============================================================================
 //
-// Codetracer-pm issue
-// `2026-11-15-shell-recorders-never-close-a-function-called-in-command-substitution`.
-// Spec `Recording-Backends/Shell-Recorder.md`, "Event Mapping": a function
-// that returns produces a `Return` carrying its exit status as an `Int`, and
-// "Subshells and Child Scripts": `$(...)` and `( ... )` are traced. The
-// claims are the same for both shells, so they live here once and each
-// shell's test file calls them.
+// Every call must be closed, including a function called in a command
+// substitution: a function that returns produces a `Return` carrying its
+// exit status as an `Int`, and `$(...)` and `( ... )` are traced like the
+// rest of the script. The claims are the same for both shells, so they live
+// here once and each shell's test file calls them.
 
 /// One recorded call: function name, call depth, and the integer return
 /// value (`None` when the frame was closed without an `Int`, which is what
@@ -839,7 +829,7 @@ pub fn assert_calls(calls: &[RecordedCall], function: &str, depth: u64, statuses
     }
 }
 
-/// The issue's own reproduction: `functions.sh` / `functions.zsh` style
+/// The original reproduction: `functions.sh` / `functions.zsh` style
 /// script calling a function in `$(...)` three times in a loop.
 pub fn check_function_in_command_substitution_is_closed(shell: &Shell) {
     assert_stream_balanced(shell, "cmdsubst_loop");
@@ -964,9 +954,9 @@ pub fn check_exit_in_command_substitution(shell: &Shell) {
 }
 
 /// `exit` inside a function in the recorder's own shell writes no `RETURN`
-/// for that function: the `EXIT` event closes it, with the exit status
-/// (spec "Script Exit"). Both after another command of the function and as
-/// its first command.
+/// for that function: the `EXIT` event closes it, with the script's exit
+/// status. Both after another command of the function and as its first
+/// command.
 pub fn check_main_shell_exit_in_function_writes_no_return(shell: &Shell) {
     for stem in ["exit_in_function", "exit_first_in_function"] {
         assert_main_shell_exit_writes_no_return(shell, stem);
@@ -1054,12 +1044,10 @@ pub fn check_and_list_calls(shell: &Shell) {
 // Traps set by the recorded script
 // ============================================================================
 //
-// Codetracer-pm issue
-// `2026-11-15-shell-recorders-lose-events-when-the-script-sets-its-own-err-or-debug-trap`.
-// Spec `Recording-Backends/Shell-Recorder.md`, "Limitations", "Signal
-// Handler Conflicts": "If the script sets its own `DEBUG`, `RETURN`/`EXIT`,
-// or `ERR`/`ZERR` traps ..., the recorder must chain them carefully to
-// preserve script behavior while still capturing events."
+// A script may set its own `DEBUG`, `RETURN`/`EXIT`, or `ERR`/`ZERR` traps,
+// which would replace the recorder's. The recorder must chain them so that
+// the script behaves as it does without the recorder and the recorder still
+// captures its events.
 //
 // Two claims per fixture: the recorder keeps capturing (the events the
 // recorder's own traps produce are all there), and the script behaves as it
@@ -1214,7 +1202,7 @@ pub fn record_like_native(shell: &Shell, stem: &str) -> TempDir {
     out
 }
 
-/// The issue's first reproduction: two failing commands with the script's
+/// The first reproduction: two failing commands with the script's
 /// own `ERR` / `ZERR` trap set between them. Both failures are recorded,
 /// once each, in the raw stream and in the trace, and the script's handler
 /// still runs (`handled`).
@@ -1229,7 +1217,7 @@ pub fn check_script_err_trap_keeps_capturing(shell: &Shell) {
         run.events.join("\n")
     );
     // The script's own handler still runs. `record_like_native` compares
-    // with the native run; this names the issue's assertion directly.
+    // with the native run; this names the handler's output directly.
     assert!(
         native_stdout(shell, "trap_err").contains("handled"),
         "{}: the fixture's own handler must print `handled` natively",
@@ -1245,7 +1233,7 @@ pub fn check_script_err_trap_keeps_capturing(shell: &Shell) {
     );
 }
 
-/// The issue's second reproduction: a script that sets a `DEBUG` trap at
+/// The second reproduction: a script that sets a `DEBUG` trap at
 /// line 3 still has a step for each of lines 4, 5 and 6, in the raw stream
 /// and in the trace.
 pub fn check_script_debug_trap_keeps_capturing(shell: &Shell) {
@@ -1365,12 +1353,9 @@ pub fn check_script_exit_trap(shell: &Shell) {
     record_like_native(shell, "trap_exit");
 }
 
-/// codetracer-pm issues
-/// `2026-11-16-bash-recorder-exit-event-keeps-the-old-code-when-the-scripts-exit-trap-calls-exit`
-/// and `2026-11-24-zsh-recorder-exit-event-keeps-the-old-code-when-the-scripts-exit-trap-calls-exit`:
-/// the `EXIT` event carries the status the process exits with (spec
-/// `Recording-Backends/Shell-Recorder.md`, "Script Exit"), also when the
-/// script's own `EXIT` action changes it. For the fixture `stem`, whose
+/// The `EXIT` event must carry the status the process exits with, also when
+/// the script's own `EXIT` action changes it by calling `exit` (the event
+/// must not keep the old code). For the fixture `stem`, whose
 /// `EXIT` action makes the shell exit with `status`:
 ///
 /// - natively, the fixture exits with `status`, so the fixture shows what
@@ -1427,13 +1412,11 @@ fn normalize_fixture_path(bytes: &[u8], fixture: &Path) -> String {
     text
 }
 
-/// codetracer-pm issue
-/// `2026-11-15-shell-recorders-print-their-event-stream-to-the-terminal-when-the-script-uses-fd-3`:
-/// the script is sourced into the recorder's shell, so a script that
+/// The script is sourced into the recorder's shell, so a script that
 /// redirects or closes descriptor 3 for its own use must not take the
-/// recorder's event channel with it (spec
-/// `Recording-Backends/Shell-Recorder.md`, "Interactive Preservation": the
-/// trace channel is "invisible to the script and the user").
+/// recorder's event channel with it, nor see its event stream printed to
+/// the terminal: the trace channel must stay invisible to the script and
+/// the user.
 ///
 /// For the fixture `stem` (five lines; line 2 does something to FD 3, line
 /// 4 assigns `x=1`), recorded through the launcher:
@@ -1474,12 +1457,10 @@ pub fn check_script_fd3_does_not_touch_the_trace_channel(shell: &Shell, stem: &s
 // Paths and function names that need quoting on the wire
 // ============================================================================
 //
-// Codetracer-pm issue
-// `2026-11-15-shell-recorders-cannot-record-a-script-whose-path-contains-a-space`.
-// The wire protocol ends an unquoted value at the first whitespace and
-// carries a value with whitespace, `"` or `\` double-quoted, with `\"` and
-// `\\` escapes (module comment of `src/wire_protocol.rs`; spec
-// `Recording-Backends/Shell-Recorder.md`, "Wire Protocol (FD 3)"). A path
+// A script whose path contains a space must be recordable. The wire
+// protocol ends an unquoted value at the first whitespace and carries a
+// value with whitespace, `"` or `\` double-quoted, with `\"` and `\\`
+// escapes (module comment of `src/wire_protocol.rs`). A path
 // or a function name is a value like any other: the recorders must quote
 // it, or `START`, `PATH`, `FUNC`, `STEP` and `CALL` fail to parse and no
 // trace is written.
@@ -1661,8 +1642,8 @@ pub fn assert_records_exact_paths(
         .map(|i| reader.path(i).expect("path entry"))
         .collect();
     // A path the recorder left relative means something only in the
-    // directory the script was in when it was recorded (codetracer-pm issue
-    // `2026-11-15-shell-recorders-record-a-relatively-sourced-file-by-its-relative-path-and-may-not-copy-it`).
+    // directory the script was in when it was recorded, and the file it
+    // names may not be found or copied into the trace folder.
     for path in &paths {
         assert!(
             Path::new(path).is_absolute(),
@@ -1701,7 +1682,7 @@ fn shebang(shell: &Shell) -> String {
     format!("#!/usr/bin/env {}\n", shell.interpreter)
 }
 
-/// The issue's reproduction: a three-line script in a directory named
+/// The original reproduction: a three-line script in a directory named
 /// `dir_name` is recorded with its exact path, and the raw stream parses
 /// line by line and names no other path.
 ///
@@ -1859,17 +1840,16 @@ pub fn check_records_function_in_dir_with_space(
 
 // A file sourced by a relative path is recorded by its absolute path, the
 // one the relative path named in the working directory the script had when
-// it sourced the file (codetracer-pm issue
-// `2026-11-15-shell-recorders-record-a-relatively-sourced-file-by-its-relative-path-and-may-not-copy-it`;
-// spec `Recording-Backends/Shell-Recorder.md`, "Wire Protocol (FD 3)" and
-// "Trace Folder Structure"). Each script changes into an absolute directory
-// before it sources, so the working directory differs from the launcher's,
-// and changes to `/` before it calls the sourced function, so a path
-// resolved at any later step than the file's first would be wrong.
+// it sourced the file, so that the trace's path table and the copy of the
+// file in the trace folder do not depend on that working directory. Each
+// script changes into an absolute directory before it sources, so the
+// working directory differs from the launcher's, and changes to `/` before
+// it calls the sourced function, so a path resolved at any later step than
+// the file's first would be wrong.
 
 /// How a relative-source check's main script reaches the sourced file.
 pub enum RelativeSource {
-    /// The issue's reproduction: `cd <proj>/lib; source ./helpers.<ext>`.
+    /// The original reproduction: `cd <proj>/lib; source ./helpers.<ext>`.
     DotSlash,
     /// A path with `..` and `.` components to fold:
     /// `cd <proj>/sub; source ../lib/./helpers.<ext>`.
@@ -2211,13 +2191,13 @@ pub const DEFECT_EVENTS_AFTER_EXIT: &str =
     "DEFECT STILL PRESENT: a background job that outlives the script writes events after EXIT";
 
 /// A recorded background subshell that outlives the script (it sleeps 1 s;
-/// the script exits at once) and then runs a command. "Script Exit" in
-/// `Shell-Recorder.md`: the recorder writes EXIT "exactly once, as the last
-/// event of the stream, however the script ends". The recorder is run the
-/// way the launcher runs it, with FD 3 on a file; `run_recorder` returns only
-/// when every holder of the captured stdout and stderr has closed them, so
-/// the stream is complete when it is read. With `drain_first`, the script
-/// waits for the job before it exits (the control).
+/// the script exits at once) and then runs a command. The recorder must
+/// write EXIT exactly once, as the last event of the stream, however the
+/// script ends. The recorder is run the way the launcher runs it, with FD 3
+/// on a file; `run_recorder` returns only when every holder of the captured
+/// stdout and stderr has closed them, so the stream is complete when it is
+/// read. With `drain_first`, the script waits for the job before it exits
+/// (the control).
 fn check_exit_is_last_with_a_late_job(shell: &Shell, drain_first: bool, failure: &str) {
     let dir = TempDir::new().expect("failed to create temp dir");
     let marker = dir.path().join("late-job-ran");
@@ -2277,9 +2257,8 @@ pub fn check_exit_is_last_when_a_job_outlives_the_script(shell: &Shell) {
 //
 // Each recorder captures the script's variables at a step without asking the
 // shell for every variable it has (bash-recorder/recorder.sh and
-// zsh-recorder/recorder.zsh, "Variable capture"; spec
-// `Recording-Backends/Shell-Recorder.md`, "Variable Capture"). A
-// selection variable makes it take a full listing at every step instead, the
+// zsh-recorder/recorder.zsh, "Variable capture"). A selection variable
+// makes it take a full listing at every step instead, the
 // way both recorders worked before, which is the reference: every other way
 // must record exactly the same events, step by step.
 

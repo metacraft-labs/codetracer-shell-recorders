@@ -395,10 +395,9 @@ mod tests {
         );
     }
 
-    /// Paths and function names are quoted like any other value
-    /// (codetracer-pm issue
-    /// `2026-11-15-shell-recorders-cannot-record-a-script-whose-path-contains-a-space`):
-    /// a space, a tab, a `"` and a `\` reach the event whole.
+    /// Paths and function names are quoted like any other value, so a
+    /// script whose path holds a space can be recorded: a space, a tab, a
+    /// `"` and a `\` reach the event whole.
     #[test]
     fn test_parse_quoted_paths_and_names() {
         let path = "/tmp/my scripts/we\"ird\\dir/tab\there.sh";
@@ -618,12 +617,10 @@ mod tests {
         );
     }
 
-    // Codetracer-pm issue
-    // `2026-11-15-shell-recorders-record-string-values-in-declare-p-quoting-instead-of-the-value`:
-    // a value with a newline must reach the trace, and the line protocol
-    // cannot carry a raw one. Spec `Recording-Backends/Shell-Recorder.md`,
-    // "Wire Protocol (FD 3)", "Value Quoting": a newline is written `\n`
-    // inside the double quotes.
+    // A string value must reach the trace as the value itself, not in the
+    // shell's quoting, and that includes a value with a newline, which the
+    // line protocol cannot carry raw: a newline is written `\n` inside the
+    // double quotes.
     #[test]
     fn test_parse_quoted_newline_escape() {
         let event = parse_line(r#"VAR name=multi value="line1\nline2" type=s"#).unwrap();
