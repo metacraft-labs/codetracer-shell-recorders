@@ -8,11 +8,10 @@
 # a test that returns early as passed. Only
 # CODETRACER_ALLOW_GRACEFUL_TEST_SKIPPING=false turns that into a failure, and
 # the gate used to leave it unset, so a run that asserted nothing reported
-# "All cross-repo tests passed" (codetracer-pm issue
-# 2026-11-15-shell-recorders-cross-repo-gate-passes-when-the-flow-tests-skipped).
-# The rules held here are codetracer-pm spec/Testing/Cross-Repo-CI-Integration.md,
-# "Downstream Breakage Responsibility" (no zero-test or skipped-test run) and
-# "Test Counter Line" (the TEST-COUNTS line and its counts).
+# "All cross-repo tests passed".
+# The rules held here: a run with no executed test or with a skipped test is
+# a failure, and the script ends with a TEST-COUNTS line whose counts say what
+# ran.
 #
 # Each case runs a byte-identical copy of the script in a scratch workspace and
 # asserts its exit status, its last line, and the environment it gave cargo:
@@ -24,7 +23,7 @@
 #      `false`;
 #   3. a test printed the harness's "SKIPPED (NOT VERIFIED)" marker and cargo
 #      counted it as passed anyway: the gate rejects it as a skip (the log of
-#      the issue's own gate-function measurement);
+#      the original failure, as measured on the gate function);
 #   3b. the same with codetracer's other skip writer, origin_dap_gate's
 #      "*** SKIPPED (NOT VERIFIED): ..." banner: rejected as a skip;
 #   4. control: both tests ran and passed: the gate passes;
@@ -264,7 +263,7 @@ expect_no_raw_summary() {
 both_false=$'bash_flow_integration=false\nzsh_flow_integration=false'
 both_tests=(FAKE_CARGO_SCENARIO_bash_flow_integration FAKE_CARGO_SCENARIO_zsh_flow_integration)
 
-# 1. The issue's end-to-end case: no launcher where the tests look, caller
+# 1. The original end-to-end failure: no launcher where the tests look, caller
 #    environment clean.
 run_gate missing-prereq yes "${both_tests[0]}=missing-prereq" "${both_tests[1]}=missing-prereq" -- all
 expect_status "missing prerequisite" 1
@@ -280,8 +279,9 @@ expect_status "caller sets the variable to true" 1
 expect_env "caller sets the variable to true" "${both_false}"
 expect_last_line "caller sets the variable to true" "TEST-COUNTS: executed=2 passed=0 failed=2 skipped=0"
 
-# 3. A skip marker in a log cargo reports as passed (the issue's gate-function
-#    measurement): rejected even if the harness ignored the variable.
+# 3. A skip marker in a log cargo reports as passed (the original failure, as
+#    measured on the gate function): rejected even if the harness ignored the
+#    variable.
 run_gate marker-anyway yes "${both_tests[0]}=marker-anyway" "${both_tests[1]}=marker-anyway" -- all
 expect_status "skipped test counted as passed by cargo" 1
 expect_no_success_claim "skipped test counted as passed by cargo"

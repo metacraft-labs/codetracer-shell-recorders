@@ -1,14 +1,13 @@
 #!/usr/bin/env bash
 # Benchmark: what a recorded step costs, for the Bash and the Zsh recorder.
 #
-# The specification (codetracer-pm `spec/Recording-Backends/Shell-Recorder.md`,
-# "Performance Overhead") bounds the recorder's own cost per step, and says it
-# does not grow with the variables the script did not create. Both recorders
+# The recorder's own cost per step must stay within a fixed bound (a recorded
+# run is meant to be roughly 10-100x slower than a direct one, not more), and
+# must not grow with the variables the script did not create. Both recorders
 # once parsed a listing of every variable the shell had at every step, about
 # 10-70 ms a step on a shell with two hundred variables and more with more,
-# which slowed a loop of 2000 additions from 0.01 s to 30-140 s (codetracer-pm
-# issue `2026-11-15-shell-recorders-slow-a-loop-down-by-four-orders-of-
-# magnitude-where-the-spec-says-10-to-100x`).
+# which slowed a loop of 2000 additions from 0.01 s to 30-140 s, four orders
+# of magnitude.
 #
 # For each shell this runs that loop:
 #

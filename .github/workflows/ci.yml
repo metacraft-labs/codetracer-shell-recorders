@@ -38,7 +38,7 @@ jobs:
       - name: Setup dev env
         # setup-dev-env installs nix and clones trace-format siblings
         # adjacent to this checkout. Pass explicit refs so pull-request CI
-        # does not depend on a repo-workspaces lock for the base commit.
+        # does not depend on a private workspace lock for the base commit.
         uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
         with:
           env-flavor: nix
@@ -77,7 +77,7 @@ jobs:
       - name: Lint
         run: dev-exec just lint
 
-      # The recorders' cost per step against the spec's bound, with a direct
+      # The recorders' cost per step against a fixed bound, with a direct
       # run of the same loop as the control (tests/bench_recorder_step_cost.sh).
       - name: Benchmark the recorders' step cost
         run: dev-exec just bench

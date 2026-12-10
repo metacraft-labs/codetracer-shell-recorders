@@ -43,8 +43,8 @@ TRACE_MAIN_SRC="${REPO_ROOT}/crates/ct-shell-trace-writer/src/main.rs"
 # Build the trace writer and assert on that build, never on a binary found
 # in target/: target/debug can be from another revision when
 # CARGO_TARGET_DIR points cargo elsewhere, and target/release from an
-# earlier `just build` (codetracer-pm issue
-# 2026-11-15-shell-recorder-tests-run-a-leftover-release-writer-instead-of-the-one-they-just-built).
+# earlier `just build`; the tests once ran such a leftover release writer
+# instead of the one they had just built.
 # Cargo's build report names the executable it built; the build is a no-op
 # when it is current, and the verifier doubles as a smoke test that the
 # binary still builds.
