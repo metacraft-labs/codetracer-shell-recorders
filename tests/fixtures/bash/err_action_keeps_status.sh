@@ -9,6 +9,8 @@ false | ( exit 5 )
 echo "pipeline -> $?"
 for _ in 1 2; do ( exit 6 ); done
 echo "loop -> $?"
+# `functrace` on, so that `f` runs the RETURN action set outside it.
+set -T
 trap 'echo "ret st=$?"' RETURN
 f() { ( exit 4 ); }
 f

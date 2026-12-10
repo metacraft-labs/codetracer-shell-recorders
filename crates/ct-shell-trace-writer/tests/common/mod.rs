@@ -1214,6 +1214,50 @@ pub fn record_like_native(shell: &Shell, stem: &str) -> TempDir {
     out
 }
 
+/// The fixture `stem` run as its user runs it: as a script file
+/// (`bash <file>`), from the repository root, with no option added. Unlike
+/// `native_output`, whose run turns on the options the Bash recorder sets
+/// for itself (`functrace`, `errtrace`, `extdebug`), this shows what one
+/// of those options changes in what the script does.
+pub fn plain_output(shell: &Shell, stem: &str) -> Output {
+    Command::new(shell.interpreter)
+        .current_dir(repo_root())
+        .arg(shell.fixture(stem))
+        .output()
+        .expect("failed to run the fixture as a plain script")
+}
+
+/// Record the fixture `stem` with the launcher and assert that the
+/// recorded script prints the same on standard output and on standard
+/// error (the path the script is named by normalised), and exits with the
+/// same status, as the plain run (`plain_output`). Returns the launcher's
+/// output directory.
+pub fn record_like_plain(shell: &Shell, stem: &str) -> TempDir {
+    let fixture = shell.fixture(stem);
+    let plain = plain_output(shell, stem);
+    let (out, output) = run_launcher(shell, &fixture);
+    let stderr = normalize_fixture_path(&output.stderr, &fixture);
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&plain.stdout),
+        "{} {stem}: the recorded script must print what it prints without the recorder; stderr={stderr}",
+        shell.interpreter
+    );
+    assert_eq!(
+        stderr,
+        normalize_fixture_path(&plain.stderr, &fixture),
+        "{} {stem}: the recorded script must report on standard error what it reports without the recorder",
+        shell.interpreter
+    );
+    assert_eq!(
+        output.status.code(),
+        plain.status.code(),
+        "{} {stem}: the recorded script must exit with the status it exits with without the recorder; stderr={stderr}",
+        shell.interpreter
+    );
+    out
+}
+
 /// The issue's first reproduction: two failing commands with the script's
 /// own `ERR` / `ZERR` trap set between them. Both failures are recorded,
 /// once each, in the raw stream and in the trace, and the script's handler
