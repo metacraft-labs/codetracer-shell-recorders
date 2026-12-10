@@ -10,8 +10,8 @@ outer() {
     echo "outer not reached"
 }
 inner() {
-    trap 'echo "inner cleanup, status $?"; rm -f -- "$scratch"' EXIT
-    scratch=$(mktemp)
+    trap 'echo "inner cleanup of $scratch, status $?"; unset scratch' EXIT
+    scratch="inner scratch"
     false || exit 4
 }
 ( outer )
