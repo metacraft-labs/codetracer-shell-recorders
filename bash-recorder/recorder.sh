@@ -4,8 +4,18 @@
 # recorder moves that channel to a free descriptor of 10 or above before the
 # script runs (see `_ct_events_fd` below).
 
+# Whether the script has `errtrace` (`set -E`) of its own: as this shell
+# was started (an exported SHELLOPTS can turn it on, as for a direct run),
+# before the recorder turns it on for its own ERR trap below. The script's
+# ERR action runs only where it does without the recorder (see "The
+# script's own `errtrace`").
+case $- in
+    *E*) _ct_script_errtrace=1 ;;
+    *) _ct_script_errtrace=0 ;;
+esac
+
 set -o functrace    # DEBUG trap inherited by functions
-set -o errtrace     # ERR trap inherited by functions
+set -o errtrace     # the recorder's ERR trap inherited by functions
 shopt -s extdebug   # Required for DEBUG trap in functions + RETURN trap
 
 # The path of this file, by which the traps tell the recorder's own commands
@@ -467,7 +477,9 @@ _ct_handler_pid=0
 # it, its name, its kind, `f` for a function and `s` for a sourced file
 # (bash puts a `source` frame on FUNCNAME for `source` and `.`), and the
 # command of the caller's that opened it: the step last recorded at the
-# caller's depth when the frame's CALL was written (see `_ct_return_trap`).
+# caller's depth when the frame's CALL was written (see `_ct_return_trap`),
+# and the script's ERR action the frame put aside, or nothing (see "The
+# script's own `errtrace`").
 #
 # Every RETURN the recorder writes pops one entry, so the event stream holds
 # exactly one RETURN per CALL. A subshell (`( ... )`, `$( ... )`) inherits a
@@ -478,6 +490,7 @@ _ct_frame_depths=()
 _ct_frame_names=()
 _ct_frame_kinds=()
 _ct_frame_cmds=()
+_ct_frame_errs=()
 
 # Who closes a frame. A function's frame is closed by the RETURN trap, which
 # bash runs in the returning function's own shell, subshell or not, before
@@ -2404,22 +2417,174 @@ _ct_frame_status() {
     fi
 }
 
+# The script's own `errtrace`
+# ---------------------------
+#
+# Bash runs the ERR trap of a shell inside a function it calls, and inside a
+# subshell or command substitution it starts, only under `errtrace`
+# (`set -E`). Without it, a function starts with no ERR trap (`trap -p ERR`
+# lists none there) and gets its caller's back as it returns, and a subshell
+# runs none of its parent's (it still lists it). So the trap runs for a
+# function, subshell or command substitution that fails as a whole, but not
+# for a failure inside one, unless that one set a trap itself.
+# See: https://www.gnu.org/software/bash/manual/html_node/The-Set-Builtin.html (-E)
+#      https://git.savannah.gnu.org/cgit/bash.git/tree/execute_cmd.c (execute_function)
+#
+# The recorder keeps `errtrace` on for itself, so that its own ERR trap
+# records every failure, inside functions and subshells too, and keeps the
+# script's own setting apart (`_ct_script_errtrace`), as it does with the
+# script's `functrace`. The script's ERR action then runs where Bash runs it
+# without the recorder:
+#
+# - A function the script calls without `errtrace` runs without the
+#   script's ERR action: the action is put aside as its frame opens
+#   (`_ct_push_frame`, into `_ct_frame_errs`), and put back as the frame
+#   closes (`_ct_pop_frame`), unless the function set an action of its own
+#   (an ignored one, `trap '' ERR`, included), which Bash then keeps. Bash
+#   4.0 to 4.3 put the caller's back over the function's own
+#   (`_ct_err_restore_always`). The failures inside it are still recorded.
+# - A subshell started without the script's `errtrace` runs no ERR action
+#   of its parent's (`_ct_err_hidden`) until it sets one, and lists it.
+#
+# The script's setting is read where Bash keeps it, not parsed from the
+# commands that change it. A `set` or `shopt` command (`set -E`, `set -eE`,
+# `set +o errtrace`, `shopt -s extdebug`, which turns `errtrace` on in Bash
+# 5, or options given by an expansion) runs with `errtrace` as the script
+# has it: the DEBUG trap before it turns the option off when the script has
+# it off (`_ct_errtrace_probe`), and the next of the recorder's handlers
+# reads what the command left in `$-`, and turns it on again
+# (`_ct_track_errtrace`). Bash runs no DEBUG trap for the commands of the
+# script's own DEBUG action: `errtrace` turned off there is seen at the next
+# handler, turned on there it is not.
+
+# Set by the DEBUG trap before a `set` or `shopt` command: the next handler
+# reads the script's `errtrace` from `$-`.
+_ct_errtrace_probe=0
+# The shell `_ct_err_hidden` was worked out for: a handler that runs in
+# another one runs in a subshell started since, before any command of it.
+_ct_err_scope_pid=$BASHPID
+# 1 in a subshell started without the script's `errtrace` (or in one of its
+# own subshells), until the subshell sets or resets its ERR action.
+_ct_err_hidden=0
+# The ERR action the recorder's ERR trap was last composed with (see
+# `_ct_install_trap`).
+_ct_err_composed=""
+
+# Whether Bash puts the caller's ERR trap back when a function that ran
+# without it returns even after the function set one of its own (1), or
+# only when it has none then (0). Bash 4.0, 4.2 and 4.3.48 do the first,
+# Bash 5.2 the second (measured, with a function that runs `trap x ERR`:
+# `x` is left set on 5.2 only; execute_cmd.c, `execute_function`, restores
+# the trap by `set_error_trap`, later by `maybe_set_error_trap`). Probed, as
+# the trap behaviours above are, in a command substitution with
+# `errtrace` off.
+# shellcheck disable=SC2016 # nothing here is expanded later
+_ct_probe=$(
+    set +o errtrace
+    _ct_probe_g() {
+        builtin trap 'x' ERR
+    }
+    builtin trap ':' ERR
+    _ct_probe_g
+    builtin trap -p ERR
+)
+_ct_err_restore_always=1
+[[ "$_ct_probe" == *"'x'"* ]] && _ct_err_restore_always=0
+unset _ct_probe
+
+# Status 0 when $1, the text of a command as BASH_COMMAND shows it, runs the
+# `set` or `shopt` builtin: possibly after `builtin` or `command`, or with a
+# backslash before its name (`\set`, which no alias stands for).
+_ct_is_option_command() {
+    local IFS=' '
+    _ct_split_command_prefix "$1"
+    case "${_ct_cw_rest#\\}" in
+        set | set[[:space:]]* | shopt[[:space:]]*) return 0 ;;
+    esac
+    return 1
+}
+
+# Take the script's `errtrace` from `$-` and turn the option on again for
+# the recorder (see "The script's own `errtrace`"). Called first by each of
+# the recorder's handlers when a `set` or `shopt` command ran since the last
+# one (`_ct_errtrace_probe`), when `errtrace` is off, or in a shell other
+# than `_ct_err_scope_pid`: a subshell no command of which has run yet, so
+# that `$-` still has the option Bash started it with. Without `errtrace`
+# Bash started it with no ERR trap at all: the recorder's is set again, and
+# the script's action stays hidden there, as it does when the option was on
+# only for the recorder.
+_ct_track_errtrace() {
+    local _ct_on=0
+    [[ $- == *E* ]] && _ct_on=1
+    if (( BASHPID != _ct_err_scope_pid )); then
+        _ct_err_scope_pid=$BASHPID
+        if (( ! _ct_on )); then
+            if [[ -n "${_ct_installed_traps[ERR]+x}" ]]; then
+                builtin trap -- "${_ct_installed_traps[ERR]}" ERR
+            fi
+            _ct_err_hidden=1
+        elif (( ! _ct_errtrace_probe && ! _ct_script_errtrace )); then
+            _ct_err_hidden=1
+        fi
+    fi
+    if (( _ct_errtrace_probe )); then
+        _ct_errtrace_probe=0
+        _ct_script_errtrace=$_ct_on
+    elif (( ! _ct_on )); then
+        _ct_script_errtrace=0
+    fi
+    if (( ! _ct_on )); then
+        set -o errtrace
+    fi
+}
+
+# The frame of a function that ran with the script's ERR action $1 put
+# aside is closing: the action is the script's again, unless the function
+# set one of its own and this Bash keeps it (see "The script's own
+# `errtrace`"). Not in a subshell that is exiting, which runs no more
+# script commands.
+_ct_err_put_back() {
+    (( _ct_subshell_exiting )) && return 0
+    if (( _ct_err_restore_always )) || [[ -z "${_ct_script_traps[ERR]+x}" ]]; then
+        _ct_script_traps[ERR]=$1
+        # The trap Bash has still runs that action, unless the function set
+        # or reset one.
+        if [[ "$_ct_err_composed" != "$1" ]]; then
+            _ct_install_trap ERR
+        fi
+    fi
+    return 0
+}
+
 # Open a frame: depth $1, name $2, kind $3 (`f` or `s`), opened by the
-# caller's command $4.
+# caller's command $4. A function called without the script's `errtrace`
+# puts the script's ERR action aside until its frame closes (see "The
+# script's own `errtrace`"); a sourced file runs with its caller's.
 _ct_push_frame() {
     _ct_frame_depths+=("$1")
     _ct_frame_names+=("$2")
     _ct_frame_kinds+=("$3")
     _ct_frame_cmds+=("$4")
+    local _ct_aside=""
+    if [[ "$3" == f && -n "${_ct_script_traps[ERR]:-}" ]] &&
+       (( ! _ct_script_errtrace && ! _ct_err_hidden )); then
+        _ct_aside=${_ct_script_traps[ERR]}
+        unset '_ct_script_traps[ERR]'
+    fi
+    _ct_frame_errs+=("$_ct_aside")
 }
 
 # Close the innermost open frame with status $1.
 _ct_pop_frame() {
     local _ct_last=$(( ${#_ct_frame_depths[@]} - 1 ))
+    local _ct_aside=${_ct_frame_errs[_ct_last]-}
     unset "_ct_frame_depths[$_ct_last]" "_ct_frame_names[$_ct_last]" "_ct_frame_kinds[$_ct_last]" \
-        "_ct_frame_cmds[$_ct_last]"
+        "_ct_frame_cmds[$_ct_last]" "_ct_frame_errs[$_ct_last]"
     _ct_deferred_pop=-1
     printf 'RETURN status=%d\n' "$1" >&"$_ct_events_fd"
+    if [[ -n "$_ct_aside" ]]; then
+        _ct_err_put_back "$_ct_aside"
+    fi
 }
 
 # Close every open frame deeper than depth $1, innermost first; $2 is the
@@ -2606,6 +2771,11 @@ _ct_debug_trap() {
     # The line the DEBUG action puts back once this function has returned
     # (see `_ct_recorder_handlers`).
     _ct_trap_line_DEBUG=${BASH_LINENO[0]}
+    # The script's `errtrace` after a `set` or `shopt` command, and in a
+    # subshell's first handler (see `_ct_track_errtrace`).
+    if (( _ct_errtrace_probe || BASHPID != _ct_err_scope_pid )) || [[ $- != *E* ]]; then
+        _ct_track_errtrace
+    fi
 
     # The script's DEBUG action runs only for a command this trap records;
     # every early return below leaves it off.
@@ -2650,6 +2820,20 @@ _ct_debug_trap() {
     esac
 
     [[ "$_ct_file" == "" ]] && return 0
+
+    # A `set` or `shopt` command, of the script or of one of its trap
+    # actions, runs with `errtrace` as the script has it, and the next
+    # handler reads what it left (see "The script's own `errtrace`").
+    case "$BASH_COMMAND" in
+        set* | shopt* | builtin* | command* | \\*)
+            if _ct_is_option_command "$BASH_COMMAND"; then
+                _ct_errtrace_probe=1
+                if (( ! _ct_script_errtrace )); then
+                    set +o errtrace
+                fi
+            fi
+            ;;
+    esac
 
     # A script command: a step a DEBUG trap held back was not one before an
     # ERR action.
@@ -3051,6 +3235,10 @@ _ct_debug_trap() {
 _ct_err_trap() {
     local _ct_status=$?
     _ct_trap_line_ERR=${BASH_LINENO[0]}
+    # See `_ct_debug_trap`.
+    if (( _ct_errtrace_probe || BASHPID != _ct_err_scope_pid )) || [[ $- != *E* ]]; then
+        _ct_track_errtrace
+    fi
     _ct_script_status_ERR=$_ct_status
     local _ct_trapped_cmd
     _ct_trapped_command
@@ -3066,9 +3254,13 @@ _ct_err_trap() {
 
     # From here on the failing command is the script's, so the script's own
     # ERR action runs, after this function returns, as the rest of the trap
-    # action, with `$?` set back to the failing status.
+    # action, with `$?` set back to the failing status. Not where Bash runs
+    # none of the script's without the recorder: in a function called
+    # without the script's `errtrace`, the action is put aside, and in a
+    # subshell started without it, hidden (see "The script's own
+    # `errtrace`"). The failure is recorded all the same.
     local _ct_has_script_action=0
-    if [[ -n "${_ct_script_traps[ERR]:-}" ]]; then
+    if [[ -n "${_ct_script_traps[ERR]:-}" ]] && (( ! _ct_err_hidden )); then
         _ct_has_script_action=1
     fi
     _ct_script_status_ERR=$_ct_status
@@ -3192,6 +3384,10 @@ _ct_return_trap() {
     local _ct_status=$?
     _ct_trap_line_RETURN=${BASH_LINENO[0]}
     _ct_script_status_RETURN=$_ct_status
+    # See `_ct_debug_trap`.
+    if (( _ct_errtrace_probe || BASHPID != _ct_err_scope_pid )) || [[ $- != *E* ]]; then
+        _ct_track_errtrace
+    fi
     # The script's RETURN action runs only for a return this function
     # accepts below; every early return leaves it off.
     _ct_run_script_RETURN=0
@@ -3538,9 +3734,11 @@ _ct_define_exit_function() {
 #   `trap` in POSIX mode (`set -o posix`), where special builtins are found
 #   before functions. A trap of the recorder's replaced that way is reported
 #   at exit (`_ct_report_replaced_traps`).
-# - The script's actions run under the recorder's `functrace`, `errtrace`
-#   and `extdebug`, so they are inherited by functions and subshells as if
-#   the script had run `set -E -T` itself.
+# - The script's DEBUG and RETURN actions run under the recorder's
+#   `functrace` and `extdebug`, so they are inherited by functions and
+#   subshells as if the script had run `set -T` itself. Its ERR action runs
+#   only where Bash runs it under the script's own `errtrace` (see "The
+#   script's own `errtrace`").
 # - Bash runs the DEBUG trap before the action of every RETURN trap, and
 #   the recorder always has one: the script's DEBUG action also runs once
 #   when each function or sourced file returns.
@@ -4086,6 +4284,12 @@ _ct_install_trap() {
     _ct_compose_trap_action "$1"
     _ct_installed_traps[$1]="$_ct_reply"
     builtin trap -- "$_ct_reply" "$1"
+    if [[ "$1" == ERR ]]; then
+        # The action the trap now runs, which runs in this shell even where
+        # the parent's was hidden (see "The script's own `errtrace`").
+        _ct_err_composed=${_ct_script_traps[ERR]-}
+        _ct_err_hidden=0
+    fi
 }
 
 # Set _ct_reply to the action Bash has for condition $1 and return 0, or return

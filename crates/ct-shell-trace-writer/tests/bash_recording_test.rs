@@ -968,7 +968,7 @@ fn test_bash_script_err_trap_with_break() {
     let run = common::assert_stream_balanced(shell, "trap_err_break");
     assert_eq!(
         common::wire_step_lines(&run),
-        [5, 14, 6, 7, 8, 8, 11, 12, 6, 15],
+        [4, 5, 14, 6, 7, 8, 8, 11, 12, 6, 15],
         "step lines; events: {:#?}",
         run.events
     );
@@ -995,7 +995,7 @@ fn test_bash_script_err_trap_with_continue() {
     let run = common::assert_stream_balanced(shell, "trap_err_continue");
     assert_eq!(
         common::wire_step_lines(&run),
-        [6, 15, 7, 8, 9, 9, 8, 9, 9, 12, 13, 7, 16],
+        [5, 6, 15, 7, 8, 9, 9, 8, 9, 9, 12, 13, 7, 16],
         "step lines; events: {:#?}",
         run.events
     );
@@ -1249,6 +1249,49 @@ fn test_bash_script_err_and_return_actions_keep_the_status() {
     let shell = &common::BASH;
     common::assert_stream_balanced(shell, "err_action_keeps_status");
     common::record_like_native(shell, "err_action_keeps_status");
+}
+
+/// The script's ERR action runs where Bash runs it without the recorder,
+/// which depends on the script's own `errtrace`, not on the recorder's.
+/// Without it Bash runs the action for a function, subshell or command
+/// substitution that fails as a whole, but not for a failure inside one
+/// (`caught 1` from the `false` in `f` was printed under the recorder), a
+/// function lists no action and gets its caller's back as it returns, and
+/// a subshell that sets its own runs it. `set -E`, `set -o errtrace` and,
+/// on Bash 5, `shopt -s extdebug` turn it on, `set +E` and
+/// `set +o errtrace` off again; a function entered without it does not get
+/// the action by turning it on. The script's output must be what it is
+/// without the recorder, on every Bash the suite runs on (Bash 4.0 to 4.3
+/// put the caller's action back over one the function set).
+///
+/// The action prints the status, which each function sets apart
+/// (`return 3`, `5`, `6` and `7`), rather than `$LINENO`: after a function
+/// returns, Bash 4.2 under the recorder gives the action a line of the
+/// recorder's own instead of the function's, a difference of its own.
+///
+/// Every failure is still recorded, those whose action Bash does not run
+/// included: the `false` of `f` (line 11), of `k` (21), of `q` and `r`
+/// (34, 35), and that of `p` (29) at each of its four calls, after
+/// `set +E` and `set +o errtrace` too.
+#[test]
+fn test_bash_script_err_action_runs_only_where_bash_runs_it() {
+    let shell = &common::BASH;
+    common::record_like_native(shell, "err_action_scope");
+    let run = common::assert_stream_balanced(shell, "err_action_scope");
+    let lines = common::error_step_lines(&run);
+    for line in [11, 21, 34, 35] {
+        assert!(
+            lines.contains(&line),
+            "the failure at line {line} must be recorded; ERROR step lines {lines:?}; events: {:#?}",
+            run.events
+        );
+    }
+    assert_eq!(
+        lines.iter().filter(|&&line| line == 29).count(),
+        4,
+        "the failure in `p` must be recorded at each of its calls; ERROR step lines {lines:?}; events: {:#?}",
+        run.events
+    );
 }
 
 /// An ERR action left by `break $n`, a count the recorder reads: the
