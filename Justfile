@@ -15,6 +15,7 @@ test: build-ct-print
     just test-bash-4-3
     just verify-cli-convention
     just verify-cross-repo-gate
+    just verify-bench
     just test-bash-cli
     just test-zsh-cli
     just verify-ci-reaches-every-test-recipe
@@ -79,6 +80,13 @@ test-zsh-cli:
 # own, so a slow runner is reported as what it is.
 bench: build
     bash tests/bench_recorder_step_cost.sh
+
+# Verify the benchmark above measures every recorder and fails only on its
+# cost bound: run on a short loop, it passes with a bound no step can reach
+# and fails on the bound when that is 0 ms. Unlike `bench`, it fails for no
+# machine's speed, so `test` runs it. See the script's header.
+verify-bench:
+    bash tests/verify-bench-fails-only-on-the-cost-bound.sh
 
 # Format Rust code
 format-rust:

@@ -14,7 +14,8 @@
 #
 # 1. directly, the control: the time the script itself takes on this machine
 #    now, which is subtracted;
-# 2. under the recorder alone (FD 3 to a file), to count the steps and to say
+# 2. under the recorder alone, given what the launcher gives it (FD 3 to a
+#    file and, for Bash, a scratch directory), to count the steps and to say
 #    which variable listing the recorder used;
 # 3. through the launcher, recorder and trace writer together, with the
 #    environment the benchmark was started with;
@@ -33,6 +34,12 @@
 # the two apart on a shared runner without failing on its noise. Timings
 # are wall-clock (`EPOCHREALTIME`).
 #
+# The loop runs `CT_BENCH_ITERATIONS` times (default 2000). A shorter loop
+# only checks that the benchmark runs through, as
+# tests/verify-bench-fails-only-on-the-cost-bound.sh does: its runs spend more
+# of their time starting up, so their figures are not the ones the bounds are
+# for.
+#
 # Needs Bash 5.0 or later to run (EPOCHREALTIME) and the trace writer built
 # (`just build`). Zsh is benchmarked when it is installed, and said to be
 # skipped by name when it is not.
@@ -44,7 +51,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 MAX_MS="${CT_BENCH_MAX_MS_PER_STEP:-4}"
-ITERATIONS=2000
+ITERATIONS="${CT_BENCH_ITERATIONS:-2000}"
 PAD_VARIABLES=1000
 
 fail() {
@@ -54,6 +61,7 @@ fail() {
 
 [[ -n "${EPOCHREALTIME:-}" ]] || fail "this benchmark needs Bash 5.0 or later (EPOCHREALTIME)"
 [[ "${MAX_MS}" =~ ^[0-9]+([.][0-9]+)?$ ]] || fail "CT_BENCH_MAX_MS_PER_STEP=${MAX_MS} is not a number of milliseconds"
+[[ "${ITERATIONS}" =~ ^[1-9][0-9]*$ ]] || fail "CT_BENCH_ITERATIONS=${ITERATIONS} is not a whole number of iterations above 0"
 
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/ct-recorder-bench-XXXXXX")"
 trap 'rm -rf "${WORK_DIR}"' EXIT
@@ -98,9 +106,13 @@ check_per_step() {
   fi
 }
 
-# bench <shell> <recorder> <launcher> <extension> <listing variable>
+# bench <shell> <recorder> <launcher> <extension> <listing variable> [<scratch directory variable>]
+#
+# The last argument is given for a recorder that takes a scratch directory
+# from whoever runs it, and names the variable that hands it over (the Bash
+# recorder's `_CT_BASH_RECORDER_SCRATCH_DIR`); see "recorder alone" below.
 bench() {
-  local shell="$1" recorder="$2" launcher="$3" ext="$4" listing_var="$5"
+  local shell="$1" recorder="$2" launcher="$3" ext="$4" listing_var="$5" scratch_var="${6:-}"
   local script="${WORK_DIR}/loop.${ext}"
   # shellcheck disable=SC2016 # the loop's expansions are the script's
   printf '#!/usr/bin/env %s\ntotal=0\nfor (( i=0; i<%d; i++ )); do\n    total=$(( total + i ))\ndone\necho "total=$total"\n' \
@@ -111,10 +123,26 @@ bench() {
   control="$(time_us "${shell}" "${script}")"
   [[ "$(cat "${WORK_DIR}/out")" == "${expected}" ]] || fail "${shell} ${script} printed $(cat "${WORK_DIR}/out")"
 
+  # The recorder alone is given what the launcher gives it. For the Bash
+  # recorder that includes a scratch directory for its variable snapshots,
+  # which whoever runs recorder.sh directly creates, names in
+  # `_CT_BASH_RECORDER_SCRATCH_DIR` and removes: the recorder makes none of
+  # its own, since a script that `exec`s would end its shell before it could
+  # remove one, and it refuses to start without one (bash-recorder/recorder.sh,
+  # bash-recorder/launcher.sh). The directory is made and removed outside the
+  # timed command, so that only the recorder is timed.
+  #
   # A selection value the recorder does not know makes it name the listing
   # it uses by default, and use it.
+  local recorder_env=("${listing_var}=default")
+  local scratch_dir="${WORK_DIR}/scratch"
+  if [[ -n "${scratch_var}" ]]; then
+    mkdir "${scratch_dir}"
+    recorder_env+=("${scratch_var}=${scratch_dir}")
+  fi
   local alone steps listing
-  alone="$(time_us env "${listing_var}=default" "${shell}" "${REPO_ROOT}/${recorder}" "${script}" 3>"${WORK_DIR}/events")"
+  alone="$(time_us env "${recorder_env[@]}" "${shell}" "${REPO_ROOT}/${recorder}" "${script}" 3>"${WORK_DIR}/events")"
+  rm -rf "${scratch_dir}"
   steps="$(grep -c '^STEP ' "${WORK_DIR}/events")"
   listing="$(sed -n 's/^recorder\.[a-z]*: variable listing: //p' "${WORK_DIR}/err")"
   ((steps >= ITERATIONS)) || fail "${shell}: only ${steps} steps recorded"
@@ -135,7 +163,8 @@ bench() {
   rm -rf "${WORK_DIR}/trace"
 }
 
-bench bash bash-recorder/recorder.sh bash-recorder/launcher.sh sh _CT_BASH_RECORDER_VAR_LISTING
+bench bash bash-recorder/recorder.sh bash-recorder/launcher.sh sh _CT_BASH_RECORDER_VAR_LISTING \
+  _CT_BASH_RECORDER_SCRATCH_DIR
 if command -v zsh >/dev/null 2>&1; then
   bench zsh zsh-recorder/recorder.zsh zsh-recorder/launcher.zsh zsh _CT_ZSH_RECORDER_VAR_LISTING
 else
