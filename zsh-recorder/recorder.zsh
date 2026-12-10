@@ -306,6 +306,15 @@ _ct_flush_held_returns() {
 # and the caller is at funcstack depth $2. Set by the DEBUG trap with the
 # CALL; runs in the function's own shell, after the function's frame left
 # funcstack.
+#
+# Zsh can also run it before the function returns (see
+# `_ct_fn_exit_lost_depth`): the function is then still on funcstack, at
+# depth $2, and the innermost frame open is its own. That run closes no
+# frame. It may be the end of the function's body, and so its return, or
+# the end of a list in it after which the function goes on; zsh shows no
+# difference. The trap is noted as lost, and the function's next DEBUG or
+# ZERR trap, if one runs before it returns, sets it again
+# (`_ct_fn_exit_trap_due`).
 _ct_function_returned() {
     emulate -L zsh
     # The script's own EXIT trap for this function, if it set one, runs
@@ -334,6 +343,11 @@ _ct_function_returned() {
     (( _ct_exit_emitted || _ct_subshell_closed )) && return 0
     if (( $1 != 0 && _ct_zerr_done )); then
         _ct_keep_zerr_done=1
+    fi
+    if _ct_in_tracked_function "$2"; then
+        _ct_fn_exit_lost_depth=$2
+        _ct_fn_exit_lost_name="${funcstack[2]}"
+        return 0
     fi
     local _ct_n=${#_ct_frame_depths}
     (( _ct_n > 0 )) || return 0
@@ -370,6 +384,29 @@ _ct_function_trap_end() {
     (( _ct_keep_zerr_done )) || return 0
     _ct_keep_zerr_done=0
     false
+}
+
+# Whether the per-function EXIT trap that zsh ran early (see
+# `_ct_fn_exit_lost_depth`) is to be set again by the trap running now, at
+# funcstack depth $1 in function $2: the function is still running and its
+# frame is still open. Returns 0 when it is. The trap set again is the
+# recorder's own (`_ct_fn_exit_trap`): a script EXIT action composed with
+# the one that ran has run with it. The trap must be set by the caller's
+# own list, not here: an EXIT trap set in a function is that function's.
+# Once the function is gone (a shallower command, or its frame closed)
+# nothing is due any more; its frame is then closed by the first DEBUG trap
+# shallower than it (see "Open frames").
+_ct_fn_exit_trap_due() {
+    emulate -L zsh
+    (( _ct_fn_exit_lost_depth )) || return 1
+    if (( $1 < _ct_fn_exit_lost_depth )) ||
+       ! _ct_in_tracked_function "$_ct_fn_exit_lost_depth"; then
+        _ct_fn_exit_lost_depth=0
+        return 1
+    fi
+    (( $1 == _ct_fn_exit_lost_depth )) && [[ "$2" == "$_ct_fn_exit_lost_name" ]] || return 1
+    _ct_fn_exit_lost_depth=0
+    return 0
 }
 
 # Whether the script has a ZERR action set now: zsh's listing shows a ZERR
@@ -1853,6 +1890,30 @@ _ct_zerr_done=0
 _ct_keep_zerr_done=0
 _ct_errexit_here=0
 
+# A function's EXIT trap that zsh ran before the function returned, and so
+# took away: the funcstack depth (0 when there is none) and the name of the
+# function.
+#
+# zsh (5.9) keeps its ZERR flag (`donetrap`) in `execlist`'s `exiting`
+# argument while it runs the DEBUG trap, and does not put the argument
+# back; at the end of the list, `exiting` set runs the EXIT trap there and
+# then clears it (Src/exec.c). So with a DEBUG trap set, a list in which
+# the ZERR trap ran for one command and another command follows runs the
+# function's EXIT trap at its end, inside the function. The recorder's
+# DEBUG and ZERR traps are always set, so under the recorder this happens
+# also to a script that sets neither trap: for one, at the end of the
+# `always` block of a function whose try block failed
+# (`{ false } always { ... }`), after which an ERR_RETURN return of the
+# function ran no EXIT trap of the recorder's. Its commands are what clears the ZERR flag the recorder's
+# ZERR trap set for the failure (see `_ct_function_returned`): without them
+# the caller saw it set, and neither ran ZERR nor applied ERR_RETURN or
+# ERR_EXIT for the function's status. `_ct_function_returned` notes the
+# early run here, and the function's next DEBUG or ZERR trap sets the trap
+# again (`_ct_fn_exit_trap_due`), for the function's real return.
+# See: https://zsh.sourceforge.io/Doc/Release/Options.html#index-ERRRETURN
+_ct_fn_exit_lost_depth=0
+_ct_fn_exit_lost_name=""
+
 # State of the shim and of the trap listing. Declared here, global, so that
 # the shim's assignments, which run in the scope of whatever function the
 # script called `trap` from, neither create nor warn about globals
@@ -2534,6 +2595,16 @@ _ct_debug_action='
                 fi
             fi
 
+            # The EXIT trap of the function this command is in, if zsh ran
+            # it early (see `_ct_fn_exit_lost_depth`): set again before the
+            # command, for the function'\''s return. Before the CALL below,
+            # which opens a new frame at this depth only once the function
+            # that had it is gone.
+            if (( _ct_fn_exit_lost_depth )) &&
+               _ct_fn_exit_trap_due $_ct_depth "${funcstack[1]-}"; then
+                builtin trap -- "$_ct_fn_exit_trap" EXIT
+            fi
+
             # Detect function call: depth increased compared to previous trap invocation
             # At depth >= 2, funcstack[1] is a function name
             if (( _ct_depth > _ct_prev_depth && _ct_depth >= 2 )); then
@@ -2699,6 +2770,13 @@ _ct_zerr_action='
     if [[ -o ksharrays ]]; then
         _ct_ksh_ZERR=1
         unsetopt ksharrays
+    fi
+    # The EXIT trap of the function this failure is in, if zsh ran it early
+    # (see `_ct_fn_exit_lost_depth`): set again here, before zsh applies
+    # ERR_RETURN for the failure and the function returns.
+    if (( _ct_fn_exit_lost_depth )) &&
+       _ct_fn_exit_trap_due ${#funcstack} "${funcstack[1]-}"; then
+        builtin trap -- "$_ct_fn_exit_trap" EXIT
     fi
     _ct_run_script_ZERR=0
     _ct_zerr_exits=0

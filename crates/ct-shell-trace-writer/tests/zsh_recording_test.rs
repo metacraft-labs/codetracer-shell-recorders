@@ -1427,6 +1427,53 @@ fn test_zsh_err_return_still_leaves_the_caller_where_zsh_applies_it() {
     common::record_like_native(shell, "err_return_after_zerr_controls");
 }
 
+// A function that ERR_RETURN leaves through an `always` block, with no ZERR
+// trap of the script's, returns the try block's failure, and ERR_RETURN
+// applies in its caller too. With a DEBUG trap set, zsh 5.9 runs a
+// function's EXIT trap at the end of such an `always` block, inside the
+// function, and then clears it (Src/exec.c, `execlist`), so the recorder's
+// per-function EXIT trap, which clears the ZERR flag its own ZERR trap set
+// (Shell-Recorder.md "Signal Handler Conflicts"), did not run when the
+// function returned, and the caller went on.
+
+/// Each caller shape of the fixture returns after its call, as natively:
+/// the try block's command fails, a function called in it fails, the
+/// `always` block calls a function and fails itself, the try/always list
+/// is the function's last command, it is in a loop, and two callers up.
+/// A function without ERR_RETURN goes on after its `always` block.
+#[test]
+fn test_zsh_err_return_leaves_the_caller_of_a_function_left_through_always() {
+    require_zsh!();
+    let shell = &common::ZSH;
+    let native = common::native_stdout(shell, "err_return_through_always");
+    assert!(
+        !native.contains("(wrong)")
+            && native.contains("k_cmd always\nafter m_cmd: 1\n")
+            && native.contains("k_call always\nafter m_call: 1\n")
+            && native.contains("g runs\nafter m_busy: 1\n")
+            && native.contains("after m_last: 1\n")
+            && native.contains("k_loop always 1\nafter m_loop: 1\n")
+            && native.contains("k_cmd always\nafter n_two: 1\n")
+            && native.ends_with("k_plain goes on\nm_plain goes on\nafter m_plain: 0\nend\n"),
+        "native output: {native:?}"
+    );
+    common::assert_stream_balanced(shell, "err_return_through_always");
+    common::record_like_native(shell, "err_return_through_always");
+}
+
+/// The plainest case, called at the top level of the script: ERR_RETURN
+/// ends the script with status 1 after the function returns, as natively.
+#[test]
+fn test_zsh_err_return_through_always_at_top_level_ends_the_script() {
+    require_zsh!();
+    common::check_exit_action_sets_exit_code(
+        &common::ZSH,
+        "err_return_through_always_top_level",
+        1,
+        7,
+    );
+}
+
 #[test]
 fn test_zsh_script_exit_trap_is_chained() {
     require_zsh!();
