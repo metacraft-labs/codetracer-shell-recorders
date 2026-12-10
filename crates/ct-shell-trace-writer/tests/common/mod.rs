@@ -14,6 +14,7 @@
 // back through the Nim reader.
 #![allow(dead_code)] // each test crate uses a different subset
 
+use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -85,7 +86,12 @@ pub struct RecorderRun {
     /// Holds the event file alive for the caller.
     pub dir: TempDir,
     pub events_file: PathBuf,
+    /// The event lines without their producer fields (see
+    /// `split_producer`), which name a process id and so differ from run
+    /// to run.
     pub events: Vec<String>,
+    /// The event lines as the recorder wrote them.
+    pub wire_lines: Vec<String>,
     pub status: Option<i32>,
     pub stderr: String,
 }
@@ -134,19 +140,72 @@ pub fn run_recorder_with_env(shell: &Shell, script: &Path, env: &[(&str, &str)])
         .expect("failed to run the recorder");
     // Lossily: a fixture may give a variable bytes that are not UTF-8
     // (`string_values`), and the recorder passes them through.
-    let events = String::from_utf8_lossy(
+    let wire_lines: Vec<String> = String::from_utf8_lossy(
         &std::fs::read(&events_file).expect("failed to read the event file"),
     )
     .lines()
     .map(str::to_string)
     .collect();
+    let events = wire_lines
+        .iter()
+        .map(|line| split_producer(line).0.to_string())
+        .collect();
     RecorderRun {
         dir,
         events_file,
         events,
+        wire_lines,
         status: output.status.code(),
         stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
     }
+}
+
+/// The producer fields every event line ends with, as the recorders write
+/// them: ` p=<pid> seq=<n>`, and ` pp=<pid>` after them on the first line of
+/// a subshell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LineProducer {
+    pub pid: u64,
+    pub seq: u64,
+    pub parent: Option<u64>,
+}
+
+/// Split `line` into the event and its producer fields, or return it whole
+/// with `None` when it does not end with them. Only a suffix of plain
+/// ` key=<digits>` pairs is taken, so a quoted value is never cut into.
+pub fn split_producer(line: &str) -> (&str, Option<LineProducer>) {
+    let mut rest = line;
+    let mut fields: Vec<(&str, u64)> = Vec::new();
+    while fields.len() < 3 {
+        let Some(space) = rest.rfind(' ') else { break };
+        let Some((key, value)) = rest[space + 1..].split_once('=') else {
+            break;
+        };
+        let Ok(number) = value.parse::<u64>() else {
+            break;
+        };
+        if !matches!(key, "p" | "seq" | "pp") || !value.bytes().all(|b| b.is_ascii_digit()) {
+            break;
+        }
+        fields.push((key, number));
+        rest = &rest[..space];
+    }
+    fields.reverse();
+    let keys: Vec<&str> = fields.iter().map(|(k, _)| *k).collect();
+    let producer = match keys.as_slice() {
+        ["p", "seq"] => LineProducer {
+            pid: fields[0].1,
+            seq: fields[1].1,
+            parent: None,
+        },
+        ["p", "seq", "pp"] => LineProducer {
+            pid: fields[0].1,
+            seq: fields[1].1,
+            parent: Some(fields[2].1),
+        },
+        _ => return (line, None),
+    };
+    (rest, Some(producer))
 }
 
 /// Assert the recorder's event stream for `script` ends with exactly one
@@ -2083,9 +2142,21 @@ pub fn files_copy_path(output_dir: &Path, path: &Path) -> PathBuf {
 
 /// Every step of the trace in `out_dir` as (line, name of the function whose
 /// call owns it, that call's depth, names of the variables recorded at it).
+///
+/// The exec records are walked, and only those that are steps are taken: a
+/// trace with several producers also holds thread records, which are not
+/// (`trace-events.md`, "Which exec records are steps").
 pub fn steps_with_owner(out_dir: &Path) -> Vec<(u64, String, u64, Vec<String>)> {
     let reader = open_trace(out_dir);
     (0..reader.step_count())
+        .filter(|&n| {
+            let record: serde_json::Value =
+                serde_json::from_str(&reader.step_json(n).expect("step_json")).expect("step JSON");
+            matches!(
+                record["kind"].as_str(),
+                Some("absolute_step" | "delta_step")
+            )
+        })
         .map(|n| {
             let (_path, line) = reader.step_location(n).expect("step_location");
             let call: serde_json::Value =
@@ -2122,8 +2193,8 @@ fn write_two_function_script(dir: &Path, body: &str) -> PathBuf {
     script
 }
 
-pub const DEFECT_BACKGROUND_JOBS_SHARE_A_FRAME: &str =
-    "DEFECT STILL PRESENT: the events of two concurrent background jobs land in one another's frames";
+pub const BACKGROUND_JOBS_SHARE_A_FRAME: &str =
+    "the events of two concurrent background jobs land in one another's frames";
 
 /// Record `body` (which calls `f` and `g`) through the launcher and assert
 /// that each function has one call at script level whose steps, and only
@@ -2201,10 +2272,97 @@ pub fn check_foreground_calls_keep_their_frames(shell: &Shell) {
 }
 
 /// `f & g & wait`: `g` starts while `f` sleeps, so their events interleave
-/// on the one inherited trace descriptor, and no wire event names its
-/// producer.
+/// on the one inherited trace descriptor; each line names its producer,
+/// and the writer keeps the frames of each producer apart.
 pub fn check_background_jobs_keep_their_frames(shell: &Shell) {
-    check_two_calls_keep_their_frames(shell, "f & g & wait", DEFECT_BACKGROUND_JOBS_SHARE_A_FRAME);
+    check_two_calls_keep_their_frames(shell, "f & g & wait", BACKGROUND_JOBS_SHARE_A_FRAME);
+}
+
+/// Every event line names its producer: it ends with ` p=<pid> seq=<n>`,
+/// each producer numbers its lines 1, 2, 3, ... in the order they reach the
+/// stream, the first line (START) is the recorder's own shell's and names
+/// no parent, and the first line of every other producer names, in `pp=`,
+/// a producer seen before it. The script runs two background jobs, a
+/// `$(...)` and a pipeline, so there are several producers.
+pub fn check_every_line_names_its_producer(shell: &Shell) {
+    let dir = TempDir::new().expect("failed to create temp dir");
+    let script = dir.path().join("producers.sh");
+    std::fs::write(
+        &script,
+        "f() { local a=1; sleep 0.2; echo f; }\n\
+         g() { local b=2; sleep 0.1; echo g; }\n\
+         f & g & wait\n\
+         x=$(g)\n\
+         echo \"$x\" | cat\n",
+    )
+    .expect("write the script");
+    let run = run_recorder(shell, &script);
+    assert_eq!(
+        run.status,
+        Some(0),
+        "fixture: recorder status; stderr={}",
+        run.stderr
+    );
+    let mut next_seq: HashMap<u64, u64> = HashMap::new();
+    let mut wrong = Vec::new();
+    for (n, line) in run.wire_lines.iter().enumerate() {
+        let Some(p) = split_producer(line).1 else {
+            wrong.push(format!("line {n} names no producer: {line:?}"));
+            continue;
+        };
+        match next_seq.get(&p.pid).copied() {
+            None => {
+                if p.seq != 1 {
+                    wrong.push(format!(
+                        "line {n}: first line of {} has seq={}: {line:?}",
+                        p.pid, p.seq
+                    ));
+                }
+                match (n, p.parent) {
+                    (0, None) => {}
+                    (0, Some(_)) => wrong.push(format!("START names a parent: {line:?}")),
+                    (_, Some(parent)) if next_seq.contains_key(&parent) => {}
+                    (_, parent) => wrong.push(format!(
+                        "line {n}: first line of {} names parent {parent:?}, not a producer seen before: {line:?}",
+                        p.pid
+                    )),
+                }
+            }
+            Some(expected) => {
+                if p.seq != expected {
+                    wrong.push(format!(
+                        "line {n}: {} seq={} where {expected} was due: {line:?}",
+                        p.pid, p.seq
+                    ));
+                }
+                if p.parent.is_some() {
+                    wrong.push(format!(
+                        "line {n}: pp= on a line that is not its producer's first: {line:?}"
+                    ));
+                }
+            }
+        }
+        next_seq.insert(p.pid, p.seq + 1);
+    }
+    if !run
+        .wire_lines
+        .first()
+        .is_some_and(|l| l.starts_with("START "))
+    {
+        wrong.push("the first line is not START".to_string());
+    }
+    if next_seq.len() < 3 {
+        wrong.push(format!(
+            "expected at least 3 producers, got {}",
+            next_seq.len()
+        ));
+    }
+    assert!(
+        wrong.is_empty(),
+        "{}: {wrong:#?}\nstream:\n{}",
+        shell.interpreter,
+        run.wire_lines.join("\n")
+    );
 }
 
 pub const DEFECT_EVENTS_AFTER_EXIT: &str =

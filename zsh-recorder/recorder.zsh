@@ -10,6 +10,10 @@ setopt DEBUG_BEFORE_CMD    # DEBUG trap fires BEFORE each command
 # those features of their modules, so that no parameter of theirs appears
 # among the script's variables. Without them, the listing falls back.
 zmodload -F zsh/system b:sysopen 2>/dev/null
+# `$sysparams[pid]`, the process id of the shell reading it, names the
+# producer of every event line (see `_ct_send`). Loaded on its own: a zsh
+# without it falls back to `$$`.
+zmodload -F zsh/system p:sysparams 2>/dev/null
 zmodload -F zsh/files b:zf_rm 2>/dev/null
 # The DEBUG trap reads $functions (zsh/parameter), which zsh creates the
 # first time it is used: create it now, before the variable baseline below,
@@ -72,6 +76,42 @@ if ! exec {_ct_events_fd}>&3 3>&-; then
     print -u2 -r -- "recorder.zsh: cannot move the event stream from FD 3 to a descriptor of 10 or above (FD 3 is not open, or no descriptor of 10 or above is free under the open-files limit); the script was not run. Run the recorder through codetracer-zsh-recorder."
     exit 1
 fi
+
+# Event lines and their producer
+#
+# A subshell of the script -- a background job, a `$( ... )`, a pipeline
+# element, a `( ... )` -- inherits the event descriptor and writes its own
+# events to it, so the stream holds the lines of several shells, and two
+# background jobs that run at once interleave theirs. So every line names
+# the shell that wrote it, its producer: `p=` is its process id,
+# `$sysparams[pid]` (`$$` is the recorder's own pid in every subshell), and
+# `seq=` the line's number among the lines that shell wrote, from 1. A
+# subshell inherits the two variables below; the first line it writes finds
+# a pid that is not its own there, starts its own count, and names in `pp=`
+# the shell it inherited them from: its parent, or the nearest ancestor
+# that wrote a line. The trace writer gives each producer a call stack of
+# its own.
+# See: https://zsh.sourceforge.io/Doc/Release/Zsh-Modules.html#The-zsh_002fsystem-Module
+typeset -i _ct_wire_pid=${sysparams[pid]-$$}
+typeset -i _ct_wire_seq=0
+
+# Write one event line: the `printf` format $1, without its newline, with
+# the arguments after it, followed by the producer fields. One `printf`, so
+# the line is one write and lines of concurrent shells do not mix. Returns
+# the status of the write.
+_ct_send() {
+    emulate -L zsh
+    local _ct_format=$1 _ct_parent=""
+    local -i _ct_me=${sysparams[pid]-$$}
+    shift
+    if (( _ct_wire_pid != _ct_me )); then
+        _ct_parent=" pp=$_ct_wire_pid"
+        _ct_wire_pid=$_ct_me
+        _ct_wire_seq=0
+    fi
+    (( _ct_wire_seq += 1 ))
+    printf "$_ct_format p=%d seq=%d%s\n" "$@" "$_ct_wire_pid" "$_ct_wire_seq" "$_ct_parent" >&$_ct_events_fd
+}
 
 # Quote a value for the wire protocol: sets `_ct_qv` to the quoted form of
 # $1. Avoids subshell $() which interacts badly with the DEBUG trap.
@@ -183,13 +223,13 @@ _ct_target_script_native="$_ct_np"
 _ct_inline_quote "$_ct_target_script_native"
 _ct_target_script_q=$_ct_qv
 _ct_inline_quote "$ZSH_VERSION"
-if ! printf 'START program=%s shell=zsh shell_version=%s\n' "$_ct_target_script_q" "$_ct_qv" >&$_ct_events_fd; then
+if ! _ct_send 'START program=%s shell=zsh shell_version=%s' "$_ct_target_script_q" "$_ct_qv"; then
     print -u2 -r -- "recorder.zsh: cannot write the START event to FD $_ct_events_fd; the script was not run"
     exit 1
 fi
 
 # Register the main script path
-printf 'PATH file=%s\n' "$_ct_target_script_q" >&$_ct_events_fd
+_ct_send 'PATH file=%s' "$_ct_target_script_q"
 
 # The source files already registered, by the path funcsourcetrace
 # reports, each mapped to the quoted writer form (see `_ct_native_path`) of
@@ -281,7 +321,7 @@ _ct_subshell_closed=0
 _ct_pop_frame() {
     _ct_frame_depths[-1]=()
     _ct_frame_kinds[-1]=()
-    printf 'RETURN status=%d\n' "$1" >&$_ct_events_fd
+    _ct_send 'RETURN status=%d' "$1"
 }
 
 # Close every open frame deeper than funcstack depth $1 with status $2: the
@@ -296,7 +336,7 @@ _ct_close_frames_deeper_than() {
 _ct_flush_held_returns() {
     local _ct_entry
     for _ct_entry in "${_ct_held_returns[@]}"; do
-        printf 'RETURN status=%d\n' "${_ct_entry#*:}" >&$_ct_events_fd
+        _ct_send 'RETURN status=%d' "${_ct_entry#*:}"
     done
     _ct_held_returns=()
     _ct_exit_suspect=0
@@ -350,7 +390,7 @@ _ct_function_returned() {
     if (( _ct_exit_suspect && _ct_n <= _ct_exit_suspect_size )); then
         _ct_held_returns+=("$_ct_n:$1")
     else
-        printf 'RETURN status=%d\n' "$1" >&$_ct_events_fd
+        _ct_send 'RETURN status=%d' "$1"
     fi
 }
 
@@ -456,9 +496,9 @@ _ct_close_subshell_frames() {
     local _ct_entry _ct_code=$(( $1 & 255 ))
     for _ct_entry in "${_ct_held_returns[@]}"; do
         if (( ${_ct_entry%%:*} <= _ct_exit_suspect_size )); then
-            printf 'RETURN status=%d\n' "$_ct_code" >&$_ct_events_fd
+            _ct_send 'RETURN status=%d' "$_ct_code"
         else
-            printf 'RETURN status=%d\n' "${_ct_entry#*:}" >&$_ct_events_fd
+            _ct_send 'RETURN status=%d' "${_ct_entry#*:}"
         fi
     done
     _ct_held_returns=()
@@ -475,7 +515,7 @@ _ct_flush_held_returns_before_exit() {
     local _ct_entry
     for _ct_entry in "${_ct_held_returns[@]}"; do
         if (( ${_ct_entry%%:*} > _ct_exit_suspect_size )); then
-            printf 'RETURN status=%d\n' "${_ct_entry#*:}" >&$_ct_events_fd
+            _ct_send 'RETURN status=%d' "${_ct_entry#*:}"
         fi
     done
     _ct_held_returns=()
@@ -572,7 +612,7 @@ _ct_emit_exit() {
     (( _ct_exit_emitted )) && return 0
     _ct_exit_emitted=1
     _ct_stop_recording
-    printf 'EXIT code=%d\n' "$_ct_code" >&$_ct_events_fd
+    _ct_send 'EXIT code=%d' "$_ct_code"
 }
 
 # The script's EXIT action
@@ -1563,7 +1603,7 @@ _ct_capture_variables() {
                 ;;
         esac
         _ct_inline_quote "$_ct_value"
-        printf 'VAR name=%s value=%s type=%s\n' "$_ct_n" "$_ct_qv" "$_ct_type" >&$_ct_events_fd
+        _ct_send 'VAR name=%s value=%s type=%s' "$_ct_n" "$_ct_qv" "$_ct_type"
     done
     return 0
 }
@@ -1715,7 +1755,7 @@ _ct_capture_declarations() {
 
         # Inline quoting (no subshell) - sets _ct_qv
         _ct_inline_quote "$_ct_value"
-        printf 'VAR name=%s value=%s type=%s\n' "$_ct_varname" "$_ct_qv" "$_ct_type_flag" >&$_ct_events_fd
+        _ct_send 'VAR name=%s value=%s type=%s' "$_ct_varname" "$_ct_qv" "$_ct_type_flag"
     done
 }
 
@@ -2394,7 +2434,7 @@ _ct_report_replaced_traps() {
     local _ct_t_message="the script replaced the recorder's ${_ct_t_replaced} trap without going through \`trap\` (\`builtin trap\`, \`command trap\` or a function-form trap the recorder did not see defined); events recorded through it are missing after that point"
     print -r -u2 -- "codetracer-zsh-recorder: warning: $_ct_t_message"
     _ct_inline_quote "$_ct_t_message"
-    printf 'ERROR cmd=%s status=0\n' "$_ct_qv" >&$_ct_events_fd
+    _ct_send 'ERROR cmd=%s status=0' "$_ct_qv"
 }
 
 # DEBUG trap (LIST FORM - critical for correct $LINENO)
@@ -2494,7 +2534,7 @@ _ct_debug_action='
                 _ct_registered_paths[$_ct_file]=$_ct_qv
                 if (( ! ${+_ct_emitted_paths[$_ct_ap]} )); then
                     _ct_emitted_paths[$_ct_ap]=1
-                    printf '\''PATH file=%s\n'\'' "$_ct_qv" >&$_ct_events_fd
+                    _ct_send '\''PATH file=%s'\'' "$_ct_qv"
                 fi
             fi
             _ct_file_q="${_ct_registered_paths[$_ct_file]-}"
@@ -2549,7 +2589,7 @@ _ct_debug_action='
                 if (( ! ${+_ct_registered_funcs[$_ct_func_name]} )); then
                     _ct_inline_quote "$_ct_func_name"
                     _ct_registered_funcs[$_ct_func_name]=$_ct_qv
-                    printf '\''FUNC name=%s file=%s line=%d\n'\'' "$_ct_qv" "$_ct_file_q" "$_ct_func_def_line" >&$_ct_events_fd
+                    _ct_send '\''FUNC name=%s file=%s line=%d'\'' "$_ct_qv" "$_ct_file_q" "$_ct_func_def_line"
                 fi
 
                 # Stage positional parameters as ARG events BEFORE the CALL
@@ -2562,12 +2602,12 @@ _ct_debug_action='
                 while (( _ct_arg_idx <= _ct_arg_count )); do
                     _ct_arg_val="${argv[$_ct_arg_idx]}"
                     _ct_inline_quote "$_ct_arg_val"
-                    printf '\''ARG name=$%d value=%s type=s\n'\'' "$_ct_arg_idx" "$_ct_qv" >&$_ct_events_fd
+                    _ct_send '\''ARG name=$%d value=%s type=s'\'' "$_ct_arg_idx" "$_ct_qv"
                     _ct_arg_idx=$(( _ct_arg_idx + 1 ))
                 done
 
                 # Emit CALL event (drains the ARG events staged above)
-                printf '\''CALL name=%s\n'\'' "${_ct_registered_funcs[$_ct_func_name]}" >&$_ct_events_fd
+                _ct_send '\''CALL name=%s'\'' "${_ct_registered_funcs[$_ct_func_name]}"
 
                 # Open the frame. A function frame gets the EXIT trap that
                 # closes it (see "Open frames"); set here, before the
@@ -2598,7 +2638,7 @@ _ct_debug_action='
             _ct_prev_depth=$_ct_depth
 
             # Emit step event first so WRITE attaches to this step
-            printf '\''STEP file=%s line=%d\n'\'' "$_ct_file_q" "$_ct_line" >&$_ct_events_fd
+            _ct_send '\''STEP file=%s line=%d'\'' "$_ct_file_q" "$_ct_line"
             (( _ct_depth == 1 )) && _ct_last_top_line=$_ct_line
 
             # Capture real expanded output for pure stdout echo/printf/print commands
@@ -2607,7 +2647,7 @@ _ct_debug_action='
                     local _ct_rendered=""
                     _ct_rendered=$(builtin trap - DEBUG ZERR EXIT; _ct_in_trap=1; eval "$_ct_cmd" 2>/dev/null) || _ct_rendered="$_ct_cmd"
                     _ct_inline_quote "$_ct_rendered"
-                    printf '\''WRITE content=%s\n'\'' "$_ct_qv" >&$_ct_events_fd
+                    _ct_send '\''WRITE content=%s'\'' "$_ct_qv"
                 fi
             fi
 
@@ -2726,7 +2766,7 @@ _ct_zerr_action='
             fi
             _ct_zerr_cmd="$_ct_last_cmd"
             _ct_inline_quote "$_ct_zerr_cmd"
-            printf '\''ERROR cmd=%s status=%d\n'\'' "$_ct_qv" "$_ct_zerr_status" >&$_ct_events_fd
+            _ct_send '\''ERROR cmd=%s status=%d'\'' "$_ct_qv" "$_ct_zerr_status"
             # Save the error status for the next DEBUG trap (for RETURN detection)
             _ct_last_error_status=$_ct_zerr_status
             _ct_had_error=1

@@ -164,8 +164,8 @@ fn main() {
             continue;
         }
 
-        let event = match wire_protocol::parse_line(&line) {
-            Ok(e) => e,
+        let record = match wire_protocol::parse_record(&line) {
+            Ok(r) => r,
             Err(e) => {
                 eprintln!(
                     "ct-shell-trace-writer: warning: line {}: parse error: {}",
@@ -176,10 +176,9 @@ fn main() {
             }
         };
 
-        let is_exit = matches!(event, wire_protocol::WireEvent::Exit { .. });
-        let is_start = matches!(event, wire_protocol::WireEvent::Start { .. });
+        let is_start = matches!(record.event, wire_protocol::WireEvent::Start { .. });
 
-        if let Err(e) = bridge.handle_event(event) {
+        if let Err(e) = bridge.handle_record(record.producer, record.event) {
             // A failed START means the trace container could not be created
             // (for instance `<out-dir>/<script>.ct` is a directory). Nothing
             // that follows can be recorded, so the run has failed: exit 1
@@ -204,7 +203,9 @@ fn main() {
             continue;
         }
 
-        if is_exit {
+        // The script's EXIT (that of the shell that wrote START) ends the
+        // recording; an EXIT line of a subshell does not.
+        if bridge.exited() {
             got_exit = true;
             break;
         }

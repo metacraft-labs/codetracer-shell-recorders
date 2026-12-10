@@ -351,6 +351,44 @@ _ct_native_path() {
 _ct_native_path "$_ct_target_script"
 _ct_target_script_native="$_ct_np"
 
+# Event lines and their producer
+#
+# A subshell of the script -- a background job, a `$( ... )`, a pipeline
+# element, a `( ... )` -- inherits the event descriptor and writes its own
+# events to it, so the stream holds the lines of several shells, and two
+# background jobs that run at once interleave theirs. So every line names
+# the shell that wrote it, its producer: `p=` is its process id,
+# `$BASHPID` (`$$` is the recorder's own pid in every subshell), and `seq=`
+# the line's number among the lines that shell wrote, from 1. A subshell
+# inherits the two variables below; the first line it writes finds a pid
+# that is not its own there, starts its own count, and names in `pp=` the
+# shell it inherited them from: its parent, or the nearest ancestor that
+# wrote a line. The trace writer gives each producer a call stack of its
+# own.
+# See: https://www.gnu.org/software/bash/manual/html_node/Bash-Variables.html (BASHPID)
+_ct_wire_pid=$BASHPID
+_ct_wire_seq=0
+
+# Write one event line: the `printf` format $1, without its newline, with
+# the arguments after it, followed by the producer fields. One `printf`, so
+# the line is one write and lines of concurrent shells do not mix. Returns
+# the status of the write.
+_ct_send() {
+    local _ct_format=$1 _ct_parent=""
+    shift
+    if (( _ct_wire_pid != BASHPID )); then
+        _ct_parent=" pp=$_ct_wire_pid"
+        _ct_wire_pid=$BASHPID
+        _ct_wire_seq=0
+    fi
+    _ct_wire_seq=$(( _ct_wire_seq + 1 ))
+    # `${1+"$@"}`: an empty "$@" is an unbound variable under `set -u`
+    # before Bash 4.4, and the script's options are in effect here.
+    # shellcheck disable=SC2059 # the format is the caller's, the values are arguments
+    printf "$_ct_format p=%d seq=%d%s\n" ${1+"$@"} "$_ct_wire_pid" "$_ct_wire_seq" "$_ct_parent" >&"$_ct_events_fd"
+}
+
+
 # Emit START event
 #
 # The write is checked for the same reason as the move above: a failed
@@ -361,13 +399,13 @@ _ct_target_script_native="$_ct_np"
 _ct_inline_quote "$_ct_target_script_native"
 _ct_target_script_q=$_ct_qv
 _ct_inline_quote "$BASH_VERSION"
-if ! printf 'START program=%s shell=bash shell_version=%s\n' "$_ct_target_script_q" "$_ct_qv" >&"$_ct_events_fd"; then
+if ! _ct_send 'START program=%s shell=bash shell_version=%s' "$_ct_target_script_q" "$_ct_qv"; then
     echo "recorder.sh: cannot write the START event to FD $_ct_events_fd; the script was not run" >&2
     exit 1
 fi
 
 # Register the main script path
-printf 'PATH file=%s\n' "$_ct_target_script_q" >&"$_ct_events_fd"
+_ct_send 'PATH file=%s' "$_ct_target_script_q"
 
 # The source files already registered, by the path BASH_SOURCE reports,
 # each mapped to the quoted writer form (see `_ct_native_path`) of its
@@ -1856,7 +1894,7 @@ _ct_parse_declarations() {
 
         # Emit VAR event with quoted value
         _ct_inline_quote "$_ct_value"
-        printf 'VAR name=%s value=%s type=%s\n' "$_ct_varname" "$_ct_qv" "$_ct_type_flag" >&"$_ct_events_fd"
+        _ct_send 'VAR name=%s value=%s type=%s' "$_ct_varname" "$_ct_qv" "$_ct_type_flag"
     done
     # A declaration the file ended inside of (it cannot be, unless the file
     # was cut short) is emitted with the text that was read.
@@ -2098,9 +2136,9 @@ _ct_capture_variables() {
             if [[ "$_ct_attrs" != *[aA]* ]]; then
                 _ct_inline_quote "${!_ct_n-}"
                 if [[ "$_ct_attrs" == *i* ]]; then
-                    printf 'VAR name=%s value=%s type=i\n' "$_ct_n" "$_ct_qv" >&"$_ct_events_fd"
+                    _ct_send 'VAR name=%s value=%s type=i' "$_ct_n" "$_ct_qv"
                 else
-                    printf 'VAR name=%s value=%s type=s\n' "$_ct_n" "$_ct_qv" >&"$_ct_events_fd"
+                    _ct_send 'VAR name=%s value=%s type=s' "$_ct_n" "$_ct_qv"
                 fi
                 continue
             fi
@@ -2134,7 +2172,7 @@ _ct_strip_outer_quotes() {
 _ct_emit_array_var() {
     _ct_strip_outer_quotes "$2"
     _ct_inline_quote "$_ct_sv"
-    printf 'VAR name=%s value=%s type=%s\n' "$1" "$_ct_qv" "$3" >&"$_ct_events_fd"
+    _ct_send 'VAR name=%s value=%s type=%s' "$1" "$_ct_qv" "$3"
 }
 
 # ---------------------------------------------------------------------------
@@ -2330,7 +2368,7 @@ _ct_pop_frame() {
     unset "_ct_frame_depths[$_ct_last]" "_ct_frame_names[$_ct_last]" "_ct_frame_kinds[$_ct_last]" \
         "_ct_frame_cmds[$_ct_last]"
     _ct_deferred_pop=-1
-    printf 'RETURN status=%d\n' "$1" >&"$_ct_events_fd"
+    _ct_send 'RETURN status=%d' "$1"
 }
 
 # Close every open frame deeper than depth $1, innermost first; $2 is the
@@ -2394,7 +2432,7 @@ _ct_emit_step() {
     if [[ -n "${6-}" ]]; then
         _ct_written=0
     else
-        printf 'STEP file=%s line=%d\n' "$1" "$2" >&"$_ct_events_fd"
+        _ct_send 'STEP file=%s line=%d' "$1" "$2"
         if [[ "$3" == echo\ * || "$3" == printf\ * || "$3" == print\ * ]]; then
             # Capture real expanded output for pure stdout echo/printf commands
             # (skip piped/redirected/subshell commands to avoid side effects and
@@ -2404,7 +2442,7 @@ _ct_emit_step() {
                 local _ct_rendered="" _ct_qv="" _ct_out_cmd="$3"
                 _ct_rendered=$(builtin trap - DEBUG ERR RETURN EXIT; _ct_in_trap=1; eval "exec ${_ct_events_fd}>&-"; eval "$_ct_out_cmd" 2>/dev/null) || _ct_rendered="$_ct_out_cmd"
                 _ct_inline_quote "$_ct_rendered"
-                printf 'WRITE content=%s\n' "$_ct_qv" >&"$_ct_events_fd"
+                _ct_send 'WRITE content=%s' "$_ct_qv"
             fi
         fi
     fi
@@ -2735,7 +2773,7 @@ _ct_debug_trap() {
         _ct_absolute_paths["$_ct_file"]=$_ct_ap
         if [[ -z "${_ct_emitted_paths[$_ct_ap]+x}" ]]; then
             _ct_emitted_paths["$_ct_ap"]=1
-            printf 'PATH file=%s\n' "$_ct_qv" >&"$_ct_events_fd"
+            _ct_send 'PATH file=%s' "$_ct_qv"
         fi
     fi
     local _ct_file_q="${_ct_registered_paths[$_ct_file]}"
@@ -2817,7 +2855,7 @@ _ct_debug_trap() {
         if [[ -z "${_ct_registered_funcs[$_ct_func_name]+x}" ]]; then
             _ct_inline_quote "$_ct_func_name"
             _ct_registered_funcs["$_ct_func_name"]=$_ct_qv
-            printf 'FUNC name=%s file=%s line=%d\n' "$_ct_qv" "$_ct_file_q" "$_ct_line" >&"$_ct_events_fd"
+            _ct_send 'FUNC name=%s file=%s line=%d' "$_ct_qv" "$_ct_file_q" "$_ct_line"
         fi
 
         # The synthetic script-load `source` wrapper (_ct_depth == 3) is
@@ -2865,12 +2903,12 @@ _ct_debug_trap() {
                     local _ct_arg_slot=$(( _ct_argv_base + _ct_argc - _ct_arg_idx ))
                     local _ct_arg_val="${BASH_ARGV[$_ct_arg_slot]:-}"
                     _ct_inline_quote "$_ct_arg_val"
-                    printf 'ARG name=$%d value=%s type=s\n' "$_ct_arg_idx" "$_ct_qv" >&"$_ct_events_fd"
+                    _ct_send 'ARG name=$%d value=%s type=s' "$_ct_arg_idx" "$_ct_qv"
                 done
             fi
 
             # Emit CALL event (drains the ARG events staged above)
-            printf 'CALL name=%s\n' "${_ct_registered_funcs[$_ct_func_name]}" >&"$_ct_events_fd"
+            _ct_send 'CALL name=%s' "${_ct_registered_funcs[$_ct_func_name]}"
             local _ct_kind=f
             [[ "$_ct_func_name" == source ]] && _ct_kind=s
             _ct_push_frame "$_ct_depth" "$_ct_func_name" "$_ct_kind" \
@@ -3016,7 +3054,7 @@ _ct_err_trap() {
 
     local _ct_qv
     _ct_inline_quote "$_ct_cmd"
-    printf 'ERROR cmd=%s status=%d\n' "$_ct_qv" "$_ct_status" >&"$_ct_events_fd"
+    _ct_send 'ERROR cmd=%s status=%d' "$_ct_qv" "$_ct_status"
     _ct_err_step=$_ct_step_count
     _ct_err_pid=$BASHPID
 
@@ -3232,7 +3270,7 @@ _ct_emit_exit() {
     (( _ct_exit_emitted )) && return 0
     _ct_exit_emitted=1
     _ct_stop_recording
-    printf 'EXIT code=%d\n' "$1" >&"$_ct_events_fd"
+    _ct_send 'EXIT code=%d' "$1"
 }
 
 # Make $1 the status Bash saved on entering the trap that runs now, as it
@@ -4184,7 +4222,7 @@ _ct_report_replaced_traps() {
     printf 'codetracer-bash-recorder: warning: %s\n' "$_ct_message" >&2
     local _ct_qv
     _ct_inline_quote "$_ct_message"
-    printf 'ERROR cmd=%s status=0\n' "$_ct_qv" >&"$_ct_events_fd"
+    _ct_send 'ERROR cmd=%s status=0' "$_ct_qv"
 }
 
 # The script's `$0` (see "Give the script its own `$0`" at the top). Set

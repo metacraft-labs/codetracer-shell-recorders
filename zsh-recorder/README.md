@@ -33,6 +33,20 @@ The recorder follows the CLI conventions shared by every CodeTracer recorder:
 | Output format       | CTFS-only — no `--format` flag; convert via `ct print` from the trace-format-nim repo |
 | Env vars            | `CODETRACER_ZSH_RECORDER_OUT_DIR`, `CODETRACER_ZSH_RECORDER_DISABLED`, `CODETRACER_ZSH_RECORDER_TRACE_WRITER`          |
 
+## Subshells and background jobs
+
+A subshell of the script (a background job, a `$(...)`, a pipeline
+element, a `( ... )`) is recorded too: it writes its events to the same
+stream as the shell that started it. Every event line names the shell
+process that wrote it (`$sysparams[pid]`, as `p=`, with a per-process line number
+`seq=`), and the trace writer records each such process as a thread of the
+trace, with a call stack of its own. Two background jobs that run at the
+same time are written one call after the other, each call whole, so that
+their steps, variables and returns stay in their own frames. A background
+job that is still inside a function holds the script's later events back
+until it returns or the script exits; a job still inside a function when
+the script exits has that frame closed with no return value.
+
 ## Output
 
 ```

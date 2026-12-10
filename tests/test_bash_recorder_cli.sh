@@ -1029,7 +1029,8 @@ check_exit_action_fixtures() {
     [[ "${rec_rc}" == "${native_rc}" ]] \
       || fail "T13 ${label} ${name}: the recorder exited ${rec_rc}, the script exits ${native_rc} without it"
     exits="$(grep -c '^EXIT ' "${events}" || true)"
-    last="$(tail -n 1 "${events}")"
+    # Without the producer fields (`p=`, `seq=`, `pp=`) every line ends with.
+    last="$(tail -n 1 "${events}" | sed -E 's/ p=[0-9]+ seq=[0-9]+( pp=[0-9]+)?$//')"
     [[ "${exits}" == 1 && "${last}" == "EXIT code=${native_rc}" ]] \
       || fail "T13 ${label} ${name}: expected one EXIT event, code=${native_rc}, last; got ${exits}, last event '${last}'"
     pass "T13 ${label} ${name}: exit ${native_rc}, EXIT code=${native_rc}"

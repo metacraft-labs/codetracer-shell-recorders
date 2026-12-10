@@ -24,11 +24,14 @@ use std::collections::BTreeSet;
 use std::error::Error;
 use std::path::{Path, PathBuf};
 
-use codetracer_trace_types::{EventLogKind, FullValueRecord, Line, TypeKind, ValueRecord};
+use codetracer_trace_types::{
+    EventLogKind, FullValueRecord, Line, TypeKind, ValueRecord, NONE_VALUE,
+};
 use codetracer_trace_writer_nim::trace_writer::TraceWriter;
 use codetracer_trace_writer_nim::TraceEventsFileFormat;
 
-use crate::wire_protocol::WireEvent;
+use crate::producers::{Delivery, ProducerId, Scheduler};
+use crate::wire_protocol::{Producer, WireEvent};
 
 /// Create the CTFS trace writer.
 ///
@@ -40,14 +43,33 @@ fn create_writer(program: &str, args: &[String]) -> Box<dyn TraceWriter> {
     codetracer_trace_writer_nim::create_trace_writer(program, args, TraceEventsFileFormat::Ctfs)
 }
 
+/// What the bridge keeps for each producer (each shell process of the
+/// recording; see `producers`): its events are read in turn with those of
+/// the other producers, so none of this may be shared between them.
+#[derive(Debug, Clone)]
+struct ProducerContext {
+    /// The file of the producer's last step, for auto-registering functions
+    /// from CALL events.
+    current_file: Option<String>,
+    /// The line of the producer's last step, for the same.
+    current_line: i64,
+    /// Args staged via `ARG` wire events that have not yet been consumed
+    /// by a `CALL` event of the same producer.  Drained on every `CALL` so
+    /// each call frame's arg list is exactly the one the recorder emitted
+    /// before it.
+    pending_call_args: Vec<FullValueRecord>,
+}
+
 /// Connects wire protocol events to the TraceWriter API.
 pub struct TraceBridge {
     writer: Box<dyn TraceWriter + Send>,
     output_dir: PathBuf,
-    /// Track the current file for auto-registering functions from CALL events.
-    current_file: Option<String>,
-    /// Track the current line for auto-registering functions from CALL events.
-    current_line: i64,
+    /// Orders the events of the recording's producers so that each one's
+    /// frames nest, and keeps the frames each producer opened.
+    scheduler: Scheduler,
+    /// Per producer, indexed by `ProducerId`. A producer's context starts as
+    /// a copy of its parent's (a subshell starts where its parent was).
+    contexts: Vec<ProducerContext>,
     /// Whether `start()` has been called on the writer.
     started: bool,
     /// Program path from the START event.  Captured for diagnostic
@@ -70,19 +92,6 @@ pub struct TraceBridge {
     /// writer-owned `<toplevel>` remains argument-free, while the script
     /// frame displays `script $1 $2 ...` in the calltrace pane.
     script_args: Vec<String>,
-    /// Args staged via `ARG` wire events that have not yet been consumed
-    /// by a `CALL` event.  Drained on every `CALL` so each call frame's
-    /// arg list is exactly the one the recorder emitted before it.
-    pending_call_args: Vec<FullValueRecord>,
-    /// User function frames opened by `CALL` and not yet closed by `RETURN`.
-    ///
-    /// The writer-owned `<toplevel>` and `<script>` frames are not counted.
-    /// A script that calls `exit` inside a function ends with user frames
-    /// still open, because no `RETURN` reaches them; `EXIT` closes those
-    /// first so its exit code lands on `<script>` rather than on the
-    /// innermost user frame. A `RETURN` with no user frame open is dropped
-    /// so it cannot close `<script>` (see `handle_return`).
-    open_user_frames: usize,
 }
 
 impl TraceBridge {
@@ -95,27 +104,138 @@ impl TraceBridge {
         TraceBridge {
             writer,
             output_dir: output_dir.to_path_buf(),
-            current_file: None,
-            current_line: 1,
+            scheduler: Scheduler::new(),
+            contexts: Vec::new(),
             started: false,
             program: program.to_string(),
             registered_paths: Vec::new(),
             registered_functions: BTreeSet::new(),
             script_args: args.to_vec(),
-            pending_call_args: Vec::new(),
-            open_user_frames: 0,
         }
     }
 
-    /// Process a single wire protocol event.
+    /// Process a single wire protocol event of the shell that wrote `START`
+    /// (a line that names no producer).
     pub fn handle_event(&mut self, event: WireEvent) -> Result<(), Box<dyn Error>> {
+        self.handle_record(None, event)
+    }
+
+    /// Process one wire protocol event of `producer`.
+    ///
+    /// The event may be held back until the frames of other producers above
+    /// it have closed (see `producers`), and other producers' events held
+    /// back may be written with it. Returns the first error of the events
+    /// written; the others are written all the same.
+    pub fn handle_record(
+        &mut self,
+        producer: Option<Producer>,
+        event: WireEvent,
+    ) -> Result<(), Box<dyn Error>> {
+        let deliveries = self.scheduler.push(producer, event);
+        self.apply(deliveries)
+    }
+
+    /// Whether the script's `EXIT` event has been written: the recording is
+    /// over.
+    pub fn exited(&self) -> bool {
+        self.scheduler.exited()
+    }
+
+    /// Write what the scheduler delivered, in order.
+    fn apply(&mut self, deliveries: Vec<Delivery>) -> Result<(), Box<dyn Error>> {
+        let mut first_error = None;
+        for delivery in deliveries {
+            let result = match delivery {
+                Delivery::ThreadStart(tid) => {
+                    TraceWriter::register_thread_start(self.writer.as_mut(), tid);
+                    Ok(())
+                }
+                Delivery::ThreadSwitch(tid) => {
+                    TraceWriter::register_thread_switch(self.writer.as_mut(), tid);
+                    Ok(())
+                }
+                Delivery::ThreadExit(tid) => {
+                    TraceWriter::register_thread_exit(self.writer.as_mut(), tid);
+                    Ok(())
+                }
+                Delivery::Event { producer, event } => self.write_event(producer, event),
+                Delivery::CloseFrame {
+                    producer: _,
+                    status: Some(status),
+                } => {
+                    self.register_int_return(status);
+                    Ok(())
+                }
+                Delivery::CloseFrame {
+                    producer: _,
+                    status: None,
+                } => {
+                    TraceWriter::register_return(self.writer.as_mut(), NONE_VALUE);
+                    Ok(())
+                }
+                Delivery::StrayReturn {
+                    producer: _,
+                    status,
+                } => {
+                    // The recorder lost the `CALL`, and closing a frame for
+                    // it would close the writer-owned `<script>` frame
+                    // early, so that `EXIT` would then close `<toplevel>`
+                    // with the exit code (or close another producer's
+                    // frame). It is reported and dropped.
+                    eprintln!(
+                        "ct-shell-trace-writer: warning: RETURN status={status} with no open function call; ignored"
+                    );
+                    Ok(())
+                }
+                Delivery::Warning(message) => {
+                    eprintln!("ct-shell-trace-writer: warning: {message}");
+                    Ok(())
+                }
+            };
+            if let Err(e) = result {
+                first_error.get_or_insert(e);
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+
+    /// The context of `producer`, created when first used as a copy of its
+    /// parent's, without the parent's staged arguments: a subshell starts
+    /// at the step its parent was at.
+    fn context(&mut self, producer: ProducerId) -> &mut ProducerContext {
+        while self.contexts.len() <= producer {
+            let id = self.contexts.len();
+            // Producers are numbered in the order they appear, so a parent
+            // has a lower number than its subshell and its context exists.
+            let inherited = match self.scheduler.parent(id) {
+                Some(parent) if parent < id => ProducerContext {
+                    pending_call_args: Vec::new(),
+                    ..self.contexts[parent].clone()
+                },
+                _ => ProducerContext {
+                    current_file: None,
+                    current_line: 1,
+                    pending_call_args: Vec::new(),
+                },
+            };
+            self.contexts.push(inherited);
+        }
+        &mut self.contexts[producer]
+    }
+
+    /// Write one event of `producer`, in its turn (see `producers`).
+    fn write_event(
+        &mut self,
+        producer: ProducerId,
+        event: WireEvent,
+    ) -> Result<(), Box<dyn Error>> {
         match event {
             WireEvent::Start {
                 program,
                 shell: _,
                 shell_version: _,
             } => {
-                self.handle_start(&program)?;
+                self.handle_start(producer, &program)?;
             }
             WireEvent::Path { file } => {
                 let path = PathBuf::from(&file);
@@ -131,20 +251,20 @@ impl TraceBridge {
             }
             WireEvent::Step { file, line } => {
                 let path = PathBuf::from(&file);
-                self.current_file = Some(file);
-                self.current_line = line;
+                let context = self.context(producer);
+                context.current_file = Some(file);
+                context.current_line = line;
                 TraceWriter::register_step(self.writer.as_mut(), &path, Line(line));
             }
             WireEvent::Call { name } => {
-                self.handle_call(&name);
-                self.open_user_frames += 1;
+                self.handle_call(producer, &name);
             }
             WireEvent::Arg {
                 name,
                 value,
                 type_flag,
             } => {
-                self.handle_arg(&name, &value, &type_flag);
+                self.handle_arg(producer, &name, &value, &type_flag);
             }
             WireEvent::Var {
                 name,
@@ -170,18 +290,25 @@ impl TraceBridge {
                     &message,
                 );
             }
+            // The scheduler passes on only a RETURN that has a frame of its
+            // producer to close, with that frame innermost.
             WireEvent::Return { status } => {
-                self.handle_return(status);
+                self.register_int_return(status);
             }
+            // The script's EXIT: the scheduler has closed the frames of its
+            // shell (`exit` inside a function leaves them open; each one
+            // terminated with the exit status), so this closes `<script>`
+            // with the exit code: the script's exit code is the return value
+            // of its entry frame however the script ended.
             WireEvent::Exit { code } => {
-                self.handle_exit(code);
+                self.register_int_return(code);
             }
         }
         Ok(())
     }
 
     /// Initialize the trace writer files and call start().
-    fn handle_start(&mut self, program: &str) -> Result<(), Box<dyn Error>> {
+    fn handle_start(&mut self, producer: ProducerId, program: &str) -> Result<(), Box<dyn Error>> {
         // CTFS-only: the events stream is always written into a `.ct`
         // container.  The Nim writer derives the actual on-disk filename
         // from the program basename, so the path we pass here is mostly
@@ -193,8 +320,9 @@ impl TraceBridge {
         let program_path = PathBuf::from(program);
         TraceWriter::start(self.writer.as_mut(), &program_path, Line(1));
         self.program = program.to_string();
-        self.current_file = Some(program.to_string());
-        self.current_line = 1;
+        let context = self.context(producer);
+        context.current_file = Some(program.to_string());
+        context.current_line = 1;
         self.started = true;
 
         // The writer owns the canonical argument-free <toplevel> root.
@@ -212,12 +340,12 @@ impl TraceBridge {
             // The wire-protocol type flag is always "s" since shell
             // positional parameters are always strings at the OS level.
             let name = format!("${}", idx + 1);
-            self.handle_arg(&name, arg_value, "s");
+            self.handle_arg(producer, &name, arg_value, "s");
         }
         // Register the script entry call.  This drains the args we
         // just staged and pairs with the `register_return` emitted from
         // the EXIT handler.
-        self.handle_call("<script>");
+        self.handle_call(producer, "<script>");
         Ok(())
     }
 
@@ -228,14 +356,16 @@ impl TraceBridge {
     /// the call frame in the trace records its positional parameters
     /// (matching the canonical CTFS call-arg staging pattern from Ruby 1.21
     /// onwards).
-    fn handle_call(&mut self, name: &str) {
-        // Use current step's file/line as fallback for auto-registration.
-        let file = self
+    fn handle_call(&mut self, producer: ProducerId, name: &str) {
+        // Use the producer's current step's file/line as fallback for
+        // auto-registration.
+        let context = self.context(producer);
+        let file = context
             .current_file
             .clone()
             .unwrap_or_else(|| "<unknown>".to_string());
         let path = PathBuf::from(&file);
-        let line = Line(self.current_line);
+        let line = Line(context.current_line);
 
         let function_id = TraceWriter::ensure_function_id(self.writer.as_mut(), name, &path, line);
         if name != "<toplevel>" && name != "<script>" {
@@ -245,7 +375,7 @@ impl TraceBridge {
         // Even if the recorder never emits ARG (e.g. an old launcher), this is
         // a no-op: the pending list stays empty and we register an empty arg
         // vector, preserving pre-fix behaviour.
-        let args = std::mem::take(&mut self.pending_call_args);
+        let args = std::mem::take(&mut self.context(producer).pending_call_args);
         TraceWriter::register_call(self.writer.as_mut(), function_id, args);
     }
 
@@ -258,45 +388,13 @@ impl TraceBridge {
         );
     }
 
-    /// Handle a RETURN event: close the innermost user function frame.
-    ///
-    /// A `RETURN` with no user frame open has no `CALL` to match (the
-    /// recorder lost it), and closing a frame for it would close the
-    /// writer-owned `<script>` frame early, so that `EXIT` would then close
-    /// `<toplevel>` with the exit code. It is reported and dropped.
-    fn handle_return(&mut self, status: i64) {
-        if self.open_user_frames == 0 {
-            eprintln!(
-                "ct-shell-trace-writer: warning: RETURN status={status} with no open function call; ignored"
-            );
-            return;
-        }
-        self.open_user_frames -= 1;
-        self.register_int_return(status);
-    }
-
-    /// Handle the EXIT event: the shell ended with exit status `code`.
-    ///
-    /// `exit` inside a function ends the shell with that function's frame,
-    /// and every frame below it, still open. Each one terminated with the
-    /// exit status, so each is closed with it, innermost first, and then
-    /// `<script>` is closed with the exit code: the script's exit code is
-    /// the return value of its entry frame however the script ended.
-    fn handle_exit(&mut self, code: i64) {
-        while self.open_user_frames > 0 {
-            self.open_user_frames -= 1;
-            self.register_int_return(code);
-        }
-        self.register_int_return(code);
-    }
-
     /// Handle an ARG event: stage one positional parameter for the next
     /// `CALL`.  Type-flag handling mirrors `handle_var` so the same wire-
     /// protocol type vocabulary applies (`i`/`s`/`a`/`A`/`F`).
-    fn handle_arg(&mut self, name: &str, value: &str, type_flag: &str) {
+    fn handle_arg(&mut self, producer: ProducerId, name: &str, value: &str, type_flag: &str) {
         let value_record = self.value_record_for_flag(value, type_flag);
         let full = TraceWriter::arg(self.writer.as_mut(), name, value_record);
-        self.pending_call_args.push(full);
+        self.context(producer).pending_call_args.push(full);
     }
 
     /// Build a `ValueRecord` from a wire-protocol typed value.  Shared
@@ -373,6 +471,13 @@ impl TraceBridge {
     /// finalizing the container or writing the bundle's sidecar and source
     /// copies fails.
     pub fn finish(&mut self) -> Result<(), Box<dyn Error>> {
+        // Events held back for other producers' frames to close are written
+        // now (see `producers`). An error writing them is reported, but the
+        // trace is still finalized.
+        let deliveries = self.scheduler.finish();
+        if let Err(e) = self.apply(deliveries) {
+            eprintln!("ct-shell-trace-writer: warning: {e}");
+        }
         if !self.started {
             return Err("no trace was written: the event stream carried no START event".into());
         }

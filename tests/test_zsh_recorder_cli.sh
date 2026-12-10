@@ -636,7 +636,8 @@ for fixture in "${FIXTURES_ZSH}"/trap_exit_*.zsh; do
   [[ "${rec_err}" == "${native_err}" ]] \
     || fail "T12 ${name}: standard error differs from the run without the recorder: native '${native_err}', recorded '${rec_err}'"
   exits="$(grep -c '^EXIT ' "${events}" || true)"
-  last="$(tail -n 1 "${events}")"
+  # Without the producer fields (`p=`, `seq=`, `pp=`) every line ends with.
+  last="$(tail -n 1 "${events}" | sed -E 's/ p=[0-9]+ seq=[0-9]+( pp=[0-9]+)?$//')"
   [[ "${exits}" == 1 && "${last}" == "EXIT code=${native_rc}" ]] \
     || fail "T12 ${name}: expected one EXIT event, code=${native_rc}, last; got ${exits}, last event '${last}'"
   pass "T12 ${name}: exit ${native_rc}, EXIT code=${native_rc}"

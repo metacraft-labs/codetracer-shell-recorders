@@ -1885,17 +1885,23 @@ fn test_zsh_foreground_calls_keep_their_frames_control() {
     common::check_foreground_calls_keep_their_frames(&common::ZSH);
 }
 
-// No wire event names the shell that wrote it, so the writer attaches one
-// background job's steps, locals and return to the frame another job opened
-// last (Shell-Recorder.md "Known Edge Cases": background jobs' output
-// "interleaves with the main script's trace").
+// Each wire event names the shell that wrote it, and the writer gives
+// every such producer a call stack of its own, so two concurrent
+// background jobs keep their steps, locals and returns in their own
+// frames.
 #[test]
-#[should_panic(
-    expected = "DEFECT STILL PRESENT: the events of two concurrent background jobs land in one another's frames"
-)]
-fn test_zsh_expected_failure_background_jobs_keep_their_frames() {
+fn test_zsh_background_jobs_keep_their_frames() {
     require_zsh!();
     common::check_background_jobs_keep_their_frames(&common::ZSH);
+}
+
+// The lines of the recorder's shell and of every subshell share one
+// descriptor; each line names the shell that wrote it, so the writer can
+// tell them apart.
+#[test]
+fn test_zsh_every_line_names_its_producer() {
+    require_zsh!();
+    common::check_every_line_names_its_producer(&common::ZSH);
 }
 
 #[test]

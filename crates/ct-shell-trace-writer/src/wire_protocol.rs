@@ -15,6 +15,17 @@
 // followed by `n` in a value arrives as \\n and stays two characters. Any
 // other character after a backslash is kept together with the backslash.
 //
+// Every line also names its producer, the shell process that wrote it:
+// `p=<pid>` (`$BASHPID` in Bash, `$sysparams[pid]` in Zsh) and `seq=<n>`,
+// the line's number among the lines that process wrote, from 1. A subshell
+// (a background job, a `$(...)`, a pipeline element) writes to the same
+// descriptor as the shell that started it, so without these the lines of
+// two concurrent shells cannot be told apart. The first line of a subshell
+// adds `pp=<pid>`, the producer it was started from. The three keys may
+// stand anywhere among the others; the recorders put them last. A line
+// without them belongs to the shell that wrote `START` (see
+// `trace_bridge::producers`).
+//
 // The stream is bytes, not text: a value is sent as the shell holds it, and
 // a shell value need not be UTF-8 (`$'\x80'`). `read_event_line` decodes
 // each line with every invalid UTF-8 sequence replaced by U+FFFD, the form
@@ -242,8 +253,73 @@ fn require_int_field(kv: &HashMap<String, String>, field: &str) -> Result<i64, P
     })
 }
 
-/// Parse one line of the wire protocol into a `WireEvent`.
+/// The producer of an event line: the shell process that wrote it.
+///
+/// See the module comment for the `p=`, `seq=` and `pp=` keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Producer {
+    /// `p=`: the process id of the shell that wrote the line.
+    pub pid: u64,
+    /// `seq=`: the line's number among the lines this process wrote,
+    /// counted from 1.
+    pub seq: u64,
+    /// `pp=`: on the first line of a subshell, the process id of the
+    /// producer it was started from.
+    pub parent: Option<u64>,
+}
+
+/// One parsed line: the event and, when the line names it, its producer.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WireRecord {
+    pub producer: Option<Producer>,
+    pub event: WireEvent,
+}
+
+/// Helper to parse an optional non-negative integer field.
+fn optional_u64_field(
+    kv: &HashMap<String, String>,
+    field: &str,
+) -> Result<Option<u64>, ParseError> {
+    match kv.get(field) {
+        None => Ok(None),
+        Some(s) => s
+            .parse::<u64>()
+            .map(Some)
+            .map_err(|_| ParseError::InvalidNumber {
+                field: field.to_string(),
+                value: s.clone(),
+            }),
+    }
+}
+
+/// The producer fields of a line, if it has them.
+///
+/// `p` and `seq` come together: a line with only one of them is refused
+/// rather than guessed at, and so is `pp` without `p`. `seq` counts from 1.
+fn parse_producer(kv: &HashMap<String, String>) -> Result<Option<Producer>, ParseError> {
+    let pid = optional_u64_field(kv, "p")?;
+    let seq = optional_u64_field(kv, "seq")?;
+    let parent = optional_u64_field(kv, "pp")?;
+    match (pid, seq) {
+        (None, None) if parent.is_none() => Ok(None),
+        (None, _) => Err(ParseError::MissingField("p".to_string())),
+        (Some(_), None) => Err(ParseError::MissingField("seq".to_string())),
+        (Some(_), Some(0)) => Err(ParseError::InvalidNumber {
+            field: "seq".to_string(),
+            value: "0".to_string(),
+        }),
+        (Some(pid), Some(seq)) => Ok(Some(Producer { pid, seq, parent })),
+    }
+}
+
+/// Parse one line of the wire protocol into a `WireEvent`, leaving out its
+/// producer (see [`parse_record`]).
 pub fn parse_line(line: &str) -> Result<WireEvent, ParseError> {
+    parse_record(line).map(|record| record.event)
+}
+
+/// Parse one line of the wire protocol into its event and its producer.
+pub fn parse_record(line: &str) -> Result<WireRecord, ParseError> {
     let line = line.trim();
     if line.is_empty() {
         return Err(ParseError::EmptyLine);
@@ -256,11 +332,17 @@ pub fn parse_line(line: &str) -> Result<WireEvent, ParseError> {
     };
 
     let kv = parse_key_values(rest)?;
+    let event = parse_event(event_type, &kv)?;
+    let producer = parse_producer(&kv)?;
+    Ok(WireRecord { producer, event })
+}
 
+/// Build the event of type `event_type` from the key-value pairs of its line.
+fn parse_event(event_type: &str, kv: &HashMap<String, String>) -> Result<WireEvent, ParseError> {
     match event_type {
         "START" => {
-            let program = require_field(&kv, "program")?;
-            let shell = require_field(&kv, "shell")?;
+            let program = require_field(kv, "program")?;
+            let shell = require_field(kv, "shell")?;
             let shell_version = kv.get("shell_version").cloned();
             Ok(WireEvent::Start {
                 program,
@@ -269,29 +351,29 @@ pub fn parse_line(line: &str) -> Result<WireEvent, ParseError> {
             })
         }
         "PATH" => {
-            let file = require_field(&kv, "file")?;
+            let file = require_field(kv, "file")?;
             Ok(WireEvent::Path { file })
         }
         "FUNC" => {
-            let name = require_field(&kv, "name")?;
-            let file = require_field(&kv, "file")?;
-            let line = require_int_field(&kv, "line")?;
+            let name = require_field(kv, "name")?;
+            let file = require_field(kv, "file")?;
+            let line = require_int_field(kv, "line")?;
             Ok(WireEvent::Func { name, file, line })
         }
         "STEP" => {
-            let file = require_field(&kv, "file")?;
-            let line = require_int_field(&kv, "line")?;
+            let file = require_field(kv, "file")?;
+            let line = require_int_field(kv, "line")?;
             Ok(WireEvent::Step { file, line })
         }
         "CALL" => {
-            let name = require_field(&kv, "name")?;
+            let name = require_field(kv, "name")?;
             Ok(WireEvent::Call { name })
         }
         "ARG" => {
             // ARG lines stage one positional argument for the next CALL event.
             // See WireEvent::Arg for the full contract.
-            let name = require_field(&kv, "name")?;
-            let value = require_field(&kv, "value")?;
+            let name = require_field(kv, "name")?;
+            let value = require_field(kv, "value")?;
             let type_flag = kv.get("type").cloned().unwrap_or_else(|| "s".to_string());
             Ok(WireEvent::Arg {
                 name,
@@ -300,8 +382,8 @@ pub fn parse_line(line: &str) -> Result<WireEvent, ParseError> {
             })
         }
         "VAR" => {
-            let name = require_field(&kv, "name")?;
-            let value = require_field(&kv, "value")?;
+            let name = require_field(kv, "name")?;
+            let value = require_field(kv, "value")?;
             let type_flag = kv.get("type").cloned().unwrap_or_else(|| "s".to_string());
             Ok(WireEvent::Var {
                 name,
@@ -310,20 +392,20 @@ pub fn parse_line(line: &str) -> Result<WireEvent, ParseError> {
             })
         }
         "WRITE" => {
-            let content = require_field(&kv, "content")?;
+            let content = require_field(kv, "content")?;
             Ok(WireEvent::Write { content })
         }
         "RETURN" => {
-            let status = require_int_field(&kv, "status")?;
+            let status = require_int_field(kv, "status")?;
             Ok(WireEvent::Return { status })
         }
         "EXIT" => {
-            let code = require_int_field(&kv, "code")?;
+            let code = require_int_field(kv, "code")?;
             Ok(WireEvent::Exit { code })
         }
         "ERROR" => {
-            let cmd = require_field(&kv, "cmd")?;
-            let status = require_int_field(&kv, "status")?;
+            let cmd = require_field(kv, "cmd")?;
+            let status = require_int_field(kv, "status")?;
             Ok(WireEvent::Error { cmd, status })
         }
         other => Err(ParseError::UnknownEventType(other.to_string())),
@@ -739,6 +821,84 @@ mod tests {
                 type_flag: "s".to_string(),
             }
         );
+    }
+
+    #[test]
+    fn test_parse_record_names_the_producer() {
+        assert_eq!(
+            parse_record("STEP file=/a.sh line=3 p=4242 seq=7").unwrap(),
+            WireRecord {
+                producer: Some(Producer {
+                    pid: 4242,
+                    seq: 7,
+                    parent: None
+                }),
+                event: WireEvent::Step {
+                    file: "/a.sh".to_string(),
+                    line: 3
+                },
+            }
+        );
+        // The first line of a subshell names its parent; the keys may stand
+        // anywhere, and a quoted value that looks like them is a value.
+        assert_eq!(
+            parse_record(r#"VAR p=5 name=x value="p=1 seq=2" seq=1 type=s pp=4242"#).unwrap(),
+            WireRecord {
+                producer: Some(Producer {
+                    pid: 5,
+                    seq: 1,
+                    parent: Some(4242)
+                }),
+                event: WireEvent::Var {
+                    name: "x".to_string(),
+                    value: "p=1 seq=2".to_string(),
+                    type_flag: "s".to_string(),
+                },
+            }
+        );
+        // A line without them names no producer, and `parse_line` leaves
+        // them out.
+        assert_eq!(
+            parse_record("EXIT code=0").unwrap(),
+            WireRecord {
+                producer: None,
+                event: WireEvent::Exit { code: 0 }
+            }
+        );
+        assert_eq!(
+            parse_line("RETURN status=1 p=9 seq=3").unwrap(),
+            WireEvent::Return { status: 1 }
+        );
+    }
+
+    #[test]
+    fn test_parse_record_refuses_partial_producer_fields() {
+        assert_eq!(
+            parse_record("EXIT code=0 p=9").unwrap_err(),
+            ParseError::MissingField("seq".to_string())
+        );
+        assert_eq!(
+            parse_record("EXIT code=0 seq=1").unwrap_err(),
+            ParseError::MissingField("p".to_string())
+        );
+        assert_eq!(
+            parse_record("EXIT code=0 pp=1").unwrap_err(),
+            ParseError::MissingField("p".to_string())
+        );
+        for line in [
+            "EXIT code=0 p=9 seq=0",
+            "EXIT code=0 p=x seq=1",
+            "EXIT code=0 p=9 seq=-1",
+            "EXIT code=0 p=9 seq=1 pp=",
+        ] {
+            assert!(
+                matches!(
+                    parse_record(line).unwrap_err(),
+                    ParseError::InvalidNumber { .. }
+                ),
+                "{line}"
+            );
+        }
     }
 
     #[test]
