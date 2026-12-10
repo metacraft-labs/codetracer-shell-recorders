@@ -46,9 +46,15 @@
 // everything below it, so its frames are closed then, with no return value.
 // The same is done when the stream ends without `EXIT`.
 //
-// Limitation: a background job that stays inside a function while the rest
-// of the script runs holds the script's events back until it returns or the
-// script exits; they are kept in memory until then.
+// A background job that stays inside a function while the rest of the
+// script runs holds the script's events back until it returns or the script
+// exits. They are kept in memory meanwhile, up to `MAX_HELD_EVENTS` of them,
+// of all producers. One more, and the scheduler ends the calls of every
+// producer in the way of the events held back, with no value, and writes
+// those events in the order they arrived: the memory stays bounded and the
+// trace says where it is degraded, with a `Degraded` notice (a trace log
+// event) in each thread concerned. A `RETURN` that comes later for a call
+// ended this way is reported and ignored.
 
 use std::collections::{HashMap, VecDeque};
 
@@ -89,6 +95,13 @@ pub enum Delivery {
     /// A line that is not written, or an inconsistency in the stream, to be
     /// reported.
     Warning(String),
+    /// The trace of `producer`'s thread is degraded from here on, for the
+    /// reason given: to be recorded in that thread, which is the current
+    /// one, and reported.
+    Degraded {
+        producer: ProducerId,
+        message: String,
+    },
 }
 
 /// Where a producer's thread is.
@@ -116,6 +129,9 @@ struct Instance {
     last_seq: Option<u64>,
     seq_gap_reported: bool,
     thread: ThreadState,
+    /// Its events were released past the held-back limit: the next one
+    /// written is preceded by a `Degraded` notice.
+    released: bool,
 }
 
 impl Instance {
@@ -129,6 +145,7 @@ impl Instance {
             last_seq: None,
             seq_gap_reported: false,
             thread: ThreadState::NotStarted,
+            released: false,
         }
     }
 
@@ -141,7 +158,7 @@ impl Instance {
 
 /// Orders the events of all producers into one stream of [`Delivery`]s in
 /// which every producer's frames nest. See the module comment.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Scheduler {
     instances: Vec<Instance>,
     /// The current producer of each pid (a pid can be reused).
@@ -158,8 +175,17 @@ pub struct Scheduler {
     waiting: Vec<ProducerId>,
     /// The first producer's `EXIT` was delivered.
     exited: bool,
+    /// Events held back, of all producers.
+    held: usize,
+    /// How many events may be held back at once.
+    held_limit: usize,
     out: Vec<Delivery>,
 }
+
+/// How many events, of all producers, may be held back at once (see the
+/// module comment). Over it, the producer that holds them back has its
+/// calls ended early. A held event takes about as much memory as its line.
+pub const MAX_HELD_EVENTS: usize = 100_000;
 
 /// The first producer: the shell that wrote `START`.
 const MAIN: ProducerId = 0;
@@ -169,9 +195,33 @@ fn thread_id(id: ProducerId) -> u64 {
     id as u64
 }
 
+impl Default for Scheduler {
+    fn default() -> Self {
+        Scheduler::new()
+    }
+}
+
 impl Scheduler {
     pub fn new() -> Self {
-        Scheduler::default()
+        Scheduler::with_held_limit(MAX_HELD_EVENTS)
+    }
+
+    /// A scheduler that holds back at most `limit` events at once instead
+    /// of [`MAX_HELD_EVENTS`].
+    pub fn with_held_limit(limit: usize) -> Self {
+        Scheduler {
+            instances: Vec::new(),
+            by_pid: HashMap::new(),
+            holders: Vec::new(),
+            height: 0,
+            current: MAIN,
+            arrival: 0,
+            waiting: Vec::new(),
+            exited: false,
+            held: 0,
+            held_limit: limit,
+            out: Vec::new(),
+        }
     }
 
     /// Whether the script's `EXIT` (the first producer's) was delivered.
@@ -199,9 +249,13 @@ impl Scheduler {
                 self.waiting.push(id);
             }
             self.instances[id].queue.push_back((arrival, event));
+            self.held += 1;
             // The script is exiting: nothing more comes before its EXIT,
             // so everything held back is written now.
             self.pump(main_exit);
+            if self.held > self.held_limit {
+                self.release_held();
+            }
         }
         std::mem::take(&mut self.out)
     }
@@ -323,13 +377,7 @@ impl Scheduler {
     fn pump(&mut self, force: bool) {
         loop {
             if let Some(id) = self.next_runnable() {
-                let (_, event) = self.instances[id]
-                    .queue
-                    .pop_front()
-                    .expect("a waiting producer has an event");
-                if self.instances[id].queue.is_empty() {
-                    self.waiting.retain(|&w| w != id);
-                }
+                let event = self.take_held(id);
                 self.deliver(id, event);
                 continue;
             }
@@ -357,13 +405,55 @@ impl Scheduler {
                         .copied()
                         .min_by_key(|&id| self.instances[id].queue.front().map(|(a, _)| *a))
                         .expect("waiting is not empty");
-                    let (_, event) = self.instances[id].queue.pop_front().expect("queued");
-                    if self.instances[id].queue.is_empty() {
-                        self.waiting.retain(|&w| w != id);
-                    }
+                    let event = self.take_held(id);
                     self.deliver(id, event);
                 }
             }
+        }
+    }
+
+    /// Remove the oldest event held back of `id`, which is waiting.
+    fn take_held(&mut self, id: ProducerId) -> WireEvent {
+        let (_, event) = self.instances[id]
+            .queue
+            .pop_front()
+            .expect("a waiting producer has an event");
+        self.held -= 1;
+        if self.instances[id].queue.is_empty() {
+            self.waiting.retain(|&w| w != id);
+        }
+        event
+    }
+
+    /// More events are held back than the limit allows: write all of them,
+    /// in the order they arrived, ending the calls of every producer whose
+    /// frames are in their way, with no value. Each thread concerned gets a
+    /// `Degraded` notice: a producer whose calls end here, before they end;
+    /// a producer whose events were held back, before the next one written.
+    fn release_held(&mut self) {
+        let limit = self.held_limit;
+        for &id in &self.waiting {
+            self.instances[id].released = true;
+        }
+        loop {
+            self.pump(false);
+            if self.waiting.is_empty() {
+                return;
+            }
+            let Some(top) = self.holders.last().copied() else {
+                // Nothing is in the way: `pump(true)` writes what is left.
+                self.pump(true);
+                return;
+            };
+            self.switch_to(top);
+            self.out.push(Delivery::Degraded {
+                producer: top,
+                message: format!(
+                    "producer {}: more than {limit} events of other shells were held back until this shell's calls return; its calls are ended here, with no value, and a RETURN of them that comes later is ignored",
+                    self.instances[top].label()
+                ),
+            });
+            self.close_frames(top, None);
         }
     }
 
@@ -392,6 +482,16 @@ impl Scheduler {
             _ => {}
         }
         self.switch_to(id);
+        if std::mem::take(&mut self.instances[id].released) {
+            self.out.push(Delivery::Degraded {
+                producer: id,
+                message: format!(
+                    "producer {}: more than {} events were held back until the calls of another shell returned; that shell's calls were ended early so that these could be written",
+                    self.instances[id].label(),
+                    self.held_limit
+                ),
+            });
+        }
         match event {
             WireEvent::Call { .. } => {
                 let inst = &mut self.instances[id];
@@ -570,6 +670,7 @@ mod tests {
                 format!("{producer}: stray RETURN {status}")
             }
             Delivery::Warning(message) => format!("warning: {message}"),
+            Delivery::Degraded { producer, .. } => format!("{producer}: degraded"),
         }
     }
 
@@ -990,6 +1091,104 @@ mod tests {
                 "thread-exit 2",
                 "thread-exit 3",
                 "0: EXIT 0",
+            ]
+        );
+    }
+
+    /// A background job stays inside a function while the script runs on:
+    /// once more than the limit of the script's events are held back, the
+    /// job's call is ended there and the script's events are written in the
+    /// order they arrived, each thread marked as degraded.
+    #[test]
+    fn events_held_back_past_the_limit_are_released() {
+        let mut scheduler = Scheduler::with_held_limit(4);
+        let mut out = Vec::new();
+        let mut push = |producer, event| {
+            let deliveries: Vec<String> =
+                scheduler.push(producer, event).iter().map(show).collect();
+            out.extend(deliveries.clone());
+            deliveries
+        };
+        push(p(10, 1), start());
+        push(pp(11, 1, 10), call("spin"));
+        push(p(11, 2), step(2));
+        for (seq, line) in (2..).zip(10..14) {
+            assert!(
+                push(p(10, seq), step(line)).is_empty(),
+                "event {seq} is within the limit and stays held back"
+            );
+        }
+        // The fifth event held back is one too many: all five go out.
+        push(p(10, 6), step(14));
+        push(p(11, 3), ret(0));
+        push(p(10, 7), exit(0));
+        out.extend(scheduler.finish().iter().map(show));
+        assert_eq!(
+            out,
+            [
+                "0: START",
+                "thread-start 1",
+                "switch 1",
+                "1: CALL spin",
+                "1: STEP 2",
+                "1: degraded",
+                "1: close None",
+                "switch 0",
+                "0: degraded",
+                "0: STEP 10",
+                "0: STEP 11",
+                "0: STEP 12",
+                "0: STEP 13",
+                "0: STEP 14",
+                "switch 1",
+                "1: stray RETURN 0",
+                "switch 0",
+                "thread-exit 1",
+                "0: EXIT 0",
+            ]
+        );
+    }
+
+    /// Releasing goes on through every producer that blocks the events held
+    /// back, and the limit counts the events of all producers.
+    #[test]
+    fn a_release_ends_the_calls_of_every_producer_in_the_way() {
+        let out = {
+            let mut scheduler = Scheduler::with_held_limit(2);
+            let mut out = Vec::new();
+            for (producer, event) in [
+                (p(10, 1), start()),
+                (pp(11, 1, 10), call("outer")),
+                (pp(12, 1, 11), call("inner")),
+                (p(11, 2), step(5)),
+                (p(10, 2), step(1)),
+                (p(10, 3), step(2)),
+            ] {
+                out.extend(scheduler.push(producer, event).iter().map(show));
+            }
+            out
+        };
+        assert_eq!(
+            out,
+            [
+                "0: START",
+                "thread-start 1",
+                "switch 1",
+                "1: CALL outer",
+                "thread-start 2",
+                "switch 2",
+                "2: CALL inner",
+                "2: degraded",
+                "2: close None",
+                "switch 1",
+                "1: degraded",
+                "1: STEP 5",
+                "1: degraded",
+                "1: close None",
+                "switch 0",
+                "0: degraded",
+                "0: STEP 1",
+                "0: STEP 2",
             ]
         );
     }

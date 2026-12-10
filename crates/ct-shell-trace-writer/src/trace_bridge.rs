@@ -114,6 +114,14 @@ impl TraceBridge {
         }
     }
 
+    /// Hold back at most `limit` events at once instead of
+    /// [`crate::producers::MAX_HELD_EVENTS`]; to be called before the first
+    /// event.
+    pub fn with_held_limit(mut self, limit: usize) -> Self {
+        self.scheduler = Scheduler::with_held_limit(limit);
+        self
+    }
+
     /// Process a single wire protocol event of the shell that wrote `START`
     /// (a line that names no producer).
     pub fn handle_event(&mut self, event: WireEvent) -> Result<(), Box<dyn Error>> {
@@ -189,6 +197,21 @@ impl TraceBridge {
                 }
                 Delivery::Warning(message) => {
                     eprintln!("ct-shell-trace-writer: warning: {message}");
+                    Ok(())
+                }
+                Delivery::Degraded {
+                    producer: _,
+                    message,
+                } => {
+                    // Recorded in the trace, where the reader of the thread
+                    // whose calls it concerns sees it, as well as reported.
+                    eprintln!("ct-shell-trace-writer: warning: {message}");
+                    TraceWriter::register_special_event(
+                        self.writer.as_mut(),
+                        EventLogKind::TraceLogEvent,
+                        "",
+                        &message,
+                    );
                     Ok(())
                 }
             };

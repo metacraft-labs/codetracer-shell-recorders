@@ -4,7 +4,7 @@ use codetracer_trace_types::ValueRecord;
 use codetracer_trace_writer_nim::{decode_cbor_value_record, NimTraceReaderHandle};
 
 use ct_shell_trace_writer::trace_bridge::TraceBridge;
-use ct_shell_trace_writer::wire_protocol::parse_line;
+use ct_shell_trace_writer::wire_protocol::{parse_line, parse_record};
 
 fn bytes_from_json_array(value: &serde_json::Value) -> Vec<u8> {
     value
@@ -347,6 +347,92 @@ STEP file=/tmp/stray_return.sh line=2
 EXIT code=3"#,
     );
     assert_returns_int(&calls, "<script>", 3);
+}
+
+/// A background job that stays inside a function holds the script's events
+/// back. Past the limit they are written all the same, the job's call ended
+/// early, and the trace records a trace log event in each of the two
+/// threads, so that a reader sees where the recording is degraded.
+#[test]
+fn test_events_held_back_past_the_limit_are_written_with_a_trace_log_event() {
+    let tmp_dir = tempfile::tempdir().expect("failed to create temp dir");
+    let output_dir = tmp_dir.path();
+    let program = "/tmp/held_back.sh";
+    let input = r#"START program=/tmp/held_back.sh shell=bash shell_version=5.2.0 p=10 seq=1
+PATH file=/tmp/held_back.sh p=10 seq=2
+FUNC name=spin file=/tmp/held_back.sh line=1 p=10 seq=3
+CALL name=spin p=11 seq=1 pp=10
+STEP file=/tmp/held_back.sh line=1 p=11 seq=2
+STEP file=/tmp/held_back.sh line=3 p=10 seq=4
+STEP file=/tmp/held_back.sh line=4 p=10 seq=5
+STEP file=/tmp/held_back.sh line=5 p=10 seq=6
+STEP file=/tmp/held_back.sh line=6 p=10 seq=7
+RETURN status=0 p=11 seq=3
+EXIT code=0 p=10 seq=8"#;
+    let mut bridge = TraceBridge::new(output_dir, program, &[]).with_held_limit(3);
+    for line_str in input.lines() {
+        let record =
+            parse_record(line_str).unwrap_or_else(|e| panic!("failed to parse '{line_str}': {e}"));
+        bridge
+            .handle_record(record.producer, record.event)
+            .unwrap_or_else(|e| panic!("failed to handle '{line_str}': {e}"));
+    }
+    bridge.finish().expect("finish() should succeed");
+
+    let ct_path = output_dir.join("held_back.ct");
+    let reader = NimTraceReaderHandle::open(&ct_path.to_string_lossy())
+        .unwrap_or_else(|e| panic!("failed to open Nim CTFS reader for {ct_path:?}: {e}"));
+    let notices: Vec<String> = (0..reader.event_count())
+        .filter_map(|n| {
+            let json: serde_json::Value =
+                serde_json::from_str(&reader.event_json(n).expect("event_json"))
+                    .expect("event JSON");
+            (json["kind"] == "TraceLogEvent")
+                .then(|| String::from_utf8_lossy(&bytes_from_json_array(&json["data"])).into())
+        })
+        .collect();
+    assert_eq!(notices.len(), 2, "one notice per thread: {notices:?}");
+    assert!(
+        notices[0].starts_with("producer 11: ") && notices[0].contains("calls are ended here"),
+        "the job's notice: {notices:?}"
+    );
+    assert!(
+        notices[1].starts_with("producer 10: ") && notices[1].contains("were held back"),
+        "the script's notice: {notices:?}"
+    );
+
+    // Every step was written, the script's after the job's call ended and
+    // in the script's own frame.
+    let steps: Vec<(u64, String)> = (0..reader.step_count())
+        .filter(|&n| {
+            let json: serde_json::Value =
+                serde_json::from_str(&reader.step_json(n).expect("step_json")).expect("step JSON");
+            matches!(json["kind"].as_str(), Some("absolute_step" | "delta_step"))
+        })
+        .map(|n| {
+            let (_path, line) = reader.step_location(n).expect("step_location");
+            let call: serde_json::Value =
+                serde_json::from_str(&reader.call_for_step_json(n).expect("call_for_step_json"))
+                    .expect("call JSON");
+            let function = reader
+                .function(call["function_id"].as_u64().expect("function_id"))
+                .expect("function name");
+            (line, function)
+        })
+        .collect();
+    let expected: Vec<(u64, String)> = [
+        // The writer's own first step, in `<toplevel>`.
+        (1, "<toplevel>"),
+        (1, "spin"),
+        (3, "<script>"),
+        (4, "<script>"),
+        (5, "<script>"),
+        (6, "<script>"),
+    ]
+    .into_iter()
+    .map(|(line, function)| (line, function.to_string()))
+    .collect();
+    assert_eq!(steps, expected);
 }
 
 // ---------------------------------------------------------------------------

@@ -65,12 +65,18 @@ process that wrote it (`$BASHPID`, as `p=`, with a per-process line number
 `seq=`), and the trace writer records each such process as a thread of the
 trace, with a call stack of its own: the script's own shell is thread 0,
 and the others are numbered 1, 2, ... in the order they first write, so
-recording the same script again gives the same thread ids. Two background jobs that run at the
-same time are written one call after the other, each call whole, so that
-their steps, variables and returns stay in their own frames. A background
-job that is still inside a function holds the script's later events back
-until it returns or the script exits; a job still inside a function when
-the script exits has that frame closed with no return value.
+recording the same script again gives the same thread ids. Two background
+jobs that run at the same time are written one call after the other, each
+call whole, so that their steps, variables and returns stay in their own
+frames. A background job that is still inside a function holds the script's
+later events back until it returns or the script exits; a job still inside
+a function when the script exits has that frame closed with no return value.
+
+The writer holds back at most 100,000 events at once. Past that, it ends
+the calls in the way with no return value, writes the events it held back
+in the order they arrived, and records a trace log event in each thread
+concerned, so that the trace shows where it is degraded; a later return
+from a call ended this way is reported on stderr and ignored.
 
 ## Output
 
