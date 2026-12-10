@@ -363,8 +363,9 @@ _ct_target_script_native="$_ct_np"
 # inherits the two variables below; the first line it writes finds a pid
 # that is not its own there, starts its own count, and names in `pp=` the
 # shell it inherited them from: its parent, or the nearest ancestor that
-# wrote a line. The trace writer gives each producer a call stack of its
-# own.
+# wrote a line. The trace writer keeps each producer's frames apart: the
+# trace has one call stack, so it writes the producers' calls one after
+# another, each whole.
 # See: https://www.gnu.org/software/bash/manual/html_node/Bash-Variables.html (BASHPID)
 _ct_wire_pid=$BASHPID
 _ct_wire_seq=0

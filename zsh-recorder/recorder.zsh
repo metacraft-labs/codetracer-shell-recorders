@@ -89,8 +89,9 @@ fi
 # subshell inherits the two variables below; the first line it writes finds
 # a pid that is not its own there, starts its own count, and names in `pp=`
 # the shell it inherited them from: its parent, or the nearest ancestor
-# that wrote a line. The trace writer gives each producer a call stack of
-# its own.
+# that wrote a line. The trace writer keeps each producer's frames apart:
+# the trace has one call stack, so it writes the producers' calls one after
+# another, each whole.
 # See: https://zsh.sourceforge.io/Doc/Release/Zsh-Modules.html#The-zsh_002fsystem-Module
 typeset -i _ct_wire_pid=${sysparams[pid]-$$}
 typeset -i _ct_wire_seq=0

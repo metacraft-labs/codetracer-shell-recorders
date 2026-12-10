@@ -1913,10 +1913,10 @@ fn test_bash_foreground_calls_keep_their_frames_control() {
     common::check_foreground_calls_keep_their_frames(&common::BASH);
 }
 
-// Each wire event names the shell that wrote it, and the writer gives
-// every such producer a call stack of its own, so two concurrent
-// background jobs keep their steps, locals and returns in their own
-// frames.
+// Each wire event names the shell that wrote it, and the writer keeps
+// every such producer's frames apart, writing their calls one after
+// another, so two concurrent background jobs keep their steps, locals and
+// returns in their own frames.
 #[test]
 fn test_bash_background_jobs_keep_their_frames() {
     common::check_background_jobs_keep_their_frames(&common::BASH);
