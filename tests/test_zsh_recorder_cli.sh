@@ -63,8 +63,11 @@ trap 'rm -rf "${WORK_DIR}"' EXIT
 # byte. ZDOTDIR points at an empty directory, so no such file exists, and it
 # is exported, so every zsh below inherits it. The system-wide `/etc/zshenv`
 # (`/etc/zsh/zshenv` on Debian and Ubuntu) still runs: zsh reads it before
-# ZDOTDIR matters, and no option turns it off (not even `zsh -f`). T0 checks
-# that a `.zshenv` in the home directory is not read.
+# ZDOTDIR matters, and no option turns it off (not even `zsh -f`). It can
+# also set ZDOTDIR itself (a common XDG setup exports ZDOTDIR=$HOME/.config/zsh
+# there), and then the user's `.zshenv` in that directory is read after all;
+# this test cannot prevent that. T0 checks that a `.zshenv` in the home
+# directory is not read.
 # https://zsh.sourceforge.io/Doc/Release/Files.html#Startup_002fShutdown-Files
 ZDOTDIR="${WORK_DIR}/zdotdir"
 mkdir "${ZDOTDIR}"
