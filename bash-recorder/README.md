@@ -35,7 +35,10 @@ Bash 4.0 or newer, both for the launcher and for the recorded script (the
 `bash` found on `PATH` runs both). On an older Bash the launcher exits with
 an error that names the version it found. `tests/test_bash_recorder_cli.sh`
 runs the recorder under Bash 4.0, the oldest supported release, which the
-Linux dev shell provides as `CT_TEST_BASH_4_0`.
+Linux dev shell provides as `CT_TEST_BASH_4_0`, and
+`tests/test_bash_suite_under_old_bash.sh` runs the recording suite under
+Bash 4.0, 4.2 and 4.3 (`CT_TEST_BASH_4_0`, `_4_2`, `_4_3`;
+`just test-bash-4-0`, `test-bash-4-2`, `test-bash-4-3`).
 
 ## Usage
 

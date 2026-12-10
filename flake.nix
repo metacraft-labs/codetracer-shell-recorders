@@ -92,19 +92,43 @@
           preCommit = self.checks.${system}.pre-commit-check;
           isLinux = pkgs.stdenv.isLinux;
           isDarwin = pkgs.stdenv.isDarwin;
-          # Old GNU Bash releases for tests/test_bash_recorder_cli.sh. The
+          # Old GNU Bash releases for tests/test_bash_recorder_cli.sh and
+          # tests/test_bash_suite_under_old_bash.sh. The
           # Shell Recorder specification (`Recording-Backends/Shell-Recorder.md`,
           # "Supported Shells") sets the Bash floor at 4.0, and this shell's own
           # Bash 5 cannot fail for a pre-4.4 reason (such as `set -u` treating an
           # empty array as unbound), so the test needs the floor release itself,
-          # plus a 3.2 to check that an unsupported Bash is refused by name.
+          # plus a 3.2 to check that an unsupported Bash is refused by name, and
+          # 4.2 and 4.3, whose trap behaviour differs from both 4.0 and 4.4.
           # They are exported by path only, never added to `packages`: they must
           # not shadow this shell's `bash`. Linux only: building these releases
           # with Darwin's clang is untested.
-          oldBash = version: hash: pkgs.callPackage ./nix/old-bash.nix { inherit version hash; };
+          #
+          # 4.3 is built with all of upstream's patches, as 4.3.48, the last 4.3
+          # release and the one distributions shipped: 4.3.0 drops the earlier
+          # elements of a pipeline from its status whenever a DEBUG trap runs
+          # between them (`trap : DEBUG; set -o pipefail; false | true` gives
+          # 0), which no recorder can work around, and which bash43-002 fixed;
+          # every distributed 4.3 carries that fix. The recorder warns when it
+          # runs on 4.3.0 or 4.3.1 (bash-recorder/recorder.sh).
+          oldBash =
+            version: hash: patchHashes:
+            pkgs.callPackage ./nix/old-bash.nix { inherit version hash patchHashes; };
           oldBashEnv = pkgs.lib.optionalAttrs isLinux {
-            CT_TEST_BASH_4_0 = "${oldBash "4.0" "sha256-l5PTlPZAqVAwx31ayYlySv4ZaSGVbbdBvK8UGAHFBRg="}/bin/bash";
-            CT_TEST_BASH_3_2 = "${oldBash "3.2" "sha256-JsmQJbWeMHeTALaK23ZPgkl00mek18wbNH0Uojk/n7Q="}/bin/bash";
+            CT_TEST_BASH_4_0 = "${
+              oldBash "4.0" "sha256-l5PTlPZAqVAwx31ayYlySv4ZaSGVbbdBvK8UGAHFBRg=" [ ]
+            }/bin/bash";
+            CT_TEST_BASH_4_2 = "${
+              oldBash "4.2" "sha256-onoReeycCDDGXGql19q2D3zhoqYIYYVw+Wv6culas9g=" [ ]
+            }/bin/bash";
+            CT_TEST_BASH_4_3 = "${
+              oldBash "4.3" "sha256-r8aHoo4OJNwhuYj6FZ/5289rfKqSrehkXMbVYFzQJNQ=" (
+                import ./nix/bash-4.3-patches.nix
+              )
+            }/bin/bash";
+            CT_TEST_BASH_3_2 = "${
+              oldBash "3.2" "sha256-JsmQJbWeMHeTALaK23ZPgkl00mek18wbNH0Uojk/n7Q=" [ ]
+            }/bin/bash";
           };
           # The committed `.pre-commit-config.yaml` is what the pre-commit hook
           # runs, with the flake's pre-commit: the flake provides the tools, the
@@ -201,7 +225,7 @@
               ++ pkgs.lib.optionals isDarwin [ libiconv ]
               ++ preCommit.enabledPackages;
 
-            # CT_TEST_BASH_4_0 / CT_TEST_BASH_3_2 (Linux): see `oldBashEnv` above.
+            # CT_TEST_BASH_4_0 / _4_2 / _4_3 / _3_2 (Linux): see `oldBashEnv` above.
             env = oldBashEnv;
 
             # A prefix holding both zstd.h and libzstd, for reprobuild's path

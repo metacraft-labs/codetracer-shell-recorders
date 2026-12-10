@@ -956,7 +956,8 @@ fn bash_version() -> u32 {
 // left by `break` or `continue` must not depend on the Bash release, which
 // before 5.1 tells a DEBUG trap less about trap actions and subshells: each
 // expected stream below is what Bash 5.1 and later record, and the suite
-// checks it under Bash 4.0 as well (`just test-bash-4-0`).
+// checks it under Bash 4.0, 4.2 and 4.3 as well (`just test-bash-4-0`,
+// `test-bash-4-2`, `test-bash-4-3`).
 
 /// An ERR action left early by `break` is over once the loop is: the
 /// commands after the loop (lines 11 and 12, in `f`) are the script's and
@@ -1341,18 +1342,20 @@ fn test_bash_exit_action_plain_exit_keeps_the_trap_status() {
 ///   `EX_SHERRBASE`, so the builtin returns), the action goes on, and its
 ///   plain `exit` exits with the trap's status, 5. Measured with 5.3.3,
 ///   5.3.9, 5.3.15 and 5.3.20.
-/// - Bash 4.1 to 5.2: exits there with 2. Measured with 4.4.23, 5.0.11,
-///   5.1.16, 5.2.15 and 5.2.37; 4.1 to 4.3 were not measured and are taken
-///   to match 4.4.
-/// - Bash 4.0 and earlier: exits there with 255. Measured with 3.2.0 and
-///   4.0.0.
+/// - Bash 4.3 to 5.2: exits there with 2, `EX_BADUSAGE`, which
+///   `get_exitstat` (`builtins/common.c`) returns for a non-numeric
+///   argument since bash-4.3. Measured with 4.3.0, 4.4.23, 5.0.11, 5.1.16,
+///   5.2.15 and 5.2.37.
+/// - Bash 4.2 and earlier: exits there with 255, which `get_exitstat`
+///   returned before. Measured with 3.2.0, 4.0.0 and 4.2.0; 4.1 was not
+///   measured, and its `get_exitstat` returns 255 as 4.2's does.
 ///
 /// Each was a nixpkgs build, run as [`common::native_output`] runs the
 /// fixture, on x86_64-linux.
 fn plain_exit_status(version: u32) -> i32 {
     match version {
         503.. => 5,
-        401..=502 => 2,
+        403..=502 => 2,
         _ => 255,
     }
 }
@@ -1751,9 +1754,10 @@ fn test_bash_recorded_script_dollar_zero_is_script_path() {
 /// The Bash every test here runs is the first `bash` on `PATH`: the
 /// recorder (`run_recorder`), the launcher, the launcher's own
 /// `bash recorder.sh`, and the baseline the recordings are compared with
-/// (`native_stdout`). `tests/test_bash_suite_under_bash_4_0.sh` runs the
-/// suite with Bash 4.0, the specification's floor, put first on `PATH`
-/// that way, and sets `CT_TEST_EXPECT_BASH_VERSION` to `4.0.`. This test
+/// (`native_stdout`). `tests/test_bash_suite_under_old_bash.sh` runs the
+/// suite with Bash 4.0 (the specification's floor), 4.2 or 4.3 put first
+/// on `PATH` that way, and sets `CT_TEST_EXPECT_BASH_VERSION` to that
+/// release (`4.0.`, `4.2.`, `4.3.`). This test
 /// then checks that the recorder really ran on that Bash, as its `START`
 /// event and the launcher's metadata report it, so that a `PATH` that
 /// failed to select it cannot pass the suite on the installed Bash. With

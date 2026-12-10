@@ -11,6 +11,8 @@ build:
 test: build-ct-print
     cargo test
     just test-bash-4-0
+    just test-bash-4-2
+    just test-bash-4-3
     just verify-cli-convention
     just verify-cross-repo-gate
     just test-bash-cli
@@ -43,7 +45,17 @@ verify-cross-repo-gate:
 # named by CT_TEST_BASH_4_0 from the Linux dev shell. Fails on Linux when
 # that variable is unset, rather than skipping; see the script's header.
 test-bash-4-0 *ARGS:
-    bash tests/test_bash_suite_under_bash_4_0.sh {{ ARGS }}
+    bash tests/test_bash_suite_under_old_bash.sh 4.0 {{ ARGS }}
+
+# The same under Bash 4.2 (CT_TEST_BASH_4_2), whose trap actions share one
+# saved status and leave LINENO at a function's line.
+test-bash-4-2 *ARGS:
+    bash tests/test_bash_suite_under_old_bash.sh 4.2 {{ ARGS }}
+
+# The same under Bash 4.3.48 (CT_TEST_BASH_4_3), the first release that names
+# a failing subshell in BASH_COMMAND, with all of upstream's 4.3 patches.
+test-bash-4-3 *ARGS:
+    bash tests/test_bash_suite_under_old_bash.sh 4.3 {{ ARGS }}
 
 # Every test recipe is run by a workflow or carries a `# ci-test-audit:`
 # reason directly above it. See the script's header for the rule.
