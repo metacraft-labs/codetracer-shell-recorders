@@ -680,8 +680,8 @@ run_bin_limited 11 "${WORK_DIR}/t13-probe" "${ARGS_FIXTURE}" one
 T13_MIN="$(sed -n 's/.*needs at least \([0-9][0-9]*\) .*/\1/p' <<< "${RUN_STDERR}")"
 [[ "${T13_MIN}" =~ ^[0-9]+$ ]] \
   || fail "T13: under 'ulimit -n 11' the recorder must refuse and name the limit it needs; rc ${RUN_RC}; stdout: ${RUN_STDOUT}; stderr: ${RUN_STDERR}"
-# The minimum must lie above every limit the issue observed failing at (11
-# to 14; and 15, where only the simplest script records).
+# The minimum must lie above every limit the recorder was seen failing at
+# (11 to 14; and 15, where only the simplest script records).
 (( T13_MIN > 15 )) \
   || fail "T13: the minimum open-files limit ${T13_MIN} is one the issue observed failing at"
 
