@@ -1312,6 +1312,36 @@ fn test_zsh_script_function_exit_trap_runs_when_exit_unwinds_it() {
     common::assert_calls(&calls, "may_exit", 2, &[1]);
 }
 
+/// The same when the `exit` runs in the try block of an `always` block:
+/// the always block's commands run on the way out, and the function's own
+/// `EXIT` trap still runs after them, as it does natively. The shell exits
+/// 3, and the last step is the always block's command at line 11.
+#[test]
+fn test_zsh_script_function_exit_trap_runs_when_exit_unwinds_an_always_block() {
+    require_zsh!();
+    common::check_exit_action_sets_exit_code(
+        &common::ZSH,
+        "trap_fn_exit_unwound_from_always",
+        3,
+        11,
+    );
+}
+
+/// The same when the `exit` is run through a parameter (`$leave 3`), so
+/// no command the function runs is spelled `exit`: the function's own
+/// `EXIT` trap still runs, as it does natively. The shell exits 3, and the
+/// last step is that command at line 9.
+#[test]
+fn test_zsh_script_function_exit_trap_runs_when_a_hidden_exit_unwinds_it() {
+    require_zsh!();
+    common::check_exit_action_sets_exit_code(
+        &common::ZSH,
+        "trap_fn_exit_unwound_by_hidden_exit",
+        3,
+        9,
+    );
+}
+
 /// `setopt localtraps` in a function: the `ZERR` trap it sets there is the
 /// script's until the function returns, then the outer one is back, and
 /// both failures (lines 8 and 11) are recorded.

@@ -256,15 +256,21 @@ _ct_exit_suspect_size=0
 # soon as a shell function the list calls returns: it sets `retflag` there,
 # or exits the shell at once when no function is left to unwind (the end of
 # `doshfunc`, Src/exec.c). The recorder's part of such a trap must then call
-# no function before the script's action, or the action never runs. So
-# when an `exit` may be pending, the EXIT trap composed with a script
-# action (`_ct_fn_exit_composed_prefix`) only notes, without a call,
-# "<status> <caller depth>" here, for `_ct_function_returned` to act on
-# later, in the order the traps ran (`_ct_run_deferred_fn_returns`): before
-# the next function frame closes, before held RETURNs are written, and
-# before the shell or a subshell exits. `_ct_fn_exit_status` is the `$?`
-# that trap was entered with.
+# no function before the script's action, or the action never runs. Whether
+# an `exit` is pending cannot be told from the trap (the `exit` may be run
+# by `$cmd`, or seen before an `always` block ran), but the trap is then
+# entered with `$?` 0, the status of the `exit` builtin (`bin_break`,
+# Src/builtin.c). So the EXIT trap composed with a script action
+# (`_ct_fn_exit_composed_prefix`), entered with `$?` 0, notes without a
+# call "<status> <caller depth>" here, and its frame is closed after the
+# action (`_ct_run_deferred_fn_returns`). If the action does not get there
+# (it returned, or `exit` is pending and it called a function), the frame
+# is closed by the next recorder code that runs, in the order the traps
+# ran: the EXIT trap of the next function that returns, the DEBUG or ZERR
+# trap, or the exit of the shell or of a subshell. `_ct_fn_exit_status` is
+# the `$?` that trap was entered with.
 # See: https://github.com/zsh-users/zsh/blob/zsh-5.9/Src/exec.c (doshfunc)
+#      https://github.com/zsh-users/zsh/blob/zsh-5.9/Src/builtin.c (bin_break)
 typeset -a _ct_deferred_fn_returns
 _ct_fn_exit_status=0
 
@@ -311,7 +317,7 @@ _ct_close_frames_deeper_than() {
 # Write every held RETURN with its own status: the shell did not exit.
 _ct_flush_held_returns() {
     local _ct_entry
-    (( ${#_ct_deferred_fn_returns} == 0 )) || _ct_run_deferred_fn_returns 0
+    (( ${#_ct_deferred_fn_returns} == 0 )) || _ct_run_deferred_fn_returns
     for _ct_entry in "${_ct_held_returns[@]}"; do
         printf 'RETURN status=%d\n' "${_ct_entry#*:}" >&$_ct_events_fd
     done
@@ -349,9 +355,9 @@ _ct_function_returned() {
     # last command decides the flag (see `_ct_compose_trap`).
     _ct_keep_zerr_done=0
     # The frames of functions that returned before this one, whose traps
-    # left them to be closed later (see `_ct_deferred_fn_returns`), are
-    # inner to this one: they are closed first.
-    (( ${#_ct_deferred_fn_returns} == 0 )) || _ct_run_deferred_fn_returns 1
+    # left them open (see `_ct_deferred_fn_returns`), are inner to this
+    # one: they are closed first.
+    (( ${#_ct_deferred_fn_returns} == 0 )) || _ct_run_deferred_fn_returns
     (( _ct_exit_emitted || _ct_subshell_closed )) && return 0
     if (( $1 != 0 && _ct_zerr_done )); then
         _ct_keep_zerr_done=1
@@ -384,14 +390,12 @@ _ct_close_function_frame() {
     fi
 }
 
-# Close the frames whose EXIT trap left them to be closed later
+# Close the frames whose EXIT trap left them open
 # (`_ct_deferred_fn_returns`), in the order the traps ran, each with the
-# status and caller depth its trap noted. With $1 = 1, called from the EXIT
-# trap of a function that returned after them, each is followed by what its
-# trap would have done before the script's action for zsh's ZERR flag
-# (`_ct_note_exit_action_zerr`), so that the flag that trap leaves is
-# decided as it would be; elsewhere the flag is decided anew (the DEBUG
-# trap clears it, the ZERR trap sets it).
+# status and caller depth its trap noted. Their traps did, without a call,
+# what `_ct_function_returned` and `_ct_note_exit_action_zerr` do for
+# status 0 to zsh's ZERR flag (nothing is kept), so only the frames are
+# left to close.
 _ct_run_deferred_fn_returns() {
     emulate -L zsh
     local _ct_entry
@@ -401,9 +405,6 @@ _ct_run_deferred_fn_returns() {
     for _ct_entry in "${_ct_entries[@]}"; do
         if (( ! _ct_exit_emitted && ! _ct_subshell_closed )); then
             _ct_close_function_frame ${=_ct_entry}
-        fi
-        if (( $1 )); then
-            _ct_note_exit_action_zerr "${_ct_entry%% *}"
         fi
     done
     return 0
@@ -507,7 +508,7 @@ _ct_note_exit_action_zerr() {
 _ct_close_subshell_frames() {
     (( _ct_subshell_closed )) && return 0
     (( _ct_frames_subshell == ZSH_SUBSHELL )) || return 0
-    (( ${#_ct_deferred_fn_returns} == 0 )) || _ct_run_deferred_fn_returns 0
+    (( ${#_ct_deferred_fn_returns} == 0 )) || _ct_run_deferred_fn_returns
     _ct_subshell_closed=1
     local _ct_entry _ct_code=$(( $1 & 255 ))
     for _ct_entry in "${_ct_held_returns[@]}"; do
@@ -529,7 +530,7 @@ _ct_close_subshell_frames() {
 # the exit status (spec "Script Exit").
 _ct_flush_held_returns_before_exit() {
     local _ct_entry
-    (( ${#_ct_deferred_fn_returns} == 0 )) || _ct_run_deferred_fn_returns 0
+    (( ${#_ct_deferred_fn_returns} == 0 )) || _ct_run_deferred_fn_returns
     for _ct_entry in "${_ct_held_returns[@]}"; do
         if (( ${_ct_entry%%:*} > _ct_exit_suspect_size )); then
             printf 'RETURN status=%d\n' "${_ct_entry#*:}" >&$_ct_events_fd
@@ -1933,38 +1934,29 @@ _ct_fn_exit_action='_ct_function_returned $? ${#funcstack[@]}'
 _ct_fn_exit_trap="${_ct_fn_exit_action}"$'\n_ct_function_trap_end'
 
 # The recorder's part of a function's EXIT trap composed with a script EXIT
-# action (`_ct_compose_trap`): `_ct_fn_exit_action` followed by
-# `_ct_note_exit_action_zerr`, except while an `exit` may be pending, when
-# it calls no function, so that the action runs wherever zsh would run it
-# (see `_ct_deferred_fn_returns`). An `exit` is pending only if one was
-# suspected, and then the trap is entered with `$?` 0: the `exit` builtin
-# returns 0 (`bin_break`, Src/builtin.c), and the function returns with
-# that status. (Only an `always` block that fails on the way out gives it
-# another status; its action is then not run, as before.) So a non-zero
-# status, the status of a function that returned, takes the ordinary path.
+# action (`_ct_compose_trap`). Entered with a non-zero status, the status
+# of a function that returned, it is `_ct_fn_exit_action` followed by
+# `_ct_note_exit_action_zerr`, and the action runs in the `case` arm 1.
+# Entered with `$?` 0, as it is while an `exit` may be pending, it calls no
+# function (see `_ct_deferred_fn_returns`): it does what those two do for
+# status 0, except closing the frame, which the `case` arm 2 does after
+# the action. For status 0 zsh's ZERR flag is never used, so commands after
+# the action change nothing the script can see.
 # It is plain list code in the script's environment: it only assigns
 # parameters the recorder declared and tests with conditions, which
 # neither run ZERR nor end an ERR_EXIT shell, under any option the script
 # may have set. Its first word is how the recorder recognises it as its own
 # (`_ct_is_recorder_action`).
-# See: https://github.com/zsh-users/zsh/blob/zsh-5.9/Src/builtin.c (bin_break)
 _ct_fn_exit_composed_prefix='_ct_fn_exit_status=$?
-if (( _ct_exit_suspect && _ct_fn_exit_status == 0 )); then
+if (( _ct_fn_exit_status == 0 )); then
 _ct_deferred_fn_returns+=("0 ${#funcstack[@]}")
-_ct_run_script_EXIT=1
+_ct_run_script_EXIT=2
 _ct_script_status_EXIT=0
+_ct_keep_zerr_done=0
+_ct_zerr_done=0
 else
 _ct_function_returned $_ct_fn_exit_status ${#funcstack[@]}
 _ct_note_exit_action_zerr "$_ct_script_status_EXIT"
-fi'
-
-# The command that gives the script's EXIT action the `$?` the trap was
-# entered with: `_ct_set_status` (see there) for a non-zero status, and no
-# function call for 0, the status of a trap that may run while an `exit`
-# is pending (see `_ct_fn_exit_composed_prefix`).
-_ct_fn_exit_status_restore='if (( _ct_script_status_EXIT )); then
-_ct_set_status "$_ct_script_status_EXIT" && :
-else :
 fi'
 
 # Whether file $1 is the recorder's own, the shim, or no file at all: no
@@ -2075,7 +2067,7 @@ _ct_is_recorder_action() {
 _ct_compose_trap() {
     emulate -L zsh
     local _ct_t_cond="$1" _ct_t_id="${2:-}" _ct_t_key="$1" _ct_t_body _ct_t_prefix
-    local _ct_t_restore
+    local _ct_t_arms=""
     [[ "$_ct_t_key" == ERR ]] && _ct_t_key=ZERR
     # The EXIT trap of the shell itself (see "The script's EXIT action"):
     # it only notes the action for the zshexit hook, which runs it. Without
@@ -2117,15 +2109,19 @@ if (( _ct_exit_via_errexit )); then builtin exit \"\$_ct_zerr_status\"; fi"
     else
         _ct_t_body="${_ct_script_trap_src[$_ct_t_id]}"
     fi
-    _ct_t_restore="_ct_set_status \"\$_ct_script_status_${_ct_t_key}\" && :"
     # A script EXIT action's last command, not the recorder's, ends the
     # trap, and so decides zsh's ZERR flag after it: the recorder's suffix
     # is left out, and `_ct_function_returned` keeps nothing for it (see
-    # `_ct_note_exit_action_zerr`). The recorder's part calls no function
-    # while an `exit` may be pending (`_ct_fn_exit_composed_prefix`).
+    # `_ct_note_exit_action_zerr`). Entered with `$?` 0, the trap runs the
+    # action in arm 2, which calls no function before it and closes the
+    # frame after it (`_ct_fn_exit_composed_prefix`).
     if [[ "$_ct_t_key" == EXIT ]]; then
         _ct_t_prefix="$_ct_fn_exit_composed_prefix"
-        _ct_t_restore="$_ct_fn_exit_status_restore"
+        _ct_t_arms="
+(2) :
+${_ct_t_body}
+_ct_run_deferred_fn_returns
+;;"
         _ct_reply=""
     fi
     # Only with a script ZERR action does zsh mark the ZERR done for a
@@ -2135,9 +2131,9 @@ if (( _ct_exit_via_errexit )); then builtin exit \"\$_ct_zerr_status\"; fi"
     _ct_reply="${_ct_t_prefix}
 : ct-script-trap ${_ct_t_id}
 case \$_ct_run_script_${_ct_t_key} in
-(1) ${_ct_t_restore}
+(1) _ct_set_status \"\$_ct_script_status_${_ct_t_key}\" && :
 ${_ct_t_body}
-;;
+;;${_ct_t_arms}
 esac${_ct_reply}"
 }
 
@@ -2605,7 +2601,7 @@ _ct_debug_action='
             fi
 
             # The shell went on, so nothing held for a pending `exit` exits.
-            if (( ${#_ct_held_returns} > 0 || _ct_exit_suspect )); then
+            if (( ${#_ct_held_returns} > 0 || ${#_ct_deferred_fn_returns} > 0 || _ct_exit_suspect )); then
                 _ct_flush_held_returns
             fi
 
@@ -2818,7 +2814,7 @@ _ct_zerr_action='
         if (( _ct_zerr_depth >= 1 )) &&
            ! _ct_is_recorder_file "${funcsourcetrace[1]%%:*}"; then
             # The shell went on, so nothing held for a pending `exit` exits.
-            if (( ${#_ct_held_returns} > 0 || _ct_exit_suspect )); then
+            if (( ${#_ct_held_returns} > 0 || ${#_ct_deferred_fn_returns} > 0 || _ct_exit_suspect )); then
                 _ct_flush_held_returns
             fi
             _ct_zerr_cmd="$_ct_last_cmd"
