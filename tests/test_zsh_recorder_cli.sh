@@ -129,7 +129,12 @@ chmod +x "${FIXTURE_FULL}"
 # T0. The zsh runs of this test read none of the user's startup files. A
 # home directory whose `.zshenv` leaves a mark when it runs is put in place
 # of the user's; the launcher run with it must leave no mark and print what
-# it prints without it.
+# it prints without it. `--version` starts only the launcher's own zsh, so
+# FIXTURE is also recorded under that home: the recording starts the
+# recorder's zsh too, which sources the script, and the exported ZDOTDIR
+# must reach each of them (a launcher that started the recorder's zsh with
+# a cleared environment, or without ZDOTDIR, would let it read the home's
+# `.zshenv` again).
 # ---------------------------------------------------------------------------
 
 T0_HOME="${WORK_DIR}/t0-home"
@@ -142,7 +147,16 @@ T0_OUT="$(HOME="${T0_HOME}" zsh "${LAUNCHER}" --version)"
   || fail "T0: a zsh started by this test ran \$HOME/.zshenv (ZDOTDIR=${ZDOTDIR-unset})"
 [[ "${T0_OUT}" == "${T0_REF}" ]] \
   || fail "T0: --version under a home with a .zshenv printed '${T0_OUT}', not '${T0_REF}'"
-pass "T0 the user's zsh startup files are not read"
+T0_REC_DIR="${WORK_DIR}/t0-out"
+T0_REC_OUT="$(HOME="${T0_HOME}" zsh "${LAUNCHER}" --out-dir "${T0_REC_DIR}" "${FIXTURE}")" \
+  || fail "T0: recording ${FIXTURE} under a home with a .zshenv failed"
+[[ ! -e "${T0_MARK}" ]] \
+  || fail "T0: recording ${FIXTURE} ran \$HOME/.zshenv in a zsh the launcher started (ZDOTDIR=${ZDOTDIR-unset})"
+grep -qF "fixture-marker" <<< "${T0_REC_OUT}" \
+  || fail "T0: the fixture recorded under a home with a .zshenv printed '${T0_REC_OUT}'"
+[[ -f "${T0_REC_DIR}/fixture.ct" ]] \
+  || fail "T0: recording under a home with a .zshenv wrote no ${T0_REC_DIR}/fixture.ct"
+pass "T0 the user's zsh startup files are not read, by --version or by a recording"
 
 # ---------------------------------------------------------------------------
 # T1. --help: --format absent, --out-dir + --version + `ct print` present.
