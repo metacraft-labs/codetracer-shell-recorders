@@ -2777,34 +2777,49 @@ _ct_begin_subshell_exit() {
     builtin trap -- "\\_ct_subshell_exit_trap \"\$?\" && \\:${_ct_chain}" EXIT
 }
 
+# Whether the command $1, as BASH_COMMAND holds it, is an output command
+# (`echo`, `printf` or `print`) that writes to standard output as far as its
+# text shows: no `|`, `;` or `&` in it, and none of the redirections that
+# send its output elsewhere (`>>`, `>&`, `>/`, ` >`, `1>`, `2>`). Options
+# that do (`printf -v`) are not looked at. Returns 0 when it is.
+#
+# The step's WRITE event is that text, unexpanded (`_ct_emit_step`). The
+# recorder never runs the command to see what it prints, because running it
+# again:
+# - does twice whatever else it does: Bash has no `print` builtin, so
+#   `print` is always the script's own function, alias or program, and
+#   `echo` and `printf` can be functions too;
+# - expands its words again, in a subshell, where `$BASHPID` and
+#   `$BASH_SUBSHELL` are not what the script printed;
+# - starts a process from the DEBUG trap, which, for a later command of a
+#   pipeline, takes the place of an earlier one in the pipeline's statuses
+#   before Bash 5.1 (see `_ct_vars_file`), so that
+#   `set -eo pipefail; false | echo x` runs on past the failure.
+# A pattern test starts no process.
+_ct_prints_to_stdout() {
+    [[ "$1" == echo\ * || "$1" == printf\ * || "$1" == print\ * ]] || return 1
+    [[ "$1" != *'|'* && "$1" != *';'* && "$1" != *'&'* && "$1" != *'>>'* &&
+       "$1" != *'>&'* && "$1" != *'>/'* && "$1" != *' >'* && "$1" != *'1>'* &&
+       "$1" != *'2>'* ]]
+}
+
 # Record the step of command $3 at line $2 of the file whose quoted writer
 # form is $1 and whose BASH_SOURCE string is $5, at depth $4 (as the DEBUG
-# trap counts it): the STEP, its WRITE event if it prints, and the
-# variables after it. With $6 set to `counted`, only what the shell keeps
-# about the step is updated, for a step a subshell has already written for
-# it (see `_ct_flush_pending`).
+# trap counts it): the STEP, its WRITE event if it prints (after the STEP,
+# so that it belongs to the printing line; see `_ct_prints_to_stdout`), and
+# the variables after it. With $6 set to `counted`, only what the shell
+# keeps about the step is updated, for a step a subshell has already
+# written for it (see `_ct_flush_pending`).
 _ct_emit_step() {
     local _ct_written=1
     if [[ -n "${6-}" ]]; then
         _ct_written=0
     else
         printf 'STEP file=%s line=%d\n' "$1" "$2" >&"$_ct_events_fd"
-        if [[ "$3" == echo\ * || "$3" == printf\ * || "$3" == print\ * ]]; then
-            # Capture real expanded output for pure stdout echo/printf commands
-            # (skip piped/redirected/subshell commands to avoid side effects and
-            # false stdout events on pipelines). Emit WRITE after STEP so it
-            # attaches to the actual printing line.
-            if [[ "$3" != *'|'* && "$3" != *';'* && "$3" != *'&'* && "$3" != *'$('* && "$3" != *'`'* && "$3" != *'>>'* && "$3" != *'>&'* && "$3" != *'>/'* && "$3" != *' >'* && "$3" != *'1>'* && "$3" != *'2>'* ]]; then
-                local _ct_rendered="" _ct_qv="" _ct_out_cmd="$3"
-                _ct_rendered=$(builtin trap - DEBUG ERR RETURN EXIT; _ct_in_trap=1; eval "exec ${_ct_events_fd}>&-"; eval "$_ct_out_cmd" 2>/dev/null) || _ct_rendered="$_ct_out_cmd"
-                # A step held back is written by the ERR or RETURN handler
-                # (see `_ct_comsub_dangles`). The DEBUG trap writes the
-                # others, and runs this too: one more fork per output step,
-                # on the releases that need it only.
-                _ct_forget_comsub
-                _ct_inline_quote "$_ct_rendered"
-                printf 'WRITE content=%s\n' "$_ct_qv" >&"$_ct_events_fd"
-            fi
+        if _ct_prints_to_stdout "$3"; then
+            local _ct_qv
+            _ct_inline_quote "$3"
+            printf 'WRITE content=%s\n' "$_ct_qv" >&"$_ct_events_fd"
         fi
     fi
     _ct_step_count=$(( _ct_step_count + 1 ))
