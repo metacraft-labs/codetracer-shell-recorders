@@ -13,10 +13,9 @@ use codetracer_trace_writer_nim::NimTraceReaderHandle;
 use tempfile::TempDir;
 
 mod common;
-use common::{files_copy_path, recorded_form};
+use common::{files_copy_path, find_ct_file, recorded_form};
 
 /// CTFS magic bytes: 0xC0 0xDE 0x72 0xAC 0xE2
-const CTFS_MAGIC: &[u8] = &[0xC0, 0xDE, 0x72, 0xAC, 0xE2];
 
 fn fixture_path(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -52,52 +51,6 @@ fn record_fixture(fixture: &str) -> (TempDir, String, String) {
     );
 
     (output_dir, stdout, stderr)
-}
-
-/// Find the `.ct` file in the output directory: exactly one, named
-/// `trace.ct`, with valid CTFS magic bytes. Returns its path.
-fn find_ct_file(output_dir: &TempDir) -> PathBuf {
-    let entries: Vec<PathBuf> = std::fs::read_dir(output_dir.path())
-        .expect("Failed to read output dir")
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.extension().map_or(false, |ext| ext == "ct"))
-        .collect();
-
-    assert!(
-        !entries.is_empty(),
-        "No .ct files found in output dir. Files present: {:?}",
-        std::fs::read_dir(output_dir.path())
-            .map(|rd| rd
-                .filter_map(|e| e.ok().map(|e| e.file_name()))
-                .collect::<Vec<_>>())
-            .unwrap_or_default()
-    );
-    assert_eq!(
-        entries.len(),
-        1,
-        "Expected exactly one .ct file, found: {:?}",
-        entries
-    );
-
-    let ct_path = &entries[0];
-    assert_eq!(
-        ct_path.file_name().and_then(|n| n.to_str()),
-        Some(common::TRACE_CONTAINER),
-        "the container must be named trace.ct, whatever the script is called"
-    );
-    let data = std::fs::read(ct_path).expect("Failed to read .ct file");
-    assert!(
-        data.len() >= CTFS_MAGIC.len(),
-        ".ct file is too small ({} bytes) to contain CTFS magic",
-        data.len()
-    );
-    assert_eq!(
-        &data[..CTFS_MAGIC.len()],
-        CTFS_MAGIC,
-        ".ct file does not start with CTFS magic bytes"
-    );
-
-    ct_path.clone()
 }
 
 /// Read the registered source paths from the `.ct` container produced
@@ -738,10 +691,36 @@ fn test_bash_bundle_matches_the_convention() {
     common::check_bundle_matches_the_convention(&common::BASH);
 }
 
+/// A recording made from a working directory whose name is not UTF-8
+/// succeeds, and `meta.dat` names no working directory rather than a mangled
+/// one (`common::check_records_from_a_working_directory_that_is_not_utf8`).
+#[cfg(target_os = "linux")]
+#[test]
+fn test_bash_records_from_a_working_directory_that_is_not_utf8() {
+    common::check_records_from_a_working_directory_that_is_not_utf8(&common::BASH);
+}
+
+/// The check `test_bash_expected_failure_meta_dat_records_the_language`
+/// makes accepts metadata with a field that holds the language, and only
+/// that: a program path or an argument holding the name does not count.
+#[test]
+fn test_meta_dat_records_the_language_check_control() {
+    let records =
+        |metadata: serde_json::Value| common::metadata_records_the_language(&metadata, "bash");
+    assert!(records(serde_json::json!({
+        "program": "/home/u/x.sh", "language": "bash", "args": []
+    })));
+    assert!(!records(serde_json::json!({
+        "program": "/usr/bin/bash", "args": ["bash"], "workdir": "/home/bash", "recorder": ""
+    })));
+    assert!(!records(serde_json::json!({"language": "zsh"})));
+    assert!(!records(serde_json::json!(null)));
+}
+
 /// The first bytes of a CTFS container, which is all the layout check reads
 /// of `trace.ct`.
 fn write_container_stub(path: &std::path::Path) {
-    let mut bytes = CTFS_MAGIC.to_vec();
+    let mut bytes = common::CTFS_MAGIC.to_vec();
     bytes.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0]);
     std::fs::write(path, bytes).expect("failed to write a container stub");
 }
@@ -2229,6 +2208,16 @@ fn test_bash_exit_is_last_when_the_job_is_waited_for_control() {
 )]
 fn test_bash_expected_failure_exit_is_last_when_a_job_outlives_the_script() {
     common::check_exit_is_last_when_a_job_outlives_the_script(&common::BASH);
+}
+
+// The trace format's `meta.dat` has no field for a language, so a recording
+// does not say it was made by Bash, as the launcher's retired
+// `trace_db_metadata.json` sidecar did. Until the format gives the language
+// a place, `ct` derives it from the program's extension.
+#[test]
+#[should_panic(expected = "DEFECT STILL PRESENT: meta.dat does not record the language")]
+fn test_bash_expected_failure_meta_dat_records_the_language() {
+    common::check_meta_dat_records_the_language(&common::BASH);
 }
 
 /// Whether the Bash under test runs `snippet` with status 0.

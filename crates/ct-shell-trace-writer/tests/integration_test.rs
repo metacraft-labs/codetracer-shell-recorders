@@ -6,6 +6,8 @@ use codetracer_trace_writer_nim::{decode_cbor_value_record, NimTraceReaderHandle
 use ct_shell_trace_writer::trace_bridge::TraceBridge;
 use ct_shell_trace_writer::wire_protocol::parse_line;
 
+mod common;
+
 fn bytes_from_json_array(value: &serde_json::Value) -> Vec<u8> {
     value
         .as_array()
@@ -101,8 +103,8 @@ enum ExpectedArgValue<'a> {
 /// (`test_script.ct` for `/tmp/test_script.sh`), so the bridge has it write
 /// into a staging directory and moves it to `trace.ct` when it is complete.
 /// Nothing else is left behind: the output directory then holds only
-/// `trace.ct` and `symbols.json` (`/tmp/test_script.sh` is not a file, so
-/// nothing is copied to `files/`).
+/// `trace.ct`, `symbols.json` and `files/`, which is empty here
+/// (`/tmp/test_script.sh` is not a file, so nothing is copied to it).
 #[test]
 fn test_full_event_stream_to_trace() {
     let input = r#"START program=/tmp/test_script.sh shell=bash shell_version=5.2.0
@@ -149,8 +151,12 @@ EXIT code=0"#;
     let ct_path = output_dir.join("trace.ct");
     assert_eq!(
         entry_names(output_dir),
-        ["symbols.json", "trace.ct"],
-        "the output directory must hold trace.ct and symbols.json, and nothing else"
+        ["files", "symbols.json", "trace.ct"],
+        "the output directory must hold trace.ct, files/ and symbols.json, and nothing else"
+    );
+    assert!(
+        entry_names(&output_dir.join("files")).is_empty(),
+        "files/ must be there, and empty when no recorded source is a file"
     );
 
     let ct_size = fs::metadata(&ct_path).unwrap().len();
@@ -186,9 +192,9 @@ fn read_program(ct_path: &std::path::Path) -> String {
         .program()
 }
 
-/// Whether `bytes` start with the CTFS magic, C0 DE 72 AC E2.
+/// Whether `bytes` start with the CTFS magic.
 fn is_ctfs_container(bytes: &[u8]) -> bool {
-    bytes.starts_with(&[0xC0, 0xDE, 0x72, 0xAC, 0xE2])
+    bytes.starts_with(common::CTFS_MAGIC)
 }
 
 /// Verify that ARG events stage call arguments, drain onto the next CALL
@@ -483,6 +489,19 @@ fn run_writer_in(
     args: &[&str],
     stdin: &str,
 ) -> std::process::Output {
+    run_writer_with(cwd, args.iter().map(std::ffi::OsStr::new), stdin)
+}
+
+/// `run_writer_in`, with arguments that need not be UTF-8.
+fn run_writer_with<I, S>(
+    cwd: Option<&std::path::Path>,
+    args: I,
+    stdin: &str,
+) -> std::process::Output
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
     use std::io::Write;
     use std::process::{Command, Stdio};
 
@@ -821,8 +840,8 @@ fn test_cli_writes_trace_ct_whatever_the_program_is_called() {
         );
         assert_eq!(
             entry_names(tmp_dir.path()),
-            ["symbols.json", "trace.ct"],
-            "{program}: the output directory must hold trace.ct and symbols.json only"
+            ["files", "symbols.json", "trace.ct"],
+            "{program}: the output directory must hold trace.ct, files/ and symbols.json only"
         );
         let ct_path = tmp_dir.path().join("trace.ct");
         assert!(
@@ -872,7 +891,7 @@ fn test_cli_replaces_an_old_trace_ct_and_leaves_a_script_named_file_alone() {
     );
     assert_eq!(
         entry_names(tmp_dir.path()),
-        ["args.ct", "symbols.json", "trace.ct"],
+        ["args.ct", "files", "symbols.json", "trace.ct"],
         "no staging directory may be left behind"
     );
 }
@@ -1011,4 +1030,284 @@ fn test_cli_records_the_working_directory() {
             "without --workdir, the writer's own working directory; got {recorded}"
         );
     }
+}
+
+/// A staging directory an earlier run left (a writer that was killed cannot
+/// remove its own) is removed by the next run in the same output directory,
+/// whose bundle then holds only its own entries. Only directories of the
+/// staging name are removed: a file of such a name, and a symbolic link to a
+/// directory, are left as they were, and the link is not followed.
+#[test]
+fn test_cli_removes_staging_directories_an_earlier_run_left() {
+    let tmp_dir = tempfile::tempdir().expect("failed to create temp dir");
+    let out = tmp_dir.path().join("out");
+    let leftover = out.join(".trace.ct.Ab12Cd");
+    fs::create_dir_all(&leftover).expect("create the leftover staging directory");
+    fs::write(leftover.join("args.ct"), b"a partial container").expect("write it");
+    fs::create_dir(out.join(".trace.ct.Ef34Gh")).expect("create an empty one");
+    fs::write(out.join(".trace.ct.note"), b"not a directory").expect("write the file");
+    #[cfg(unix)]
+    {
+        let elsewhere = tmp_dir.path().join("elsewhere");
+        fs::create_dir(&elsewhere).expect("create the link's target");
+        fs::write(elsewhere.join("keep"), b"kept").expect("write into it");
+        std::os::unix::fs::symlink(&elsewhere, out.join(".trace.ct.link"))
+            .expect("create the link");
+    }
+    let expected: &[&str] = if cfg!(unix) {
+        &[
+            ".trace.ct.link",
+            ".trace.ct.note",
+            "files",
+            "symbols.json",
+            "trace.ct",
+        ]
+    } else {
+        &[".trace.ct.note", "files", "symbols.json", "trace.ct"]
+    };
+
+    let output = run_writer(
+        &[
+            "--out-dir",
+            out.to_str().expect("utf-8 temp dir"),
+            "--program",
+            "/tmp/args.sh",
+        ],
+        ARGS_SCRIPT_EVENTS,
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "the writer must exit 0; status {:?}, stderr={stderr}",
+        output.status
+    );
+    assert_eq!(
+        entry_names(&out),
+        expected,
+        "the leftover staging directories must be gone, and nothing else"
+    );
+    assert_eq!(
+        fs::read(out.join(".trace.ct.note")).expect("read the file"),
+        b"not a directory"
+    );
+    #[cfg(unix)]
+    assert_eq!(
+        fs::read(tmp_dir.path().join("elsewhere").join("keep")).expect("read through the link"),
+        b"kept",
+        "the link's target must be left as it was"
+    );
+}
+
+/// A writer killed while it records leaves its staging directory, with the
+/// partial container, and no `trace.ct`; the next run in the same output
+/// directory removes that directory and writes a complete bundle.
+#[test]
+fn test_cli_a_killed_writer_leaves_a_staging_directory_the_next_run_removes() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let tmp_dir = tempfile::tempdir().expect("failed to create temp dir");
+    let out = tmp_dir.path().join("out");
+    let out_str = out.to_str().expect("utf-8 temp dir");
+    let staging_dirs = || -> Vec<String> {
+        fs::read_dir(&out)
+            .map(|rd| {
+                rd.filter_map(|e| e.ok())
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .filter(|name| name.starts_with(".trace.ct."))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+
+    let bin = locate_trace_writer_binary();
+    let mut child = Command::new(&bin)
+        .args(["--out-dir", out_str, "--program", "/tmp/args.sh"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap_or_else(|e| panic!("failed to execute {bin:?}: {e}"));
+    let mut stdin = child.stdin.take().expect("piped stdin");
+    stdin
+        .write_all(
+            b"START program=/tmp/args.sh shell=bash shell_version=5.2.0\n\
+              PATH file=/tmp/args.sh\n\
+              STEP file=/tmp/args.sh line=1\n",
+        )
+        .expect("write the start of the stream");
+    stdin.flush().expect("flush the stream");
+    // The stream is left open, so the writer is mid-recording when it is
+    // killed: wait until its staging directory is there.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while staging_dirs().is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "the writer created no staging directory in {out:?} after START"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    child.kill().expect("kill the writer");
+    child.wait().expect("reap the writer");
+    drop(stdin);
+
+    assert_eq!(
+        staging_dirs().len(),
+        1,
+        "a killed writer leaves its staging directory: {:?}",
+        entry_names(&out)
+    );
+    assert!(
+        !out.join("trace.ct").exists(),
+        "a killed writer must not leave a trace.ct"
+    );
+
+    let output = run_writer(
+        &["--out-dir", out_str, "--program", "/tmp/args.sh"],
+        ARGS_SCRIPT_EVENTS,
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "the next run must exit 0; status {:?}, stderr={stderr}",
+        output.status
+    );
+    assert_eq!(
+        entry_names(&out),
+        ["files", "symbols.json", "trace.ct"],
+        "the next run must leave its bundle and nothing of the killed run"
+    );
+    assert_eq!(read_program(&out.join("trace.ct")), "/tmp/args.sh");
+}
+
+/// A stream records one run, so a second START is reported and ignored: the
+/// trace is the first START's, the run succeeds, and the warning names the
+/// program of the START that was ignored.
+#[test]
+fn test_cli_ignores_a_second_start() {
+    let tmp_dir = tempfile::tempdir().expect("failed to create temp dir");
+    let out_dir = tmp_dir.path().to_str().expect("utf-8 temp dir");
+    let events = "START program=/tmp/args.sh shell=bash shell_version=5.2.0\n\
+                  PATH file=/tmp/args.sh\n\
+                  STEP file=/tmp/args.sh line=1\n\
+                  START program=/tmp/other.sh shell=bash shell_version=5.2.0\n\
+                  STEP file=/tmp/args.sh line=2\n\
+                  EXIT code=0\n";
+    let output = run_writer(&["--out-dir", out_dir, "--program", "/tmp/args.sh"], events);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "a second START must not fail the recording; status {:?}, stderr={stderr}",
+        output.status
+    );
+    assert!(
+        stderr.contains("warning: a second START (program=/tmp/other.sh); ignored"),
+        "stderr must report the ignored START; stderr={stderr}"
+    );
+    assert_eq!(
+        entry_names(tmp_dir.path()),
+        ["files", "symbols.json", "trace.ct"]
+    );
+    assert_eq!(
+        read_program(&tmp_dir.path().join("trace.ct")),
+        "/tmp/args.sh"
+    );
+}
+
+/// The working directory, whether `--workdir` names it or it is the
+/// writer's own, is left out of `meta.dat` when its name is not UTF-8, as
+/// `meta.dat` requires, with a warning: the recording itself succeeds. Before
+/// the writer read its arguments as the operating system's strings, such a
+/// `--workdir` made it panic.
+#[cfg(unix)]
+#[test]
+fn test_cli_leaves_out_a_working_directory_that_is_not_utf8() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let tmp_dir = tempfile::tempdir().expect("failed to create temp dir");
+    let out = tmp_dir.path().join("out");
+    let read_workdir = |label: &str, output: std::process::Output| -> String {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "{label}: the writer must exit 0; status {:?}, stderr={stderr}",
+            output.status
+        );
+        assert!(
+            stderr.contains("is not UTF-8, which meta.dat requires, so the trace names none"),
+            "{label}: stderr must say why the trace names no working directory; stderr={stderr}"
+        );
+        NimTraceReaderHandle::open(&out.join("trace.ct").to_string_lossy())
+            .unwrap_or_else(|e| panic!("{label}: failed to open trace.ct: {e}"))
+            .workdir()
+    };
+    let raw = OsStr::from_bytes(b"/home/someone/cwd-\xff");
+
+    let args: [&OsStr; 6] = [
+        OsStr::new("--out-dir"),
+        out.as_os_str(),
+        OsStr::new("--program"),
+        OsStr::new("/tmp/args.sh"),
+        OsStr::new("--workdir"),
+        raw,
+    ];
+    let output = run_writer_with(None, args, ARGS_SCRIPT_EVENTS);
+    assert_eq!(read_workdir("--workdir", output), "");
+
+    // Without `--workdir`, from a directory of such a name. Linux only:
+    // macOS and Windows file systems do not take the name.
+    #[cfg(target_os = "linux")]
+    {
+        let cwd = tmp_dir.path().join(OsStr::from_bytes(b"cwd-\xff"));
+        fs::create_dir(&cwd).expect("create the working directory");
+        let output = run_writer_with(
+            Some(&cwd),
+            [
+                OsStr::new("--out-dir"),
+                out.as_os_str(),
+                OsStr::new("--program"),
+                OsStr::new("/tmp/args.sh"),
+            ],
+            ARGS_SCRIPT_EVENTS,
+        );
+        assert_eq!(read_workdir("the writer's own", output), "");
+    }
+}
+
+/// A program path that is not UTF-8 cannot be recorded as text: the writer
+/// refuses it by name and exits 1, rather than panic (exit 101) as it did
+/// when it read its arguments with `std::env::args`.
+#[cfg(unix)]
+#[test]
+fn test_cli_refuses_a_program_that_is_not_utf8() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let tmp_dir = tempfile::tempdir().expect("failed to create temp dir");
+    let output = run_writer_with(
+        None,
+        [
+            OsStr::new("--out-dir"),
+            tmp_dir.path().as_os_str(),
+            OsStr::new("--program"),
+            OsStr::from_bytes(b"/tmp/\xff.sh"),
+        ],
+        ARGS_SCRIPT_EVENTS,
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "the writer must exit 1; stderr={stderr}"
+    );
+    assert!(
+        stderr.contains("ct-shell-trace-writer: error: --program is not UTF-8: /tmp/\u{FFFD}.sh"),
+        "stderr must name the argument it refused; stderr={stderr}"
+    );
+    assert!(
+        entry_names(tmp_dir.path()).is_empty(),
+        "nothing may be written"
+    );
 }

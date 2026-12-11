@@ -136,8 +136,22 @@ impl TraceBridge {
     /// first record and never rewrites it, so the working directory is
     /// handed to it when `START` is processed. Without it, `meta.dat` names
     /// no working directory.
-    pub fn set_workdir(&mut self, workdir: &Path) {
+    ///
+    /// # Errors
+    ///
+    /// Refuses a path that is not UTF-8, and keeps none: every string
+    /// `meta.dat` carries is UTF-8, and the path converted with replacement
+    /// characters would name a directory that does not exist.
+    pub fn set_workdir(&mut self, workdir: &Path) -> Result<(), String> {
+        if workdir.to_str().is_none() {
+            return Err(format!(
+                "the working directory {} is not UTF-8, which meta.dat requires, \
+                 so the trace names none",
+                workdir.display()
+            ));
+        }
         self.workdir = Some(workdir.to_path_buf());
+        Ok(())
     }
 
     /// Process a single wire protocol event.
@@ -148,6 +162,17 @@ impl TraceBridge {
                 shell: _,
                 shell_version: _,
             } => {
+                if self.started {
+                    // One stream records one run, which has one START. A
+                    // second one is a recorder fault: it is reported and
+                    // ignored, like a RETURN with no open call, rather than
+                    // open a second root in the trace being written (see
+                    // `handle_start`) or fail it.
+                    eprintln!(
+                        "ct-shell-trace-writer: warning: a second START (program={program}); ignored"
+                    );
+                    return Ok(());
+                }
                 self.handle_start(&program)?;
             }
             WireEvent::Path { file } => {
@@ -250,6 +275,7 @@ impl TraceBridge {
                 "a directory of that name is in the way".into(),
             ));
         }
+        self.remove_leftover_staging_dirs();
         let staging = tempfile::Builder::new()
             .prefix(STAGING_PREFIX)
             .tempdir_in(&self.output_dir)
@@ -478,6 +504,49 @@ impl TraceBridge {
         Ok(())
     }
 
+    /// Remove the staging directories earlier runs left in the output
+    /// directory.
+    ///
+    /// A run removes its own staging directory whether it succeeds or fails,
+    /// but only while the process lives to do it: a writer that is killed
+    /// (`SIGKILL`, or a signal it does not catch, such as an interrupt from
+    /// the terminal) leaves the directory, with a partial container in it,
+    /// behind. Its random name is never used again, so the next run in the
+    /// same output directory removes it, and the bundle it writes holds only
+    /// its own entries.
+    ///
+    /// Only directories named with this writer's staging prefix are removed;
+    /// a symbolic link of such a name is not followed or removed. A
+    /// directory that cannot be removed is reported and left. Two runs in
+    /// one output directory at the same time are not supported (they would
+    /// replace each other's `trace.ct`): the later one removes the earlier
+    /// one's staging directory, so the earlier one fails instead of losing
+    /// its trace without a word.
+    fn remove_leftover_staging_dirs(&self) {
+        let Ok(entries) = fs::read_dir(&self.output_dir) else {
+            // The staging directory cannot be created either; that error
+            // is the one reported.
+            return;
+        };
+        for entry in entries.flatten() {
+            let is_staging_name = entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with(STAGING_PREFIX));
+            // `DirEntry::file_type` does not follow a symbolic link.
+            let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
+            if is_staging_name && is_dir {
+                if let Err(e) = fs::remove_dir_all(entry.path()) {
+                    eprintln!(
+                        "ct-shell-trace-writer: warning: cannot remove the staging directory \
+                         {} an earlier run left: {e}",
+                        entry.path().display()
+                    );
+                }
+            }
+        }
+    }
+
     /// Move the container the writer finished in the staging directory to
     /// `<output_dir>/trace.ct`, and remove the staging directory.
     ///
@@ -548,8 +617,13 @@ impl TraceBridge {
     /// finalization are all non-copyable and simply left out of `files/`.
     /// Duplicate paths (the same file registered more than once) copy the
     /// file at most once because the destination is idempotent.
+    ///
+    /// `files/` itself is created even when nothing can be copied (a script
+    /// that deleted itself): the bundle of the recorder CLI conventions is
+    /// `trace.ct` and `files/`, and a reader may rely on both.
     fn copy_source_files(&self) -> Result<(), Box<dyn Error>> {
         let files_dir = self.output_dir.join("files");
+        std::fs::create_dir_all(&files_dir)?;
 
         for src in &self.registered_paths {
             let src_path = Path::new(src);

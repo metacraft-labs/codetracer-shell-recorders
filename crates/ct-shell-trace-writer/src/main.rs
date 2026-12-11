@@ -1,3 +1,4 @@
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
 use std::path::PathBuf;
@@ -66,7 +67,14 @@ enum CliCommand {
 /// the script, everything is the script's arguments). `--help` / `-h` and
 /// `--version` / `-V` are therefore honoured only among the options before
 /// `--args`, and the first one seen wins; neither needs `--out-dir`.
-fn parse_cli_args(argv: &[String]) -> Result<CliCommand, String> {
+///
+/// The tokens are the operating system's, not necessarily UTF-8. The two
+/// directories are taken as they are: `--out-dir` is only written to, and a
+/// `--workdir` that is not UTF-8 is left out of the trace later, with a
+/// warning (`TraceBridge::set_workdir`). The program and the script's
+/// arguments are recorded as text, so one that is not UTF-8 is an error
+/// rather than a value recorded wrongly.
+fn parse_cli_args(argv: &[OsString]) -> Result<CliCommand, String> {
     let mut output_dir: Option<PathBuf> = None;
     let mut program = String::from("unknown");
     let mut workdir: Option<PathBuf> = None;
@@ -74,38 +82,41 @@ fn parse_cli_args(argv: &[String]) -> Result<CliCommand, String> {
 
     let mut tokens = argv.iter();
     while let Some(token) = tokens.next() {
-        match token.as_str() {
-            "--version" | "-V" => return Ok(CliCommand::Version),
-            "--help" | "-h" => return Ok(CliCommand::Help),
-            "--out-dir" => {
+        match token.to_str() {
+            Some("--version" | "-V") => return Ok(CliCommand::Version),
+            Some("--help" | "-h") => return Ok(CliCommand::Help),
+            Some("--out-dir") => {
                 let value = tokens.next().ok_or("--out-dir requires a value")?;
                 output_dir = Some(PathBuf::from(value));
             }
-            "--program" => {
-                program = tokens.next().ok_or("--program requires a value")?.clone();
+            Some("--program") => {
+                let value = tokens.next().ok_or("--program requires a value")?;
+                program = utf8_text(value, "--program")?;
             }
-            "--workdir" => {
+            Some("--workdir") => {
                 let value = tokens.next().ok_or("--workdir requires a value")?;
                 workdir = Some(PathBuf::from(value));
             }
-            "--args" => {
+            Some("--args") => {
                 // Everything that remains belongs to the script.
-                extra_args.extend(tokens.by_ref().cloned());
+                for value in tokens.by_ref() {
+                    extra_args.push(utf8_text(value, "a script argument")?);
+                }
             }
             // `--format` was removed in the 2026-05 convention compliance pass.
             // Recorders never branch on output format — CTFS is the sole
             // output.  We reject it loudly
             // rather than ignoring it so a stale launcher / caller surfaces
             // immediately instead of silently writing the wrong format.
-            "--format" | "-f" => {
+            Some("--format" | "-f") => {
                 return Err(
                     "--format is no longer supported (CTFS is the sole output format; \
                      use `ct print` to convert the recorded .ct bundle to JSON)"
                         .to_string(),
                 );
             }
-            other => {
-                return Err(format!("unknown option: {other}"));
+            _ => {
+                return Err(format!("unknown option: {}", token.to_string_lossy()));
             }
         }
     }
@@ -120,6 +131,14 @@ fn parse_cli_args(argv: &[String]) -> Result<CliCommand, String> {
     }))
 }
 
+/// `value` as text, or an error naming it as `what` when it is not UTF-8.
+fn utf8_text(value: &OsStr, what: &str) -> Result<String, String> {
+    value
+        .to_str()
+        .map(str::to_owned)
+        .ok_or_else(|| format!("{what} is not UTF-8: {}", value.to_string_lossy()))
+}
+
 /// Exit with `run`'s status. `process::exit` runs no destructors, so it is
 /// called only here, once `run` has returned and dropped everything it
 /// held: the trace bridge removes its staging directory when it is dropped
@@ -132,7 +151,9 @@ fn main() {
 /// the trace. Returns the process exit status: 0 when the trace was written
 /// (or help or the version was printed), 1 when it was not.
 fn run() -> i32 {
-    let argv: Vec<String> = std::env::args().skip(1).collect();
+    // `args_os`, not `args`: `args` panics on a token that is not UTF-8,
+    // such as the path of a working directory named in another encoding.
+    let argv: Vec<OsString> = std::env::args_os().skip(1).collect();
     let cli = match parse_cli_args(&argv) {
         Ok(CliCommand::Run(c)) => c,
         Ok(CliCommand::Version) => {
@@ -164,10 +185,15 @@ fn run() -> i32 {
     // The recording's working directory: the one the caller names, or else
     // the writer's own, which a caller that starts it in the recorded
     // program's working directory leaves the same. One that cannot be read
-    // (a directory removed while the writer runs) is left out of `meta.dat`,
-    // with a warning, rather than failing the recording.
+    // (a directory removed while the writer runs), or that is not UTF-8,
+    // which `meta.dat` cannot hold, is left out of `meta.dat`, with a
+    // warning, rather than failing the recording.
     match cli.workdir.map_or_else(std::env::current_dir, Ok) {
-        Ok(workdir) => bridge.set_workdir(&workdir),
+        Ok(workdir) => {
+            if let Err(e) = bridge.set_workdir(&workdir) {
+                eprintln!("ct-shell-trace-writer: warning: {e}");
+            }
+        }
         Err(e) => eprintln!(
             "ct-shell-trace-writer: warning: cannot read the working directory, \
              so the trace names none: {e}"
@@ -268,6 +294,11 @@ mod tests {
         tokens.iter().map(|t| t.to_string()).collect()
     }
 
+    /// `tokens` as the command line the writer receives.
+    fn os_argv(tokens: &[&str]) -> Vec<OsString> {
+        tokens.iter().map(OsString::from).collect()
+    }
+
     fn run(output_dir: &str, program: &str, args: &[&str]) -> CliCommand {
         CliCommand::Run(CliArgs {
             output_dir: PathBuf::from(output_dir),
@@ -280,7 +311,7 @@ mod tests {
     #[test]
     fn workdir_names_the_recorded_working_directory() {
         assert_eq!(
-            parse_cli_args(&argv(&[
+            parse_cli_args(&os_argv(&[
                 "--out-dir",
                 "o",
                 "--workdir",
@@ -300,8 +331,58 @@ mod tests {
             "--workdir before --args is the writer's; after it, the script's"
         );
         assert_eq!(
-            parse_cli_args(&argv(&["--out-dir", "o", "--workdir"])),
+            parse_cli_args(&os_argv(&["--out-dir", "o", "--workdir"])),
             Err("--workdir requires a value".to_string())
+        );
+    }
+
+    /// The output and working directories are taken as the operating system
+    /// gives them, UTF-8 or not; the program and the script's arguments are
+    /// recorded as text, so one that is not UTF-8 is refused by name instead
+    /// of panicking (`std::env::args` would).
+    #[cfg(unix)]
+    #[test]
+    fn tokens_that_are_not_utf8() {
+        use std::os::unix::ffi::OsStrExt;
+        let raw = OsStr::from_bytes(b"/tmp/cwd-\xff");
+        let with = |before: &[&str], after: &[&str]| -> Vec<OsString> {
+            let mut tokens = os_argv(before);
+            tokens.push(raw.to_owned());
+            tokens.extend(os_argv(after));
+            tokens
+        };
+
+        assert_eq!(
+            parse_cli_args(&with(&["--out-dir", "o", "--workdir"], &[])),
+            Ok(CliCommand::Run(CliArgs {
+                output_dir: PathBuf::from("o"),
+                program: "unknown".to_string(),
+                workdir: Some(PathBuf::from(raw)),
+                args: Vec::new(),
+            })),
+            "a --workdir that is not UTF-8 is parsed as it is"
+        );
+        assert_eq!(
+            parse_cli_args(&with(&["--out-dir"], &[])),
+            Ok(CliCommand::Run(CliArgs {
+                output_dir: PathBuf::from(raw),
+                program: "unknown".to_string(),
+                workdir: None,
+                args: Vec::new(),
+            })),
+            "an --out-dir that is not UTF-8 is parsed as it is"
+        );
+        assert_eq!(
+            parse_cli_args(&with(&["--out-dir", "o", "--program"], &[])),
+            Err("--program is not UTF-8: /tmp/cwd-\u{FFFD}".to_string())
+        );
+        assert_eq!(
+            parse_cli_args(&with(&["--out-dir", "o", "--args", "one"], &[])),
+            Err("a script argument is not UTF-8: /tmp/cwd-\u{FFFD}".to_string())
+        );
+        assert_eq!(
+            parse_cli_args(&with(&["--out-dir", "o"], &[])),
+            Err("unknown option: /tmp/cwd-\u{FFFD}".to_string())
         );
     }
 
@@ -309,7 +390,14 @@ mod tests {
     fn help_and_version_flags_after_args_are_script_arguments() {
         for flag in ["-h", "--help", "-V", "--version"] {
             assert_eq!(
-                parse_cli_args(&argv(&["--out-dir", "o", "--program", "p", "--args", flag])),
+                parse_cli_args(&os_argv(&[
+                    "--out-dir",
+                    "o",
+                    "--program",
+                    "p",
+                    "--args",
+                    flag
+                ])),
                 Ok(run("o", "p", &[flag])),
                 "`--args {flag}`"
             );
@@ -319,7 +407,7 @@ mod tests {
     #[test]
     fn every_token_after_args_is_kept_verbatim() {
         assert_eq!(
-            parse_cli_args(&argv(&[
+            parse_cli_args(&os_argv(&[
                 "--out-dir",
                 "o",
                 "--args",
@@ -352,7 +440,7 @@ mod tests {
     #[test]
     fn args_with_nothing_after_it_records_no_arguments() {
         assert_eq!(
-            parse_cli_args(&argv(&["--out-dir", "o", "--args"])),
+            parse_cli_args(&os_argv(&["--out-dir", "o", "--args"])),
             Ok(run("o", "unknown", &[]))
         );
     }
@@ -366,17 +454,17 @@ mod tests {
             ("--version", CliCommand::Version),
         ] {
             assert_eq!(
-                parse_cli_args(&argv(&[flag])),
+                parse_cli_args(&os_argv(&[flag])),
                 Ok(expected),
                 "`{flag}` alone"
             );
         }
         assert_eq!(
-            parse_cli_args(&argv(&["--out-dir", "o", "-V", "--args", "-h"])),
+            parse_cli_args(&os_argv(&["--out-dir", "o", "-V", "--args", "-h"])),
             Ok(CliCommand::Version)
         );
         assert_eq!(
-            parse_cli_args(&argv(&["--program", "p", "--help", "--args", "x"])),
+            parse_cli_args(&os_argv(&["--program", "p", "--help", "--args", "x"])),
             Ok(CliCommand::Help)
         );
     }
@@ -384,11 +472,11 @@ mod tests {
     #[test]
     fn first_of_help_and_version_wins() {
         assert_eq!(
-            parse_cli_args(&argv(&["--help", "--version"])),
+            parse_cli_args(&os_argv(&["--help", "--version"])),
             Ok(CliCommand::Help)
         );
         assert_eq!(
-            parse_cli_args(&argv(&["-V", "-h"])),
+            parse_cli_args(&os_argv(&["-V", "-h"])),
             Ok(CliCommand::Version)
         );
     }
@@ -396,7 +484,7 @@ mod tests {
     #[test]
     fn options_parse_without_args() {
         assert_eq!(
-            parse_cli_args(&argv(&["--program", "p", "--out-dir", "o"])),
+            parse_cli_args(&os_argv(&["--program", "p", "--out-dir", "o"])),
             Ok(run("o", "p", &[]))
         );
     }
@@ -404,27 +492,27 @@ mod tests {
     #[test]
     fn errors_are_reported() {
         assert_eq!(
-            parse_cli_args(&argv(&[])),
+            parse_cli_args(&os_argv(&[])),
             Err("--out-dir is required".to_string())
         );
         assert_eq!(
-            parse_cli_args(&argv(&["--args", "-h"])),
+            parse_cli_args(&os_argv(&["--args", "-h"])),
             Err("--out-dir is required".to_string())
         );
         assert_eq!(
-            parse_cli_args(&argv(&["--out-dir"])),
+            parse_cli_args(&os_argv(&["--out-dir"])),
             Err("--out-dir requires a value".to_string())
         );
         assert_eq!(
-            parse_cli_args(&argv(&["--out-dir", "o", "--program"])),
+            parse_cli_args(&os_argv(&["--out-dir", "o", "--program"])),
             Err("--program requires a value".to_string())
         );
         assert_eq!(
-            parse_cli_args(&argv(&["--out-dir", "o", "--bogus"])),
+            parse_cli_args(&os_argv(&["--out-dir", "o", "--bogus"])),
             Err("unknown option: --bogus".to_string())
         );
         for flag in ["--format", "-f"] {
-            let err = parse_cli_args(&argv(&[flag, "json", "--out-dir", "o"]))
+            let err = parse_cli_args(&os_argv(&[flag, "json", "--out-dir", "o"]))
                 .expect_err("--format must be rejected");
             assert!(err.contains("--format is no longer supported"), "{err}");
         }
@@ -435,7 +523,7 @@ mod tests {
     #[test]
     fn option_values_are_not_reinterpreted() {
         assert_eq!(
-            parse_cli_args(&argv(&["--out-dir", "o", "--program", "--help"])),
+            parse_cli_args(&os_argv(&["--out-dir", "o", "--program", "--help"])),
             Ok(run("o", "--help", &[]))
         );
     }

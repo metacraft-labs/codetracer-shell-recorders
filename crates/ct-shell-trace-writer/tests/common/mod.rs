@@ -2065,6 +2065,45 @@ pub const TRACE_CONTAINER: &str = "trace.ct";
 /// reads none of them.
 pub const SHELL_RECORDER_SIDECARS: &[&str] = &["symbols.json"];
 
+/// The magic bytes a CTFS container opens with.
+pub const CTFS_MAGIC: &[u8] = &[0xC0, 0xDE, 0x72, 0xAC, 0xE2];
+
+/// The container of the recording in `output_dir`: exactly one `.ct` file,
+/// named `trace.ct`, that opens with the CTFS magic. Returns its path.
+pub fn find_ct_file(output_dir: &TempDir) -> PathBuf {
+    let names = || -> Vec<std::ffi::OsString> {
+        std::fs::read_dir(output_dir.path())
+            .map(|rd| rd.filter_map(|e| e.ok().map(|e| e.file_name())).collect())
+            .unwrap_or_default()
+    };
+    let entries: Vec<PathBuf> = std::fs::read_dir(output_dir.path())
+        .expect("Failed to read output dir")
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|ext| ext == "ct"))
+        .collect();
+    assert_eq!(
+        entries.len(),
+        1,
+        "expected exactly one .ct file in the output directory; entries: {:?}",
+        names()
+    );
+
+    let ct_path = &entries[0];
+    assert_eq!(
+        ct_path.file_name().and_then(|n| n.to_str()),
+        Some(TRACE_CONTAINER),
+        "the container must be named trace.ct, whatever the script is called"
+    );
+    let data = std::fs::read(ct_path).expect("Failed to read .ct file");
+    assert!(
+        data.starts_with(CTFS_MAGIC),
+        "{} does not start with the CTFS magic; it starts with {:02x?}",
+        ct_path.display(),
+        &data[..data.len().min(CTFS_MAGIC.len())]
+    );
+    ct_path.clone()
+}
+
 /// Run `tests/check-trace-bundle.sh`, the one predicate for the bundle
 /// layout, on `out_dir` with `sidecars` allowed, and return its exit status
 /// and its output (one line per violation).
@@ -2212,15 +2251,42 @@ pub fn assert_meta_dat_names(out_dir: &Path, script: &Path, args: &[&str], workd
     );
 }
 
+/// A new directory `name` in `base`, reached through a symbolic link where
+/// the host has them: `base/name` links to `base/name-target`. Returns
+/// `base/name`.
+///
+/// A recording names its working directory in the logical form the shell
+/// keeps, through the link, while the writer's own working directory, from
+/// `getcwd`, is the physical one. So a recording made from such a directory
+/// shows which of the two the launcher handed the writer: `meta.dat` names
+/// the link only when the launcher passes its `--workdir`. On Windows a link
+/// needs a privilege the tests may not hold, and `recorded_form` resolves
+/// it anyway, so there the directory is a plain one.
+pub fn linked_dir(base: &Path, name: &str) -> PathBuf {
+    let dir = base.join(name);
+    #[cfg(unix)]
+    {
+        let target = base.join(format!("{name}-target"));
+        std::fs::create_dir(&target).expect("failed to create the link's target");
+        std::os::unix::fs::symlink(&target, &dir).expect("failed to create the link");
+    }
+    #[cfg(not(unix))]
+    std::fs::create_dir(&dir).expect("failed to create the directory");
+    dir
+}
+
 /// Record `shell`'s fixture `stem` with an argument, an argument with a
-/// space and an empty one, from a working directory of its own, and assert
-/// that `meta.dat` names the recording (`assert_meta_dat_names`): the
-/// fields the launchers' retired `trace_db_metadata.json` sidecar repeated.
+/// space and an empty one, from a working directory of its own reached
+/// through a link (`linked_dir`), and assert that `meta.dat` names the
+/// recording (`assert_meta_dat_names`): the fields the launchers' retired
+/// `trace_db_metadata.json` sidecar repeated, but for the language and the
+/// shell's version, which `meta.dat` has no field for.
 pub fn check_meta_dat_names_the_recording(shell: &Shell, stem: &str) {
-    let workdir = TempDir::new().expect("failed to create temp dir");
+    let work = TempDir::new().expect("failed to create temp dir");
+    let workdir = linked_dir(work.path(), "workdir");
     let script = shell.fixture(stem);
     let args = ["one", "two words", ""];
-    let (_out, out_dir, output) = run_launcher_in(shell, workdir.path(), &script, &args);
+    let (_out, out_dir, output) = run_launcher_in(shell, &workdir, &script, &args);
     assert!(
         output.status.success(),
         "{} launcher exited {:?} for {stem}: stderr={}",
@@ -2228,12 +2294,58 @@ pub fn check_meta_dat_names_the_recording(shell: &Shell, stem: &str) {
         output.status.code(),
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_meta_dat_names(&out_dir, &script, &args, workdir.path());
+    assert_meta_dat_names(&out_dir, &script, &args, &workdir);
+}
+
+/// A recording made through `shell`'s launcher of a two-line script, from
+/// the script's own directory, reached through a link (`linked_dir`).
+pub struct TwoLineRecording {
+    /// The temporary directory the script's directory is in.
+    _work: TempDir,
+    /// The temporary directory the output directory is in.
+    _out: TempDir,
+    pub script: PathBuf,
+    pub project: PathBuf,
+    pub out_dir: PathBuf,
+    pub output: Output,
+}
+
+/// Record a two-line script through `shell`'s launcher (see
+/// `TwoLineRecording`), and assert that the launcher exited 0 and that the
+/// script's output is its own.
+pub fn record_two_line_script(shell: &Shell) -> TwoLineRecording {
+    let work = TempDir::new().expect("failed to create temp dir");
+    let project = linked_dir(work.path(), "project");
+    let script = project.join(format!("two_lines.{}", shell.fixture_ext));
+    std::fs::write(&script, "greeting=\"hello\"\necho \"$greeting\"\n")
+        .expect("failed to write the script");
+    let (out, out_dir, output) = run_launcher_in(shell, &project, &script, &[]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "{} launcher exited {:?}: stderr={stderr}",
+        shell.interpreter,
+        output.status.code()
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "hello\n",
+        "{} launcher: the script's output; stderr={stderr}",
+        shell.interpreter
+    );
+    TwoLineRecording {
+        _work: work,
+        _out: out,
+        script,
+        project,
+        out_dir,
+        output,
+    }
 }
 
 /// Record a two-line script through `shell`'s launcher, run from the
-/// script's directory, and assert the bundle the recorder CLI conventions
-/// give a recording:
+/// script's directory (`record_two_line_script`), and assert the bundle the
+/// recorder CLI conventions give a recording:
 ///
 /// - the launcher exits 0, and the script's output is its own;
 /// - `--out-dir` holds exactly `trace.ct`, `files/` and the shell recorder's
@@ -2249,39 +2361,74 @@ pub fn check_meta_dat_names_the_recording(shell: &Shell, stem: &str) {
 /// `meta.dat` has no language field, so the recording's language is not
 /// checked here: `ct` derives it from the program's extension.
 pub fn check_bundle_matches_the_convention(shell: &Shell) {
+    let TwoLineRecording {
+        script,
+        project,
+        out_dir,
+        ..
+    } = &record_two_line_script(shell);
+
+    assert_bundle_matches_convention(out_dir, SHELL_RECORDER_SIDECARS);
+
+    let copied = files_copy_path(out_dir, script);
+    assert_eq!(
+        std::fs::read(&copied)
+            .unwrap_or_else(|e| panic!("no copy of the script at {}: {e}", copied.display())),
+        std::fs::read(script).expect("failed to read the script"),
+        "{}: the copy of the script under files/ differs from the script",
+        shell.interpreter
+    );
+
+    assert_meta_dat_names(out_dir, script, &[], project);
+}
+
+/// Record a script through `shell`'s launcher from a working directory whose
+/// name is not UTF-8 (`cwd-\xff`), and assert that the recording succeeds
+/// with that directory left out of `meta.dat`: `meta.dat` holds only UTF-8
+/// text, and the writer says so on stderr rather than fail the recording or
+/// record a mangled path. Linux only: macOS and Windows file systems do not
+/// take such a name.
+#[cfg(target_os = "linux")]
+pub fn check_records_from_a_working_directory_that_is_not_utf8(shell: &Shell) {
+    use std::os::unix::ffi::OsStrExt;
     let work = TempDir::new().expect("failed to create temp dir");
-    let project = work.path().join("project");
-    std::fs::create_dir(&project).expect("failed to create the script's directory");
-    let script = project.join(format!("two_lines.{}", shell.fixture_ext));
+    let workdir = work.path().join(std::ffi::OsStr::from_bytes(b"cwd-\xff"));
+    std::fs::create_dir(&workdir).expect("failed to create the working directory");
+    let script = work.path().join(format!("two_lines.{}", shell.fixture_ext));
     std::fs::write(&script, "greeting=\"hello\"\necho \"$greeting\"\n")
         .expect("failed to write the script");
-    let (_out, out_dir, output) = run_launcher_in(shell, &project, &script, &[]);
+
+    let (_out, out_dir, output) = run_launcher_in(shell, &workdir, &script, &[]);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         output.status.success(),
-        "{} launcher exited {:?}: stderr={stderr}",
+        "{} launcher exited {:?} from a working directory that is not UTF-8: stderr={stderr}",
         shell.interpreter,
         output.status.code()
     );
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),
         "hello\n",
-        "{} launcher: the script's output; stderr={stderr}",
+        "{}: the script's output; stderr={stderr}",
         shell.interpreter
     );
-
+    assert!(
+        stderr.contains("is not UTF-8, which meta.dat requires, so the trace names none"),
+        "{}: the writer must say why the trace names no working directory; stderr={stderr}",
+        shell.interpreter
+    );
     assert_bundle_matches_convention(&out_dir, SHELL_RECORDER_SIDECARS);
-
-    let copied = files_copy_path(&out_dir, &script);
+    let meta = ct_print_meta(&out_dir.join(TRACE_CONTAINER));
     assert_eq!(
-        std::fs::read(&copied)
-            .unwrap_or_else(|e| panic!("no copy of the script at {}: {e}", copied.display())),
-        std::fs::read(&script).expect("failed to read the script"),
-        "{}: the copy of the script under files/ differs from the script",
-        shell.interpreter
+        meta["program"].as_str(),
+        Some(recorded_form(&script).as_str()),
+        "meta.dat program; meta.dat: {meta}"
     );
-
-    assert_meta_dat_names(&out_dir, &script, &[], &project);
+    assert_eq!(
+        meta["workdir"].as_str(),
+        Some(""),
+        "meta.dat must name no working directory; meta.dat: {meta}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -2296,6 +2443,35 @@ pub fn check_bundle_matches_the_convention(shell: &Shell) {
 // which libtest also fails. When the defect is fixed, drop `should_panic`
 // and keep the test.
 // ---------------------------------------------------------------------------
+
+/// Whether `metadata`, the `metadata` object of `ct print --meta-json`,
+/// records the language `language`: a field of its own holds exactly that
+/// name. (The program's path or an argument that happens to contain it does
+/// not count.)
+pub fn metadata_records_the_language(metadata: &serde_json::Value, language: &str) -> bool {
+    metadata
+        .as_object()
+        .is_some_and(|fields| fields.values().any(|v| v.as_str() == Some(language)))
+}
+
+pub const DEFECT_META_DAT_RECORDS_NO_LANGUAGE: &str =
+    "DEFECT STILL PRESENT: meta.dat does not record the language";
+
+/// Record a two-line script through `shell`'s launcher and assert that its
+/// `meta.dat` records the language, `bash` or `zsh`, as the launchers'
+/// retired `trace_db_metadata.json` sidecar did. The trace format's
+/// `meta.dat` has no field for a language, so this fails until one is
+/// chosen. (The fixture's own assertions, that the launcher exited 0 and
+/// the script printed its output, panic with other messages.)
+pub fn check_meta_dat_records_the_language(shell: &Shell) {
+    let recording = record_two_line_script(shell);
+    let meta = ct_print_meta(&recording.out_dir.join(TRACE_CONTAINER));
+    assert!(
+        metadata_records_the_language(&meta, shell.interpreter),
+        "{DEFECT_META_DAT_RECORDS_NO_LANGUAGE}: {} expected; meta.dat: {meta}",
+        shell.interpreter
+    );
+}
 
 /// Every step of the trace in `out_dir` as (line, name of the function whose
 /// call owns it, that call's depth, names of the variables recorded at it).
