@@ -68,12 +68,14 @@ enum CliCommand {
 /// `--version` / `-V` are therefore honoured only among the options before
 /// `--args`, and the first one seen wins; neither needs `--out-dir`.
 ///
-/// The tokens are the operating system's, not necessarily UTF-8. The two
-/// directories are taken as they are: `--out-dir` is only written to, and a
-/// `--workdir` that is not UTF-8 is left out of the trace later, with a
-/// warning (`TraceBridge::set_workdir`). The program and the script's
-/// arguments are recorded as text, so one that is not UTF-8 is an error
-/// rather than a value recorded wrongly.
+/// The tokens are the operating system's, not necessarily UTF-8. A
+/// `--workdir` is taken as it is, and one that is not UTF-8 is left out of
+/// the trace later, with a warning (`TraceBridge::set_workdir`). The program
+/// and the script's arguments are recorded as text, so one that is not UTF-8
+/// is an error rather than a value recorded wrongly. So is an `--out-dir`
+/// that is not UTF-8: the trace writer library takes the container's path
+/// as text, converting it with replacement characters, so it would look
+/// for a directory of another name and fail with a misleading error.
 fn parse_cli_args(argv: &[OsString]) -> Result<CliCommand, String> {
     let mut output_dir: Option<PathBuf> = None;
     let mut program = String::from("unknown");
@@ -87,7 +89,7 @@ fn parse_cli_args(argv: &[OsString]) -> Result<CliCommand, String> {
             Some("--help" | "-h") => return Ok(CliCommand::Help),
             Some("--out-dir") => {
                 let value = tokens.next().ok_or("--out-dir requires a value")?;
-                output_dir = Some(PathBuf::from(value));
+                output_dir = Some(PathBuf::from(utf8_text(value, "--out-dir")?));
             }
             Some("--program") => {
                 let value = tokens.next().ok_or("--program requires a value")?;
@@ -336,10 +338,10 @@ mod tests {
         );
     }
 
-    /// The output and working directories are taken as the operating system
-    /// gives them, UTF-8 or not; the program and the script's arguments are
-    /// recorded as text, so one that is not UTF-8 is refused by name instead
-    /// of panicking (`std::env::args` would).
+    /// The working directory is taken as the operating system gives it,
+    /// UTF-8 or not; the output directory, the program and the script's
+    /// arguments must be text, so one that is not UTF-8 is refused by name
+    /// instead of panicking (`std::env::args` would).
     #[cfg(unix)]
     #[test]
     fn tokens_that_are_not_utf8() {
@@ -364,13 +366,7 @@ mod tests {
         );
         assert_eq!(
             parse_cli_args(&with(&["--out-dir"], &[])),
-            Ok(CliCommand::Run(CliArgs {
-                output_dir: PathBuf::from(raw),
-                program: "unknown".to_string(),
-                workdir: None,
-                args: Vec::new(),
-            })),
-            "an --out-dir that is not UTF-8 is parsed as it is"
+            Err("--out-dir is not UTF-8: /tmp/cwd-\u{FFFD}".to_string())
         );
         assert_eq!(
             parse_cli_args(&with(&["--out-dir", "o", "--program"], &[])),

@@ -16,8 +16,6 @@ use tempfile::TempDir;
 mod common;
 use common::{files_copy_path, find_ct_file, recorded_form};
 
-/// CTFS magic bytes: 0xC0 0xDE 0x72 0xAC 0xE2
-
 /// Check if zsh is available on the system. Returns true if it is.
 fn zsh_available() -> bool {
     Command::new("zsh")
@@ -1976,6 +1974,24 @@ fn test_zsh_expected_failure_exit_is_last_when_a_job_outlives_the_script() {
 fn test_zsh_expected_failure_meta_dat_records_the_language() {
     require_zsh!();
     common::check_meta_dat_records_the_language(&common::ZSH);
+}
+
+// Nor has it a field for the shell's version, which the sidecar held as
+// `zsh_version`.
+#[test]
+#[should_panic(expected = "DEFECT STILL PRESENT: meta.dat does not record the shell version")]
+fn test_zsh_expected_failure_meta_dat_records_the_shell_version() {
+    require_zsh!();
+    common::check_meta_dat_records_the_shell_version(&common::ZSH);
+}
+
+// The sidecar named the recorder; `meta.dat`'s `recorder` is empty, as the
+// trace writer library's streaming writer does not store the id it is given.
+#[test]
+#[should_panic(expected = "DEFECT STILL PRESENT: meta.dat names no recorder")]
+fn test_zsh_expected_failure_meta_dat_names_a_recorder() {
+    require_zsh!();
+    common::check_meta_dat_names_a_recorder(&common::ZSH);
 }
 
 /// The fixtures the variable listings are compared on: every kind of

@@ -1086,6 +1086,20 @@ fn test_cli_removes_staging_directories_an_earlier_run_left() {
         expected,
         "the leftover staging directories must be gone, and nothing else"
     );
+    for removed in [".trace.ct.Ab12Cd", ".trace.ct.Ef34Gh"] {
+        assert!(
+            stderr.contains(&format!(
+                "warning: removed the staging directory {} ",
+                out.join(removed).display()
+            )),
+            "stderr must report the removal of {removed}; stderr={stderr}"
+        );
+    }
+    assert_eq!(
+        stderr.matches("staging directory").count(),
+        2,
+        "only the two directories removed are reported; stderr={stderr}"
+    );
     assert_eq!(
         fs::read(out.join(".trace.ct.note")).expect("read the file"),
         b"not a directory"
@@ -1172,6 +1186,10 @@ fn test_cli_a_killed_writer_leaves_a_staging_directory_the_next_run_removes() {
         output.status.success(),
         "the next run must exit 0; status {:?}, stderr={stderr}",
         output.status
+    );
+    assert!(
+        stderr.contains("warning: removed the staging directory"),
+        "the next run must report the staging directory it removed; stderr={stderr}"
     );
     assert_eq!(
         entry_names(&out),
@@ -1309,5 +1327,162 @@ fn test_cli_refuses_a_program_that_is_not_utf8() {
     assert!(
         entry_names(tmp_dir.path()).is_empty(),
         "nothing may be written"
+    );
+}
+
+/// An output directory whose name is not UTF-8 is refused by name, exit 1,
+/// before anything is created: the trace writer library takes the
+/// container's path as text, so it would look for a directory of another
+/// name and fail with a misleading error.
+#[cfg(unix)]
+#[test]
+fn test_cli_refuses_an_output_directory_that_is_not_utf8() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let tmp_dir = tempfile::tempdir().expect("failed to create temp dir");
+    let out = tmp_dir.path().join(OsStr::from_bytes(b"out-\xff"));
+    let output = run_writer_with(
+        None,
+        [
+            OsStr::new("--out-dir"),
+            out.as_os_str(),
+            OsStr::new("--program"),
+            OsStr::new("/tmp/args.sh"),
+        ],
+        ARGS_SCRIPT_EVENTS,
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "the writer must exit 1; stderr={stderr}"
+    );
+    assert!(
+        stderr.contains(&format!(
+            "ct-shell-trace-writer: error: --out-dir is not UTF-8: {}",
+            out.to_string_lossy()
+        )),
+        "stderr must name the argument it refused; stderr={stderr}"
+    );
+    assert!(
+        entry_names(tmp_dir.path()).is_empty(),
+        "nothing may be written"
+    );
+}
+
+/// Two runs in one output directory at once are not supported, but they
+/// must not leave a bundle of mixed parts. The later run's `START` removes
+/// the earlier run's staging directory, and says so; the earlier run then
+/// fails at its end, saying why, before it writes its `symbols.json` or its
+/// source copies into the later run's bundle, which stays whole.
+///
+/// Unix only: Windows cannot remove a directory holding an open file, so
+/// there the removal fails with a warning and both runs finish.
+#[cfg(unix)]
+#[test]
+fn test_cli_a_run_whose_staging_directory_another_run_removed_writes_nothing() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let tmp_dir = tempfile::tempdir().expect("failed to create temp dir");
+    let out = tmp_dir.path().join("out");
+    let out_str = out.to_str().expect("utf-8 temp dir");
+    // A script per run, `a.sh` defining and calling `from_a`, `b.sh`
+    // `from_b`, so each run's `symbols.json` and source copy are its own.
+    let script = |name: &str| -> String {
+        let path = tmp_dir.path().join(format!("{name}.sh"));
+        fs::write(&path, format!("from_{name}() {{ :; }}\nfrom_{name}\n"))
+            .expect("write the script");
+        path.to_str().expect("utf-8 temp dir").to_string()
+    };
+    let events = |path: &str, name: &str| -> String {
+        format!(
+            "START program={path} shell=bash shell_version=5.2.0\n\
+             PATH file={path}\n\
+             FUNC name=from_{name} file={path} line=1\n\
+             STEP file={path} line=2\n\
+             CALL name=from_{name}\n\
+             STEP file={path} line=1\n\
+             RETURN status=0\n"
+        )
+    };
+    let (a, b) = (script("a"), script("b"));
+
+    // Run A records up to the end of its script, its stream left open.
+    let bin = locate_trace_writer_binary();
+    let mut run_a = Command::new(&bin)
+        .args(["--out-dir", out_str, "--program", a.as_str()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|e| panic!("failed to execute {bin:?}: {e}"));
+    let mut stdin_a = run_a.stdin.take().expect("piped stdin");
+    stdin_a
+        .write_all(events(&a, "a").as_bytes())
+        .expect("write run A's stream");
+    stdin_a.flush().expect("flush run A's stream");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !out.is_dir()
+        || !entry_names(&out)
+            .iter()
+            .any(|name| name.starts_with(".trace.ct."))
+    {
+        assert!(
+            Instant::now() < deadline,
+            "run A created no staging directory in {out:?} after START"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // Run B records a whole script in the same output directory.
+    let output_b = run_writer(
+        &["--out-dir", out_str, "--program", b.as_str()],
+        &(events(&b, "b") + "EXIT code=0\n"),
+    );
+    let stderr_b = String::from_utf8_lossy(&output_b.stderr);
+    assert!(
+        output_b.status.success(),
+        "run B must exit 0; status {:?}, stderr={stderr_b}",
+        output_b.status
+    );
+    assert!(
+        stderr_b.contains("warning: removed the staging directory"),
+        "run B must report the staging directory it removed; stderr={stderr_b}"
+    );
+
+    // Run A ends.
+    stdin_a
+        .write_all(b"EXIT code=0\n")
+        .expect("write run A's EXIT");
+    drop(stdin_a);
+    let output_a = run_a.wait_with_output().expect("wait for run A");
+    let stderr_a = String::from_utf8_lossy(&output_a.stderr);
+    assert_eq!(
+        output_a.status.code(),
+        Some(1),
+        "run A must fail; stderr={stderr_a}"
+    );
+    assert!(
+        stderr_a.contains("is gone") && stderr_a.contains("two runs in one output directory"),
+        "run A must say why it failed; stderr={stderr_a}"
+    );
+
+    // The bundle is run B's, whole.
+    assert_eq!(entry_names(&out), ["files", "symbols.json", "trace.ct"]);
+    assert_eq!(read_program(&out.join("trace.ct")), b);
+    assert_eq!(
+        fs::read_to_string(out.join("symbols.json")).expect("read symbols.json"),
+        r#"["from_b"]"#,
+        "symbols.json must be run B's"
+    );
+    let copy = |path: &str| common::files_copy_path(&out, std::path::Path::new(path));
+    assert!(copy(&b).is_file(), "files/ must hold run B's script");
+    assert!(
+        !copy(&a).exists(),
+        "files/ must not hold run A's script: {:?}",
+        copy(&a)
     );
 }

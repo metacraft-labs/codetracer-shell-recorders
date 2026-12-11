@@ -15,8 +15,6 @@ use tempfile::TempDir;
 mod common;
 use common::{files_copy_path, find_ct_file, recorded_form};
 
-/// CTFS magic bytes: 0xC0 0xDE 0x72 0xAC 0xE2
-
 fn fixture_path(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -701,8 +699,9 @@ fn test_bash_records_from_a_working_directory_that_is_not_utf8() {
 }
 
 /// The check `test_bash_expected_failure_meta_dat_records_the_language`
-/// makes accepts metadata with a field that holds the language, and only
-/// that: a program path or an argument holding the name does not count.
+/// makes accepts metadata with a string of its own that is the language, in
+/// any case and at any depth, and only that: the program, an argument or the
+/// working directory being the name, or holding it, does not count.
 #[test]
 fn test_meta_dat_records_the_language_check_control() {
     let records =
@@ -710,11 +709,72 @@ fn test_meta_dat_records_the_language_check_control() {
     assert!(records(serde_json::json!({
         "program": "/home/u/x.sh", "language": "bash", "args": []
     })));
+    assert!(records(serde_json::json!({"language": "Bash"})));
+    assert!(records(
+        serde_json::json!({"recording": {"languages": ["bash"]}})
+    ));
     assert!(!records(serde_json::json!({
-        "program": "/usr/bin/bash", "args": ["bash"], "workdir": "/home/bash", "recorder": ""
+        "program": "bash", "args": ["bash"], "workdir": "bash", "recorder": ""
     })));
+    assert!(!records(
+        serde_json::json!({"program": "/usr/bin/bash", "workdir": "/home/bash"})
+    ));
     assert!(!records(serde_json::json!({"language": "zsh"})));
+    assert!(!records(serde_json::json!({"language": "bash-5.2"})));
     assert!(!records(serde_json::json!(null)));
+}
+
+/// The check `test_bash_expected_failure_meta_dat_records_the_shell_version`
+/// makes accepts metadata with a string of its own that is the version, or
+/// goes on from it with anything but a digit, and only that.
+#[test]
+fn test_meta_dat_records_the_shell_version_check_control() {
+    let records = |metadata: serde_json::Value, version: &str| {
+        common::metadata_records_the_shell_version(&metadata, version)
+    };
+    assert!(records(
+        serde_json::json!({"shell_version": "5.2.21"}),
+        "5.2.21"
+    ));
+    assert!(records(
+        serde_json::json!({"shell_version": "5.2.21(1)-release"}),
+        "5.2.21"
+    ));
+    assert!(records(
+        serde_json::json!({"language": {"version": "5.9"}}),
+        "5.9"
+    ));
+    assert!(!records(
+        serde_json::json!({"shell_version": "5.2.210"}),
+        "5.2.21"
+    ));
+    assert!(!records(
+        serde_json::json!({"shell_version": "4.4.20"}),
+        "5.2.21"
+    ));
+    assert!(!records(
+        serde_json::json!({"program": "5.2.21", "args": ["5.2.21"], "workdir": "5.2.21"}),
+        "5.2.21"
+    ));
+    assert!(!records(serde_json::json!({"shell_version": "5.2.21"}), ""));
+    assert!(!records(serde_json::json!(null), "5.2.21"));
+}
+
+/// The check `test_bash_expected_failure_meta_dat_names_a_recorder` makes
+/// accepts metadata whose `recorder` is a string that is not empty, and only
+/// that.
+#[test]
+fn test_meta_dat_names_a_recorder_check_control() {
+    let names = |metadata: serde_json::Value| common::metadata_names_a_recorder(&metadata);
+    assert!(names(
+        serde_json::json!({"recorder": "codetracer-shell-recorders"})
+    ));
+    assert!(!names(serde_json::json!({"recorder": ""})));
+    assert!(!names(
+        serde_json::json!({"recorder": null, "program": "/tmp/x.sh"})
+    ));
+    assert!(!names(serde_json::json!({"program": "/tmp/x.sh"})));
+    assert!(!names(serde_json::json!(null)));
 }
 
 /// The first bytes of a CTFS container, which is all the layout check reads
@@ -2218,6 +2278,22 @@ fn test_bash_expected_failure_exit_is_last_when_a_job_outlives_the_script() {
 #[should_panic(expected = "DEFECT STILL PRESENT: meta.dat does not record the language")]
 fn test_bash_expected_failure_meta_dat_records_the_language() {
     common::check_meta_dat_records_the_language(&common::BASH);
+}
+
+// Nor has it a field for the shell's version, which the sidecar held as
+// `bash_version`.
+#[test]
+#[should_panic(expected = "DEFECT STILL PRESENT: meta.dat does not record the shell version")]
+fn test_bash_expected_failure_meta_dat_records_the_shell_version() {
+    common::check_meta_dat_records_the_shell_version(&common::BASH);
+}
+
+// The sidecar named the recorder; `meta.dat`'s `recorder` is empty, as the
+// trace writer library's streaming writer does not store the id it is given.
+#[test]
+#[should_panic(expected = "DEFECT STILL PRESENT: meta.dat names no recorder")]
+fn test_bash_expected_failure_meta_dat_names_a_recorder() {
+    common::check_meta_dat_names_a_recorder(&common::BASH);
 }
 
 /// Whether the Bash under test runs `snippet` with status 0.

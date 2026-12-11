@@ -41,6 +41,9 @@ pub struct Shell {
     /// the scratch directory it owns, for a recorder that needs one (see
     /// `run_recorder`); `None` for a recorder that needs none.
     pub scratch_dir_env: Option<&'static str>,
+    /// A command for `<interpreter> -c` that prints the interpreter's
+    /// version with no suffix (see `interpreter_version`).
+    pub version_script: &'static str,
 }
 
 pub const BASH: Shell = Shell {
@@ -51,6 +54,7 @@ pub const BASH: Shell = Shell {
     fixture_ext: "sh",
     writer_env: "CODETRACER_BASH_RECORDER_TRACE_WRITER",
     scratch_dir_env: Some("_CT_BASH_RECORDER_SCRATCH_DIR"),
+    version_script: r#"printf '%s' "${BASH_VERSINFO[0]}.${BASH_VERSINFO[1]}.${BASH_VERSINFO[2]}""#,
 };
 
 pub const ZSH: Shell = Shell {
@@ -61,6 +65,7 @@ pub const ZSH: Shell = Shell {
     fixture_ext: "zsh",
     writer_env: "CODETRACER_ZSH_RECORDER_TRACE_WRITER",
     scratch_dir_env: None,
+    version_script: r#"printf '%s' "$ZSH_VERSION""#,
 };
 
 pub fn repo_root() -> PathBuf {
@@ -2231,7 +2236,11 @@ pub fn run_launcher_in(
 /// opens (`recorded_form`).
 ///
 /// `meta.dat` has no language or shell-version field, and the streaming
-/// writer leaves its `recorder` empty, so none of the three is checked.
+/// writer leaves its `recorder` empty, so none of the three is checked
+/// here; each is held as a strict expected failure instead
+/// (`check_meta_dat_records_the_language`,
+/// `check_meta_dat_records_the_shell_version`,
+/// `check_meta_dat_names_a_recorder`).
 pub fn assert_meta_dat_names(out_dir: &Path, script: &Path, args: &[&str], workdir: &Path) {
     let meta = ct_print_meta(&out_dir.join(TRACE_CONTAINER));
     assert_eq!(
@@ -2279,8 +2288,8 @@ pub fn linked_dir(base: &Path, name: &str) -> PathBuf {
 /// space and an empty one, from a working directory of its own reached
 /// through a link (`linked_dir`), and assert that `meta.dat` names the
 /// recording (`assert_meta_dat_names`): the fields the launchers' retired
-/// `trace_db_metadata.json` sidecar repeated, but for the language and the
-/// shell's version, which `meta.dat` has no field for.
+/// `trace_db_metadata.json` sidecar repeated, but for the language, the
+/// shell's version and the recorder, which `meta.dat` does not hold yet.
 pub fn check_meta_dat_names_the_recording(shell: &Shell, stem: &str) {
     let work = TempDir::new().expect("failed to create temp dir");
     let workdir = linked_dir(work.path(), "workdir");
@@ -2444,14 +2453,34 @@ pub fn check_records_from_a_working_directory_that_is_not_utf8(shell: &Shell) {
 // and keep the test.
 // ---------------------------------------------------------------------------
 
+/// Whether a string in `metadata`, the `metadata` object of
+/// `ct print --meta-json`, satisfies `matches`. Every string is looked at,
+/// at any depth (a field, a nested object's field, an array's element),
+/// except the recording's own text: `program`, `args` and `workdir`, which
+/// can hold any word. So a fix that records a value under a name or in a
+/// shape not settled yet is still seen.
+fn metadata_has_string(metadata: &serde_json::Value, matches: &dyn Fn(&str) -> bool) -> bool {
+    fn walk(value: &serde_json::Value, matches: &dyn Fn(&str) -> bool) -> bool {
+        match value {
+            serde_json::Value::String(text) => matches(text),
+            serde_json::Value::Array(items) => items.iter().any(|item| walk(item, matches)),
+            serde_json::Value::Object(fields) => fields.values().any(|v| walk(v, matches)),
+            _ => false,
+        }
+    }
+    metadata.as_object().is_some_and(|fields| {
+        fields
+            .iter()
+            .filter(|(name, _)| !matches!(name.as_str(), "program" | "args" | "workdir"))
+            .any(|(_, value)| walk(value, matches))
+    })
+}
+
 /// Whether `metadata`, the `metadata` object of `ct print --meta-json`,
-/// records the language `language`: a field of its own holds exactly that
-/// name. (The program's path or an argument that happens to contain it does
-/// not count.)
+/// records the language `language`: a string of its own
+/// (`metadata_has_string`) is that name, in any case (`bash`, `Bash`).
 pub fn metadata_records_the_language(metadata: &serde_json::Value, language: &str) -> bool {
-    metadata
-        .as_object()
-        .is_some_and(|fields| fields.values().any(|v| v.as_str() == Some(language)))
+    metadata_has_string(metadata, &|text| text.eq_ignore_ascii_case(language))
 }
 
 pub const DEFECT_META_DAT_RECORDS_NO_LANGUAGE: &str =
@@ -2469,6 +2498,91 @@ pub fn check_meta_dat_records_the_language(shell: &Shell) {
     assert!(
         metadata_records_the_language(&meta, shell.interpreter),
         "{DEFECT_META_DAT_RECORDS_NO_LANGUAGE}: {} expected; meta.dat: {meta}",
+        shell.interpreter
+    );
+}
+
+/// The version of `shell`'s interpreter, the one on `PATH` that runs the
+/// launcher and the recorded script, with no suffix: `major.minor.patch`
+/// from `BASH_VERSINFO` for Bash, `ZSH_VERSION` for Zsh
+/// (`Shell::version_script`). It is the form the retired sidecar recorded
+/// (`5.2.21`), and the version the recorder sends in `START` begins with it
+/// (`$BASH_VERSION` is `5.2.21(1)-release`).
+pub fn interpreter_version(shell: &Shell) -> String {
+    let output = Command::new(shell.interpreter)
+        .args(["-c", shell.version_script])
+        .output()
+        .unwrap_or_else(|e| panic!("fixture: cannot run {}: {e}", shell.interpreter));
+    let version = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(
+        output.status.success() && !version.is_empty(),
+        "fixture: {} printed no version: status {:?}, stderr={}",
+        shell.interpreter,
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    version
+}
+
+/// Whether `metadata`, the `metadata` object of `ct print --meta-json`,
+/// records the shell version `version`: a string of its own
+/// (`metadata_has_string`) is `version`, or goes on from it with anything
+/// but a digit, so `5.2.21(1)-release` counts for `5.2.21` and `5.2.210`
+/// does not. An empty `version` counts for nothing.
+pub fn metadata_records_the_shell_version(metadata: &serde_json::Value, version: &str) -> bool {
+    !version.is_empty()
+        && metadata_has_string(metadata, &|text| {
+            text.strip_prefix(version)
+                .is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_digit()))
+        })
+}
+
+pub const DEFECT_META_DAT_RECORDS_NO_SHELL_VERSION: &str =
+    "DEFECT STILL PRESENT: meta.dat does not record the shell version";
+
+/// Record a two-line script through `shell`'s launcher and assert that its
+/// `meta.dat` records the version of the shell that ran it
+/// (`interpreter_version`), as the launchers' retired
+/// `trace_db_metadata.json` sidecar did (`bash_version`, `zsh_version`).
+/// The trace format's `meta.dat` has no field for it, so this fails until
+/// one is chosen.
+pub fn check_meta_dat_records_the_shell_version(shell: &Shell) {
+    let version = interpreter_version(shell);
+    let recording = record_two_line_script(shell);
+    let meta = ct_print_meta(&recording.out_dir.join(TRACE_CONTAINER));
+    assert!(
+        metadata_records_the_shell_version(&meta, &version),
+        "{DEFECT_META_DAT_RECORDS_NO_SHELL_VERSION}: {} {version} expected; meta.dat: {meta}",
+        shell.interpreter
+    );
+}
+
+/// Whether `metadata`, the `metadata` object of `ct print --meta-json`,
+/// names the recorder that made the recording: its `recorder` field (the
+/// format's `recorder_id`) is a string that is not empty.
+pub fn metadata_names_a_recorder(metadata: &serde_json::Value) -> bool {
+    metadata["recorder"]
+        .as_str()
+        .is_some_and(|recorder| !recorder.is_empty())
+}
+
+pub const DEFECT_META_DAT_NAMES_NO_RECORDER: &str =
+    "DEFECT STILL PRESENT: meta.dat names no recorder";
+
+/// Record a two-line script through `shell`'s launcher and assert that its
+/// `meta.dat` names a recorder, as the launchers' retired
+/// `trace_db_metadata.json` sidecar did (`recorder`). The writer hands the
+/// trace writer library its recorder id, but the library's streaming writer
+/// writes `meta.dat` before that and never stores it, so `recorder` stays
+/// empty until the library is fixed. Which id a shell recording carries is
+/// not checked: the sidecar named one per shell, and the writer passes one
+/// for both.
+pub fn check_meta_dat_names_a_recorder(shell: &Shell) {
+    let recording = record_two_line_script(shell);
+    let meta = ct_print_meta(&recording.out_dir.join(TRACE_CONTAINER));
+    assert!(
+        metadata_names_a_recorder(&meta),
+        "{DEFECT_META_DAT_NAMES_NO_RECORDER}: {} recording; meta.dat: {meta}",
         shell.interpreter
     );
 }

@@ -470,7 +470,10 @@ impl TraceBridge {
     /// Last, the complete container is moved from its staging directory to
     /// `<output_dir>/trace.ct`, replacing one a previous run left there (see
     /// `place_container`): a `trace.ct` written by this run means the whole
-    /// bundle was written.
+    /// bundle was written. The container is looked up in the staging
+    /// directory before the sidecar and the source copies are written
+    /// (`finished_container`), so a run whose staging directory another run
+    /// removed fails before it writes anything into that run's bundle.
     ///
     /// # Errors
     ///
@@ -498,9 +501,10 @@ impl TraceBridge {
             .map_err(finalize)?;
         TraceWriter::close(self.writer.as_mut()).map_err(finalize)?;
 
+        let container = self.finished_container().map_err(finalize)?;
         self.write_sidecar_files().map_err(finalize)?;
         self.copy_source_files().map_err(finalize)?;
-        self.place_container().map_err(finalize)?;
+        self.place_container(&container).map_err(finalize)?;
         Ok(())
     }
 
@@ -516,12 +520,20 @@ impl TraceBridge {
     /// its own entries.
     ///
     /// Only directories named with this writer's staging prefix are removed;
-    /// a symbolic link of such a name is not followed or removed. A
-    /// directory that cannot be removed is reported and left. Two runs in
-    /// one output directory at the same time are not supported (they would
-    /// replace each other's `trace.ct`): the later one removes the earlier
-    /// one's staging directory, so the earlier one fails instead of losing
-    /// its trace without a word.
+    /// a symbolic link of such a name is not followed or removed
+    /// (`fs::remove_dir_all` removes a link itself, even one swapped in after
+    /// the type was read). Each removal is reported, and a directory that
+    /// cannot be removed is reported and left.
+    ///
+    /// Two runs in one output directory at the same time are not supported:
+    /// they would replace each other's `trace.ct`. A writer cannot tell a
+    /// staging directory a killed run left from one a live run is writing,
+    /// so the later run's `START` removes the earlier run's, and the earlier
+    /// run then fails when it finds its container gone, before it writes
+    /// its sidecar or source copies into the later run's bundle
+    /// (`finished_container`). Where an open file cannot be removed
+    /// (Windows), the removal fails with a warning and both runs finish,
+    /// the last one's `trace.ct` replacing the other's.
     fn remove_leftover_staging_dirs(&self) {
         let Ok(entries) = fs::read_dir(&self.output_dir) else {
             // The staging directory cannot be created either; that error
@@ -535,47 +547,75 @@ impl TraceBridge {
                 .is_some_and(|name| name.starts_with(STAGING_PREFIX));
             // `DirEntry::file_type` does not follow a symbolic link.
             let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
-            if is_staging_name && is_dir {
-                if let Err(e) = fs::remove_dir_all(entry.path()) {
-                    eprintln!(
-                        "ct-shell-trace-writer: warning: cannot remove the staging directory \
-                         {} an earlier run left: {e}",
-                        entry.path().display()
-                    );
-                }
+            if !(is_staging_name && is_dir) {
+                continue;
+            }
+            match fs::remove_dir_all(entry.path()) {
+                Ok(()) => eprintln!(
+                    "ct-shell-trace-writer: warning: removed the staging directory {} of a run \
+                     that did not finish, or of another run still writing to this output \
+                     directory",
+                    entry.path().display()
+                ),
+                Err(e) => eprintln!(
+                    "ct-shell-trace-writer: warning: cannot remove the staging directory {} of \
+                     a run that did not finish, or of another run still writing to this output \
+                     directory: {e}",
+                    entry.path().display()
+                ),
             }
         }
     }
 
-    /// Move the container the writer finished in the staging directory to
-    /// `<output_dir>/trace.ct`, and remove the staging directory.
+    /// The container the writer finished: the one file it leaves in the
+    /// staging directory, whatever it named it. Anything else there means
+    /// the container is not the one expected.
     ///
-    /// The writer leaves exactly one file in the staging directory, the
-    /// container, whatever it named it; anything else there means the
-    /// container is not the one expected, and it is not moved. The move is a
-    /// rename within one directory tree, so a reader never sees a partial
-    /// `trace.ct`, and it replaces a file of that name: on POSIX systems
-    /// `rename` replaces the target atomically, and on Windows Rust's
-    /// `fs::rename` replaces an existing file
+    /// `finish` looks it up before it writes anything to the output
+    /// directory. A staging directory that is gone was removed by the
+    /// `START` of another run in the same output directory
+    /// (`remove_leftover_staging_dirs`), and this run then fails without
+    /// mixing its sidecar and source copies into that run's bundle.
+    fn finished_container(&self) -> Result<PathBuf, Box<dyn Error>> {
+        let staging = self
+            .staging
+            .as_ref()
+            .ok_or("the trace container was never created")?;
+        let entries = fs::read_dir(staging.path()).map_err(|e| {
+            format!(
+                "the staging directory {} is gone ({e}): another run in the same output \
+                 directory removes it at its START, and two runs in one output directory \
+                 at once are not supported",
+                staging.path().display()
+            )
+        })?;
+        let written: Vec<PathBuf> = entries
+            .map(|entry| entry.map(|e| e.path()))
+            .collect::<Result<_, _>>()?;
+        match written.as_slice() {
+            [only] if fs::symlink_metadata(only).is_ok_and(|m| m.is_file()) => Ok(only.clone()),
+            _ => Err(format!(
+                "expected the writer to leave one container file in {}, found {written:?}",
+                staging.path().display()
+            )
+            .into()),
+        }
+    }
+
+    /// Move `container`, the file `finished_container` found in the staging
+    /// directory, to `<output_dir>/trace.ct`, and remove the staging
+    /// directory.
+    ///
+    /// The move is a rename within one directory tree, so a reader never
+    /// sees a partial `trace.ct`, and it replaces a file of that name: on
+    /// POSIX systems `rename` replaces the target atomically, and on Windows
+    /// Rust's `fs::rename` replaces an existing file
     /// (<https://doc.rust-lang.org/std/fs/fn.rename.html>).
-    fn place_container(&mut self) -> Result<(), Box<dyn Error>> {
+    fn place_container(&mut self, container: &Path) -> Result<(), Box<dyn Error>> {
         let staging = self
             .staging
             .take()
             .ok_or("the trace container was never created")?;
-        let written: Vec<PathBuf> = fs::read_dir(staging.path())?
-            .map(|entry| entry.map(|e| e.path()))
-            .collect::<Result<_, _>>()?;
-        let container = match written.as_slice() {
-            [only] if fs::symlink_metadata(only).is_ok_and(|m| m.is_file()) => only,
-            _ => {
-                return Err(format!(
-                    "expected the writer to leave one container file in {}, found {written:?}",
-                    staging.path().display()
-                )
-                .into())
-            }
-        };
         let destination = self.output_dir.join(TRACE_CONTAINER);
         fs::rename(container, &destination).map_err(|e| {
             format!(
