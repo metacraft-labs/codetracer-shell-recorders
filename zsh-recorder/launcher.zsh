@@ -95,9 +95,11 @@ Options:
   -V, --version           Print the recorder version and exit.
 
 Output:
-  The recorder always writes a CTFS \`.ct\` bundle.
+  The recorder writes the trace bundle into the output directory:
+  \`trace.ct\` (the CTFS container, whatever the script is called), the
+  recorded sources under \`files/\`, and \`symbols.json\`.
   To inspect or convert the trace to JSON for debugging, run
-  \`ct print [--json|--summary|--follow] <out-dir>/<script>.ct\` from
+  \`ct print [--json|--summary|--follow] <out-dir>/trace.ct\` from
   codetracer-trace-format-nim.  No output-format flag is exposed: the
   recorder is hard-pinned to CTFS so the toolchain has a single canonical
   on-disk representation.
@@ -321,8 +323,14 @@ trap 'rm -f "$_ct_events_file"' EXIT
 _ct_exit_code=0
 "$_ct_zsh" "$_ct_script_dir/recorder.zsh" "$_ct_script" "${_ct_script_args[@]}" 3>"$_ct_events_file" || _ct_exit_code=$?
 
+# The working directory the trace's `meta.dat` names: the one the launcher
+# was started in, where the script runs, in the form a native reader opens,
+# like the program.
+_ct_workdir_native="$(_ct_native_path "$(pwd)")"
+
 # Feed the recorded event stream to the trace writer, passing the program
-# name and its positional argv for metadata + top-level call-arg staging.
+# name, the working directory and the script's positional argv for metadata +
+# top-level call-arg staging.
 #
 # `--args` MUST be the last flag because the trace writer treats every
 # remaining token after `--args` as a positional argv element.
@@ -341,20 +349,22 @@ if (( ${#_ct_script_args[@]} > 0 )); then
     "$_ct_trace_writer" \
         --out-dir "$_ct_output_dir" \
         --program "$_ct_script_native" \
+        --workdir "$_ct_workdir_native" \
         --args "${_ct_script_args[@]}" \
         < "$_ct_events_file" || _ct_writer_status=$?
 else
     "$_ct_trace_writer" \
         --out-dir "$_ct_output_dir" \
         --program "$_ct_script_native" \
+        --workdir "$_ct_workdir_native" \
         < "$_ct_events_file" || _ct_writer_status=$?
 fi
 
 # A recording that wrote no trace fails here, before the launcher writes its
-# own sidecars and makes the directory look like a bundle: exiting 0 then
+# fallback sidecar and makes the directory look like a bundle: exiting 0 then
 # would be the silent-incompleteness pattern spec `CLI/ct/record.md`
 # ("Corner Cases") forbids. The writer's status is the authority: a
-# `<script>.ct` that is present after a failed writer is one a previous run
+# `trace.ct` that is present after a failed writer is one a previous run
 # left in the same directory, not this run's trace. The test for the file
 # remains as a second check, for a writer that exits 0 without one.
 #
@@ -362,12 +372,11 @@ fi
 # `Recorder-CLI-Conventions.md` §6 "Exit Codes" asks of recorder errors; the
 # script's status is reported in the message instead of being lost.
 #
-# The writer names the container after the script: the basename of
-# `--program` (`_ct_script_native`) without its last extension, a leading
-# dot not counting as one
-# (Rust's `Path::file_stem`, applied in `trace_writer_begin_events`,
-# codetracer-trace-format `codetracer_trace_writer_ffi/src/writer.rs`).
-# https://doc.rust-lang.org/std/path/struct.Path.html#method.file_stem
+# The container is `<out-dir>/trace.ct` whatever the script is called: the
+# CodeTracer recorder CLI conventions ("Output Directory Structure") name the
+# bundle's container so, and the writer moves the finished container there
+# as its last step (`TraceBridge::place_container` in
+# crates/ct-shell-trace-writer/src/trace_bridge.rs).
 # `-f` rather than `-e`: a directory of that name is not a trace.
 #
 # An empty event file means the recorder stopped during its own setup (the
@@ -381,10 +390,7 @@ fi
 # `echo ... >&2` needs a free descriptor of 10 or above to save FD 1 in, and
 # when descriptors are short it fails, and the launcher exits 1 saying
 # nothing.
-_ct_trace_base="${_ct_script_native##*/}"
-_ct_trace_stem="${_ct_trace_base%.*}"
-[[ -n "$_ct_trace_stem" ]] || _ct_trace_stem="$_ct_trace_base"
-_ct_trace_file="$_ct_output_dir/$_ct_trace_stem.ct"
+_ct_trace_file="$_ct_output_dir/trace.ct"
 if (( _ct_writer_status != 0 )) || [[ ! -f "$_ct_trace_file" ]]; then
     if (( _ct_writer_status != 0 )); then
         _ct_message="Error: recording failed: the trace writer exited with status $_ct_writer_status without writing $_ct_trace_file"
@@ -409,49 +415,13 @@ fi
 # `copy_source_files`).  The writer already holds the interned source paths
 # from the CTFS container, so the launcher no longer reads any paths sidecar
 # or copies source files.
-
-# Write enhanced metadata with language-specific fields
-_ct_write_enhanced_metadata() {
-    local _ct_args_json="["
-    local _ct_first=true
-    for _ct_arg in "${_ct_script_args[@]}"; do
-        if [[ "$_ct_first" == true ]]; then
-            _ct_first=false
-        else
-            _ct_args_json+=","
-        fi
-        # Simple JSON string escaping
-        _ct_arg="${_ct_arg//\\/\\\\}"
-        _ct_arg="${_ct_arg//\"/\\\"}"
-        _ct_args_json+="\"$_ct_arg\""
-    done
-    _ct_args_json+="]"
-
-    # The version is the FIRST x.y[.z] on the `zsh --version` banner. The
-    # banner also names the host triple, which on macOS carries a version of
-    # its own ("(aarch64-apple-darwin24.0)"); `grep -o` prints every match on
-    # its own line, so only the first is kept, or the JSON string would hold
-    # a raw newline. An empty result falls back to the running zsh's version.
-    local _ct_zsh_version
-    _ct_zsh_version=$("$_ct_zsh" --version | head -n 1 | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?' | head -n 1) || true
-    [[ -n "$_ct_zsh_version" ]] || _ct_zsh_version="$ZSH_VERSION"
-
-    cat > "$_ct_output_dir/trace_db_metadata.json" <<METADATA
-{
-  "language": "zsh",
-  "program": "$_ct_script_native",
-  "args": $_ct_args_json,
-  "workdir": "$(_ct_native_path "$(pwd)")",
-  "recorder": "codetracer-zsh-recorder",
-  "zsh_version": "$_ct_zsh_version"
-}
-METADATA
-}
-
-_ct_write_enhanced_metadata
+#
+# The recording's program, arguments and working directory live in the
+# container's `meta.dat`, which is what `ct` reads to register a recording;
+# the launcher writes no metadata sidecar of its own beside it.
 
 # The trace writer binary now writes symbols.json directly as a sidecar file
-# alongside the .ct container. Only write an empty fallback if the trace writer
+# alongside the trace.ct container. Only write an empty fallback if the trace writer
 # did not produce one (e.g. if it crashed before finishing).
 if [[ ! -f "$_ct_output_dir/symbols.json" ]]; then
     echo "[]" > "$_ct_output_dir/symbols.json"

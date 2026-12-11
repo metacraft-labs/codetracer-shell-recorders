@@ -10,6 +10,9 @@
 #   * Stale `--format` flag is rejected with a non-zero exit.
 #   * `--help` mentions `ct print` and omits `--format`.
 #   * `--version` prints the canonical binary-name + version line.
+#   * The recording is `<out-dir>/trace.ct` whatever the script is called,
+#     and its `meta.dat`, read back with `ct print --meta-json`, carries the
+#     script's arguments (the launcher writes no metadata sidecar).
 #   * `ct print --json` round-trips the recorded `.ct` bundle (per the
 #     cardano/circom/flow/fuel/leo/miden/move/polkavm/python/ruby
 #     precedent — JSON is no longer produced by the recorder, it is
@@ -173,8 +176,8 @@ RUN_OUT="$(CODETRACER_BASH_RECORDER_OUT_DIR="${OUT_DIR_T4}" \
   bash "${LAUNCHER}" "${FIXTURE}")"
 grep -qF "fixture-marker" <<< "${RUN_OUT}" \
   || fail "_OUT_DIR fallback: target script's stdout missing"
-[[ -f "${OUT_DIR_T4}/fixture.ct" ]] \
-  || fail "_OUT_DIR fallback: ${OUT_DIR_T4}/fixture.ct not produced"
+[[ -f "${OUT_DIR_T4}/trace.ct" ]] \
+  || fail "_OUT_DIR fallback: ${OUT_DIR_T4}/trace.ct not produced"
 pass "CODETRACER_BASH_RECORDER_OUT_DIR honoured when --out-dir omitted"
 
 # CLI flag wins over the env var — record into a *different* dir.
@@ -182,7 +185,7 @@ OUT_DIR_T4B="${WORK_DIR}/t4-cli-out"
 mkdir -p "${OUT_DIR_T4B}"
 CODETRACER_BASH_RECORDER_OUT_DIR="${OUT_DIR_T4}" \
   bash "${LAUNCHER}" --out-dir "${OUT_DIR_T4B}" "${FIXTURE}" >/dev/null
-[[ -f "${OUT_DIR_T4B}/fixture.ct" ]] \
+[[ -f "${OUT_DIR_T4B}/trace.ct" ]] \
   || fail "--out-dir flag must override _OUT_DIR env var"
 pass "--out-dir takes precedence over CODETRACER_BASH_RECORDER_OUT_DIR"
 
@@ -241,7 +244,7 @@ run_ct_print() {
 }
 
 if [[ -x "${CT_PRINT}" ]]; then
-  CT_JSON="$(run_ct_print --json "${OUT_DIR_T4}/fixture.ct")"
+  CT_JSON="$(run_ct_print --json "${OUT_DIR_T4}/trace.ct")"
   # Cheap structural assertions: the JSON must reference our fixture path
   # at least once in the metadata block, in the paths array, and in the
   # steps array (each as a `"path": "..."` field).  This deliberately
@@ -313,7 +316,7 @@ OUT_DIR_T7="${WORK_DIR}/t7-full-out"
 mkdir -p "${OUT_DIR_T7}"
 bash "${LAUNCHER}" --out-dir "${OUT_DIR_T7}" "${FIXTURE_FULL}" >/dev/null
 
-CT_FULL="$(run_ct_print --full --strip-paths "${OUT_DIR_T7}/fixture_full.ct")"
+CT_FULL="$(run_ct_print --full --strip-paths "${OUT_DIR_T7}/trace.ct")"
 
 # Sanity: ct-print --full must produce parseable JSON.
 echo "${CT_FULL}" | jq . >/dev/null 2>&1 \
@@ -568,7 +571,7 @@ run_entry() {
 
 # expect_recorded <label> <out-dir> <expected-script-line> <expected-args-json>
 expect_recorded() {
-  local label="$1" out_dir="$2" line="$3" args_json="$4"
+  local label="$1" out_dir="$2" line="$3" args_json="$4" meta
   local -a cts=()
   [[ "${RUN_RC}" == "0" ]] \
     || fail "${label}: launcher exited ${RUN_RC}; stderr: ${RUN_STDERR}"
@@ -580,11 +583,13 @@ expect_recorded() {
   shopt -s nullglob
   cts=("${out_dir}"/*.ct)
   shopt -u nullglob
-  [[ "${#cts[@]}" == "1" ]] \
-    || fail "${label}: expected exactly one *.ct in ${out_dir}, found ${#cts[@]}: $(ls -A "${out_dir}" 2>/dev/null)"
-  jq -e --argjson want "${args_json}" '.args == $want' \
-    "${out_dir}/trace_db_metadata.json" >/dev/null \
-    || fail "${label}: trace_db_metadata.json args is not ${args_json} (or the file is not valid JSON): $(cat "${out_dir}/trace_db_metadata.json" 2>&1)"
+  [[ "${#cts[@]}" == "1" && -f "${out_dir}/trace.ct" ]] \
+    || fail "${label}: expected exactly one *.ct (trace.ct) in ${out_dir}, found ${#cts[@]}: $(ls -A "${out_dir}" 2>/dev/null)"
+  # The recording's arguments are in its meta.dat, as `ct print` reads it.
+  meta="$(run_ct_print --meta-json "${out_dir}/trace.ct")" \
+    || fail "${label}: ct-print --meta-json failed on ${out_dir}/trace.ct"
+  jq -e --argjson want "${args_json}" '.metadata.args == $want' <<< "${meta}" >/dev/null \
+    || fail "${label}: meta.dat args is not ${args_json} (or ct-print printed no JSON): ${meta}"
   pass "${label}: exit 0, one .ct, script ran, args ${args_json}"
 }
 
@@ -644,11 +649,15 @@ if [[ -n "${CT_TEST_BASH_4_0:-}" ]]; then
     || fail "T8: 'env bash' through ${BASH40_DIR} reports ${BASH40_ENV_SEEN}, expected 4.0.*"
   pass "T8 control: PATH selects Bash ${BASH40_SEEN}"
   check_no_arg_cases "bash-4.0" "${BASH40_DIR}"
-  # The launcher records the `bash --version` it ran with; it must be 4.0.
-  jq -e '.bash_version | startswith("4.0.")' \
-    "${WORK_DIR}/t8-bash-4.0-noarg/trace_db_metadata.json" >/dev/null \
-    || fail "T8: the Bash 4.0 recording names another Bash: $(cat "${WORK_DIR}/t8-bash-4.0-noarg/trace_db_metadata.json")"
-  pass "T8 bash-4.0: the recording's bash_version is 4.0"
+  # The script runs in the shell the launcher starts the recorder in, so its
+  # own BASH_VERSION names the Bash the recording ran on; it must be 4.0.
+  VERSION_FIXTURE="${WORK_DIR}/print_bash_version.sh"
+  # shellcheck disable=SC2016 # expanded by the recorded script, not here
+  printf '%s\n' 'echo "bash_version=${BASH_VERSION}"' > "${VERSION_FIXTURE}"
+  run_entry "${BASH40_DIR}" "${WORK_DIR}/t8-bash-4.0-version" -- "${VERSION_FIXTURE}"
+  [[ "${RUN_RC}" == "0" && "${RUN_STDOUT}" == bash_version=4.0.* ]] \
+    || fail "T8: the Bash 4.0 recording ran on another Bash: '${RUN_STDOUT}' (exit ${RUN_RC}); stderr: ${RUN_STDERR}"
+  pass "T8 bash-4.0: the recorded script ran on Bash ${RUN_STDOUT#bash_version=}"
 elif [[ "$(uname -s)" == Linux ]]; then
   fail "T8: CT_TEST_BASH_4_0 is unset; run this test in the dev shell (nix develop), which exports it on Linux — it must not silently skip"
 else
@@ -737,9 +746,9 @@ for flag in -h --help -V --version; do
     shopt -s nullglob
     cts=("${out}"/*.ct)
     shopt -u nullglob
-    [[ "${#cts[@]}" == "1" && -f "${out}/args.ct" ]] \
-      || fail "${label}: expected exactly one *.ct (args.ct) in ${out}, found ${#cts[@]}: $(ls -A "${out}" 2>/dev/null)"
-    SCRIPT_ARGS="$(run_ct_print --full --strip-paths "${out}/args.ct" | jq -c '
+    [[ "${#cts[@]}" == "1" && -f "${out}/trace.ct" ]] \
+      || fail "${label}: expected exactly one *.ct (trace.ct) in ${out}, found ${#cts[@]}: $(ls -A "${out}" 2>/dev/null)"
+    SCRIPT_ARGS="$(run_ct_print --full --strip-paths "${out}/trace.ct" | jq -c '
       [.events[] | select(.kind == "call_entry" and .function == "<script>")
        | [.args[] | [.varname, .value.kind, .value.text]]]')"
     [[ "${SCRIPT_ARGS}" == "[[[\"\$1\",\"String\",\"${flag}\"]]]" ]] \
@@ -749,7 +758,7 @@ for flag in -h --help -V --version; do
 done
 
 # ---------------------------------------------------------------------------
-# T11. A recording whose trace writer finishes without writing `<script>.ct`
+# T11. A recording whose trace writer finishes without writing `trace.ct`
 # fails: a message on stderr naming the missing trace, and exit 1.
 #
 # Spec `CLI/ct/record.md`, "Corner Cases": a recorder that produced no trace
@@ -760,9 +769,9 @@ done
 #
 # Real ways for the writer to end with no trace, none of them a stub; the
 # writer exits 1 for each, and the launcher must still say why:
-#   * `<out-dir>/args.ct` is already a directory, so the writer cannot create
+#   * `<out-dir>/trace.ct` is already a directory, so the writer cannot create
 #     the container.
-#   * A read-only `args.ct` left by a previous run sits in a read-only output
+#   * A read-only `trace.ct` left by a previous run sits in a read-only output
 #     directory: the writer cannot create the container, and the old file
 #     must not pass for this run's trace.
 #   * The recorder cannot move the event channel to a descriptor of 10 or
@@ -799,16 +808,16 @@ expect_no_trace_failure() {
 }
 
 OUT_DIR_T11="${WORK_DIR}/t11-ct-is-dir"
-mkdir -p "${OUT_DIR_T11}/args.ct"
+mkdir -p "${OUT_DIR_T11}/trace.ct"
 run_entry "" "${OUT_DIR_T11}" -- "${ARGS_FIXTURE}" one
-expect_no_trace_failure "T11 args.ct is a directory" \
-  "${OUT_DIR_T11}/args.ct" "args: one"
+expect_no_trace_failure "T11 trace.ct is a directory" \
+  "${OUT_DIR_T11}/trace.ct" "args: one"
 
 OUT_DIR_T11B="${WORK_DIR}/t11-ct-is-dir-status3"
-mkdir -p "${OUT_DIR_T11B}/args3.ct"
+mkdir -p "${OUT_DIR_T11B}/trace.ct"
 run_entry "" "${OUT_DIR_T11B}" -- "${FAIL3_FIXTURE}" one
-expect_no_trace_failure "T11 args3.ct is a directory, script exits 3" \
-  "${OUT_DIR_T11B}/args3.ct" "args: one" "status 3"
+expect_no_trace_failure "T11 trace.ct is a directory, script exits 3" \
+  "${OUT_DIR_T11B}/trace.ct" "args: one" "status 3"
 
 # The failed FD move needs an open-files limit that binds descriptor
 # numbers: under `ulimit -n 12`, `dup2` onto a descriptor of 12 or above
@@ -855,7 +864,7 @@ if open_files_limit_binds_fd_numbers; then
     || fail "T11 failed FD move: stderr must name the descriptor it could not open; stderr: ${RUN_STDERR}"
   grep -qF "recording failed" <<< "${RUN_STDERR}" \
     || fail "T11 failed FD move: stderr must say the recording failed; stderr: ${RUN_STDERR}"
-  grep -qF "${OUT_DIR_T11C}/args.ct" <<< "${RUN_STDERR}" \
+  grep -qF "${OUT_DIR_T11C}/trace.ct" <<< "${RUN_STDERR}" \
     || fail "T11 failed FD move: stderr must name the missing trace; stderr: ${RUN_STDERR}"
   grep -qF "before the script ran" <<< "${RUN_STDERR}" \
     || fail "T11 failed FD move: stderr must say the script never ran; stderr: ${RUN_STDERR}"
@@ -869,34 +878,35 @@ else
     "${OUT_DIR_T11C}" "args: one" '["one"]'
 fi
 
-# A `<script>.ct` left in the output directory by a previous run is not this
+# A `trace.ct` left in the output directory by a previous run is not this
 # run's trace. The writer fails here because it cannot create the container
-# (the old `args.ct` and its directory are read-only), and the launcher must
+# (the old `trace.ct` and its directory are read-only), and the launcher must
 # take the writer's exit status as the verdict rather than find the old file
 # and report success (issue
 # `2026-11-16-shell-trace-writer-exits-0-when-it-cannot-create-the-trace-container`).
-# The old file must be left as it was. Permissions do not bind root, so the
-# case is skipped by name when the file stays writable.
+# The old file must be left as it was, and nothing else written beside it.
+# Permissions do not bind root, so the case is skipped by name when the file
+# stays writable.
 OUT_DIR_T11S="${WORK_DIR}/t11-stale-trace"
 mkdir -p "${OUT_DIR_T11S}"
-printf 'stale trace from a previous run' > "${OUT_DIR_T11S}/args.ct"
-chmod 444 "${OUT_DIR_T11S}/args.ct"
+printf 'stale trace from a previous run' > "${OUT_DIR_T11S}/trace.ct"
+chmod 444 "${OUT_DIR_T11S}/trace.ct"
 chmod 555 "${OUT_DIR_T11S}"
-if [[ -w "${OUT_DIR_T11S}/args.ct" || -w "${OUT_DIR_T11S}" ]]; then
-  echo "skipped: T11 stale args.ct — read-only permissions do not bind this user"
+if [[ -w "${OUT_DIR_T11S}/trace.ct" || -w "${OUT_DIR_T11S}" ]]; then
+  echo "skipped: T11 stale trace.ct — read-only permissions do not bind this user"
 else
   run_entry "" "${OUT_DIR_T11S}" -- "${ARGS_FIXTURE}" one
-  grep -qF "failed to create streaming CTFS container" <<< "${RUN_STDERR}" \
-    || fail "T11 stale args.ct control: the writer must fail to create the container; stderr: ${RUN_STDERR}"
-  expect_no_trace_failure "T11 stale args.ct, writer fails" \
-    "${OUT_DIR_T11S}/args.ct" "args: one" "trace writer exited with status 1"
-  [[ "$(cat "${OUT_DIR_T11S}/args.ct")" == "stale trace from a previous run" ]] \
-    || fail "T11 stale args.ct: the old file must be left as it was"
-  [[ ! -e "${OUT_DIR_T11S}/trace_db_metadata.json" ]] \
-    || fail "T11 stale args.ct: a failed recording must not write the launcher's sidecars"
+  grep -qF "cannot create the trace container ${OUT_DIR_T11S}/trace.ct" <<< "${RUN_STDERR}" \
+    || fail "T11 stale trace.ct control: the writer must fail to create the container; stderr: ${RUN_STDERR}"
+  expect_no_trace_failure "T11 stale trace.ct, writer fails" \
+    "${OUT_DIR_T11S}/trace.ct" "args: one" "trace writer exited with status 1"
+  [[ "$(cat "${OUT_DIR_T11S}/trace.ct")" == "stale trace from a previous run" ]] \
+    || fail "T11 stale trace.ct: the old file must be left as it was"
+  [[ "$(ls -A "${OUT_DIR_T11S}")" == "trace.ct" ]] \
+    || fail "T11 stale trace.ct: a failed recording must write nothing beside it; found: $(ls -A "${OUT_DIR_T11S}")"
 fi
 chmod 755 "${OUT_DIR_T11S}"
-chmod 644 "${OUT_DIR_T11S}/args.ct"
+chmod 644 "${OUT_DIR_T11S}/trace.ct"
 
 # The launcher reads an empty event file as "the recorder stopped before the
 # script ran", so the recorder must not run the script when its START write
@@ -961,7 +971,7 @@ check_dollar_zero_cases() {
     || fail "T12 ${label} guard: launcher exited ${RUN_RC}; stderr: ${RUN_STDERR}"
   [[ "${RUN_STDOUT}" == "main ran with 2 args" ]] \
     || fail "T12 ${label} guard: the BASH_SOURCE[0] == \$0 guard must hold; stdout: '${RUN_STDOUT}'; stderr: ${RUN_STDERR}"
-  calls="$(run_ct_print --full --strip-paths "${out}-guard/main_guard.ct" | jq -c '
+  calls="$(run_ct_print --full --strip-paths "${out}-guard/trace.ct" | jq -c '
     [.events[] | select(.kind == "call_entry") | .function]')"
   [[ "${calls}" == '["<toplevel>","<script>","main"]' ]] \
     || fail "T12 ${label} guard: the trace must call main from <script>; calls: ${calls}"

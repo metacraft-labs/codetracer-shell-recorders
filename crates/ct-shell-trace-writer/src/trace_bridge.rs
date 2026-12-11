@@ -4,12 +4,15 @@
 // into the appropriate sequence of TraceWriter method calls.
 //
 // The Nim CTFS backend packages all trace data (events, metadata, paths)
-// into a single `.ct` container file. The bridge additionally writes a
-// `symbols.json` sidecar in `finish()` so that launcher scripts and
-// downstream tools can access the registered function names without
-// parsing the binary container. Source paths are NOT exported as a JSON
-// sidecar: they already live in the container's paths stream, and the
-// bridge copies the source files themselves into `files/` (see
+// into a single `.ct` container file, which the bridge places at
+// `<out-dir>/trace.ct`: the bundle of the CodeTracer recorder CLI
+// conventions ("Output Directory Structure") is `trace.ct`, `files/` and
+// optional sidecars, whatever the recorded script is called. The bridge
+// additionally writes a `symbols.json` sidecar in `finish()` so that
+// launcher scripts and downstream tools can access the registered function
+// names without parsing the binary container. Source paths are NOT exported
+// as a JSON sidecar: they already live in the container's paths stream, and
+// the bridge copies the source files themselves into `files/` (see
 // `copy_source_files`) so the recorded bundle is self-contained.
 //
 // CTFS-only.  The shell trace writer is hard-pinned to CTFS: CodeTracer
@@ -22,6 +25,7 @@
 
 use std::collections::BTreeSet;
 use std::error::Error;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use codetracer_trace_types::{EventLogKind, FullValueRecord, Line, TypeKind, ValueRecord};
@@ -29,6 +33,15 @@ use codetracer_trace_writer_nim::trace_writer::TraceWriter;
 use codetracer_trace_writer_nim::TraceEventsFileFormat;
 
 use crate::wire_protocol::WireEvent;
+
+/// The name of the trace container in the output directory. The recorder
+/// CLI conventions name it `trace.ct`, so that `ct` finds every recording's
+/// container under the same name.
+pub const TRACE_CONTAINER: &str = "trace.ct";
+
+/// The prefix of the staging directory the container is written in, inside
+/// the output directory, until it is complete (see `TraceBridge::handle_start`).
+const STAGING_PREFIX: &str = ".trace.ct.";
 
 /// Create the CTFS trace writer.
 ///
@@ -44,6 +57,14 @@ fn create_writer(program: &str, args: &[String]) -> Box<dyn TraceWriter> {
 pub struct TraceBridge {
     writer: Box<dyn TraceWriter + Send>,
     output_dir: PathBuf,
+    /// The private directory, inside `output_dir`, that the writer streams
+    /// the container into, from `START` until `finish` moves the complete
+    /// container to `<output_dir>/trace.ct`. Dropping it, as a failed run
+    /// does, removes it with the partial container.
+    staging: Option<tempfile::TempDir>,
+    /// The working directory the recording names in `meta.dat`, applied at
+    /// `START` (see `set_workdir`).
+    workdir: Option<PathBuf>,
     /// Track the current file for auto-registering functions from CALL events.
     current_file: Option<String>,
     /// Track the current line for auto-registering functions from CALL events.
@@ -95,6 +116,8 @@ impl TraceBridge {
         TraceBridge {
             writer,
             output_dir: output_dir.to_path_buf(),
+            staging: None,
+            workdir: None,
             current_file: None,
             current_line: 1,
             started: false,
@@ -105,6 +128,16 @@ impl TraceBridge {
             pending_call_args: Vec::new(),
             open_user_frames: 0,
         }
+    }
+
+    /// Name `workdir` as the recording's working directory in `meta.dat`.
+    ///
+    /// Call it before the `START` event: the writer writes `meta.dat` at the
+    /// first record and never rewrites it, so the working directory is
+    /// handed to it when `START` is processed. Without it, `meta.dat` names
+    /// no working directory.
+    pub fn set_workdir(&mut self, workdir: &Path) {
+        self.workdir = Some(workdir.to_path_buf());
     }
 
     /// Process a single wire protocol event.
@@ -180,15 +213,63 @@ impl TraceBridge {
         Ok(())
     }
 
-    /// Initialize the trace writer files and call start().
+    /// Create the trace container and call start().
+    ///
+    /// The container ends up at `<output_dir>/trace.ct`, but it is not
+    /// written there. The Nim writer streams it to disk as the events arrive,
+    /// and keeps only the directory of the path it is given: it names the
+    /// file after the program instead, `<script>.ct`
+    /// (`trace_writer_begin_events` in codetracer-trace-format-nim). So the
+    /// container is written into a staging directory of its own, created
+    /// inside the output directory so that `finish` can move the complete
+    /// file to `trace.ct` with a single rename, and nothing else is ever
+    /// written there. A file of the script's name already in the output
+    /// directory is not touched, and `trace.ct` appears only once the whole
+    /// bundle is written.
+    ///
+    /// # Errors
+    ///
+    /// Fails, naming `<output_dir>/trace.ct`, when the container cannot be
+    /// created: a directory of that name is in the way, the staging
+    /// directory cannot be created (an output directory that cannot be
+    /// written), or the writer cannot create the container in it.
     fn handle_start(&mut self, program: &str) -> Result<(), Box<dyn Error>> {
-        // CTFS-only: the events stream is always written into a `.ct`
-        // container.  The Nim writer derives the actual on-disk filename
-        // from the program basename, so the path we pass here is mostly
-        // used as a placeholder.
-        let events_path = self.output_dir.join("trace.ct");
+        let container = self.output_dir.join(TRACE_CONTAINER);
+        let cannot_create = |reason: String| -> Box<dyn Error> {
+            format!(
+                "cannot create the trace container {}: {reason}",
+                container.display()
+            )
+            .into()
+        };
+        // A directory cannot be replaced by the finished file. Said now, it
+        // stops the recording before any of it is written; `symlink_metadata`
+        // because a symbolic link of that name is replaced, not followed.
+        if fs::symlink_metadata(&container).is_ok_and(|m| m.is_dir()) {
+            return Err(cannot_create(
+                "a directory of that name is in the way".into(),
+            ));
+        }
+        let staging = tempfile::Builder::new()
+            .prefix(STAGING_PREFIX)
+            .tempdir_in(&self.output_dir)
+            .map_err(|e| {
+                cannot_create(format!(
+                    "cannot create a staging directory in {}: {e}",
+                    self.output_dir.display()
+                ))
+            })?;
+        TraceWriter::begin_writing_trace_events(
+            self.writer.as_mut(),
+            &staging.path().join(TRACE_CONTAINER),
+        )
+        .map_err(|e| cannot_create(e.to_string()))?;
+        self.staging = Some(staging);
 
-        TraceWriter::begin_writing_trace_events(self.writer.as_mut(), &events_path)?;
+        // Before the first record, which writes `meta.dat`.
+        if let Some(workdir) = &self.workdir {
+            TraceWriter::set_workdir(self.writer.as_mut(), workdir);
+        }
 
         let program_path = PathBuf::from(program);
         TraceWriter::start(self.writer.as_mut(), &program_path, Line(1));
@@ -342,10 +423,11 @@ impl TraceBridge {
 
     /// Finalize trace files. Call this after EXIT or on EOF.
     ///
-    /// This finishes the events stream, writes branded `meta.dat` via
-    /// `write_meta_dat`, and then closes the writer.  For the Nim CTFS
-    /// backend, `close()` is the step that actually flushes the `.ct`
-    /// container file to disk.
+    /// This finishes the events stream and closes the writer.  For the Nim
+    /// CTFS backend, `close()` is the step that actually flushes the `.ct`
+    /// container file to disk.  (`write_meta_dat` is called in between, but
+    /// the streaming Nim writer writes `meta.dat` at the first record and
+    /// ignores it, so the recorder id it is given does not reach the trace.)
     ///
     /// After the writer is closed, a `symbols.json` sidecar is written to the
     /// output directory so that launcher scripts and downstream tools can
@@ -354,10 +436,15 @@ impl TraceBridge {
     /// sidecars were retired with the v3 CTFS rollout — that information now
     /// lives in `meta.dat` / the paths stream inside the container.
     ///
-    /// Finally, the source files referenced by the trace are copied into
+    /// The source files referenced by the trace are then copied into
     /// `files/` (see `copy_source_files`) so the recorded bundle is
     /// self-contained.  This is done only after `close()` has flushed the
     /// container, so a failure copying sources cannot corrupt the trace.
+    ///
+    /// Last, the complete container is moved from its staging directory to
+    /// `<output_dir>/trace.ct`, replacing one a previous run left there (see
+    /// `place_container`): a `trace.ct` written by this run means the whole
+    /// bundle was written.
     ///
     /// # Errors
     ///
@@ -366,7 +453,7 @@ impl TraceBridge {
     /// ends that way has not "completed, trace written"
     /// (`Recorder-CLI-Conventions.md` §6 "Exit Codes"), so it must not report
     /// success; only the writer can tell, since a caller that tests for
-    /// `<script>.ct` cannot tell a fresh container from one a previous run
+    /// `trace.ct` cannot tell a fresh container from one a previous run
     /// left behind. (A `START` that fails to create the container is reported
     /// by `handle_event`, and the caller is expected to stop there.)
     /// Also returns an error, prefixed `failed to finalize trace:`, when
@@ -387,6 +474,53 @@ impl TraceBridge {
 
         self.write_sidecar_files().map_err(finalize)?;
         self.copy_source_files().map_err(finalize)?;
+        self.place_container().map_err(finalize)?;
+        Ok(())
+    }
+
+    /// Move the container the writer finished in the staging directory to
+    /// `<output_dir>/trace.ct`, and remove the staging directory.
+    ///
+    /// The writer leaves exactly one file in the staging directory, the
+    /// container, whatever it named it; anything else there means the
+    /// container is not the one expected, and it is not moved. The move is a
+    /// rename within one directory tree, so a reader never sees a partial
+    /// `trace.ct`, and it replaces a file of that name: on POSIX systems
+    /// `rename` replaces the target atomically, and on Windows Rust's
+    /// `fs::rename` replaces an existing file
+    /// (<https://doc.rust-lang.org/std/fs/fn.rename.html>).
+    fn place_container(&mut self) -> Result<(), Box<dyn Error>> {
+        let staging = self
+            .staging
+            .take()
+            .ok_or("the trace container was never created")?;
+        let written: Vec<PathBuf> = fs::read_dir(staging.path())?
+            .map(|entry| entry.map(|e| e.path()))
+            .collect::<Result<_, _>>()?;
+        let container = match written.as_slice() {
+            [only] if fs::symlink_metadata(only).is_ok_and(|m| m.is_file()) => only,
+            _ => {
+                return Err(format!(
+                    "expected the writer to leave one container file in {}, found {written:?}",
+                    staging.path().display()
+                )
+                .into())
+            }
+        };
+        let destination = self.output_dir.join(TRACE_CONTAINER);
+        fs::rename(container, &destination).map_err(|e| {
+            format!(
+                "cannot move the finished container {} to {}: {e}",
+                container.display(),
+                destination.display()
+            )
+        })?;
+        staging.close().map_err(|e| {
+            format!(
+                "wrote {} but cannot remove the staging directory: {e}",
+                destination.display()
+            )
+        })?;
         Ok(())
     }
 
@@ -451,7 +585,7 @@ impl TraceBridge {
         Ok(())
     }
 
-    /// Write the `symbols.json` sidecar alongside the `.ct` container.
+    /// Write the `symbols.json` sidecar alongside the `trace.ct` container.
     ///
     /// This duplicates information already inside the binary container, but
     /// in a human-readable form that shell scripts and simple tools can

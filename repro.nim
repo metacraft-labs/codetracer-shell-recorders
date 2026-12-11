@@ -377,23 +377,18 @@ package codetracer_shell_recorders:
       extraInputs = testInputs,
       extraOutputs = @["target/debug/deps"])
 
-    let testsRun = cargo.test(
-      locked = true,
-      actionId = "codetracer-shell-recorders.cargo-test-run",
-      after = @[testsBuild.action],
-      extraInputs = testInputs & @["target/debug/deps"])
-
-    # ---- ``ct-print`` prerequisite of the bash and zsh CLI guards -----
+    # ---- ``ct-print`` prerequisite of the cargo tests and CLI guards ---
     #
-    # Both guards decode their recordings with ``ct-print`` at the fixed
-    # sibling path ``../codetracer-trace-format-nim/ct-print`` and FAIL when
-    # it is missing. ``just test`` builds it first (``just build-ct-print``);
+    # The cargo recording tests and both CLI guards decode their recordings
+    # with ``ct-print`` at the fixed sibling path
+    # ``../codetracer-trace-format-nim/ct-print`` and FAIL when it is
+    # missing. ``just test`` builds it first (``just build-ct-print``);
     # here it is an edge of the graph, constructed by the sibling's own
     # ``buildCtPrint`` so the compile flags stay in the repository that owns
     # them, and so the engine threads the declared ``zstd-dev`` onto the
-    # compile's ``CPATH`` / ``LIBRARY_PATH`` on every host. The two guard
-    # edges order after it and name the binary as an input, so a missing or
-    # rebuilt ``ct-print`` re-runs them.
+    # compile's ``CPATH`` / ``LIBRARY_PATH`` on every host. The cargo test
+    # run and the two guard edges order after it and name the binary as an
+    # input, so a missing or rebuilt ``ct-print`` re-runs them.
     #
     # Its Nim packages come from the sibling checkouts named by
     # ``ctPrintNimDependencyRoots``, not from a nimble directory, so it reads
@@ -411,6 +406,17 @@ package codetracer_shell_recorders:
     let ctPrintBuild = buildCtPrint(traceFormatNimRoot,
       nimDependencyDirs = ctPrintNimDependencyDirs)
     let ctPrintBinary = ctPrintPath(traceFormatNimRoot)
+
+    # The test binaries run after ``ct-print`` is built, and name it as an
+    # input: the recording tests read each trace's ``meta.dat`` back through
+    # ``ct-print --meta-json`` (``ct_print_meta`` in
+    # ``crates/ct-shell-trace-writer/tests/common/mod.rs``), and fail when it
+    # is missing.
+    let testsRun = cargo.test(
+      locked = true,
+      actionId = "codetracer-shell-recorders.cargo-test-run",
+      after = @[testsBuild.action, ctPrintBuild],
+      extraInputs = testInputs & @["target/debug/deps", ctPrintBinary])
 
     # ---- CLI-convention guard edges (the `test` collection) ----------
     #

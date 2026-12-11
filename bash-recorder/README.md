@@ -65,13 +65,20 @@ The trace bundle written to `--out-dir` contains:
 
 ```
 <out-dir>/
-  <script>.ct                  # CTFS container with the multi-stream event log
-                               #   (program, args, and interned source paths
-                               #   all live inside meta.dat / the paths stream)
+  trace.ct                     # CTFS container with the multi-stream event log
+                               #   (program, args, working directory and the
+                               #   interned source paths live inside meta.dat /
+                               #   the paths stream)
   symbols.json                 # function names for symbol search
-  trace_db_metadata.json       # language-specific metadata (bash version, recorder, ...)
   files/                       # copies of every source file referenced by the trace
 ```
+
+The container is `trace.ct` whatever the script is called, the name the
+CodeTracer recorder CLI conventions give it; `ct` reads the recording's
+metadata from its `meta.dat`, so no metadata sidecar is written beside it.
+The trace writer streams the container into a hidden staging directory in
+`--out-dir` and moves it to `trace.ct` once the rest of the bundle is
+written, so a `trace.ct` from this run means the whole bundle is there.
 
 The `files/` directory is populated by the trace writer, which copies each
 source file interned in the container's paths stream to
@@ -82,9 +89,9 @@ rollout) — the source paths live inside the `.ct` container.
 To inspect the bundle:
 
 ```bash
-ct print --json   <out-dir>/<script>.ct   # full JSON dump
-ct print --summary <out-dir>/<script>.ct  # high-level overview
-ct print --follow <out-dir>/<script>.ct   # human-readable event stream
+ct print --json    <out-dir>/trace.ct   # full JSON dump
+ct print --summary <out-dir>/trace.ct   # high-level overview
+ct print --follow  <out-dir>/trace.ct   # human-readable event stream
 ```
 
 `ct print` ships with `codetracer-trace-format-nim`; the recorder

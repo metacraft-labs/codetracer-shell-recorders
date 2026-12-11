@@ -193,15 +193,15 @@ RUN_OUT="$(CODETRACER_ZSH_RECORDER_OUT_DIR="${OUT_DIR_T4}" \
   zsh "${LAUNCHER}" "${FIXTURE}")"
 grep -qF "fixture-marker" <<< "${RUN_OUT}" \
   || fail "_OUT_DIR fallback: target script's stdout missing"
-[[ -f "${OUT_DIR_T4}/fixture.ct" ]] \
-  || fail "_OUT_DIR fallback: ${OUT_DIR_T4}/fixture.ct not produced"
+[[ -f "${OUT_DIR_T4}/trace.ct" ]] \
+  || fail "_OUT_DIR fallback: ${OUT_DIR_T4}/trace.ct not produced"
 pass "CODETRACER_ZSH_RECORDER_OUT_DIR honoured when --out-dir omitted"
 
 OUT_DIR_T4B="${WORK_DIR}/t4-cli-out"
 mkdir -p "${OUT_DIR_T4B}"
 CODETRACER_ZSH_RECORDER_OUT_DIR="${OUT_DIR_T4}" \
   zsh "${LAUNCHER}" --out-dir "${OUT_DIR_T4B}" "${FIXTURE}" >/dev/null
-[[ -f "${OUT_DIR_T4B}/fixture.ct" ]] \
+[[ -f "${OUT_DIR_T4B}/trace.ct" ]] \
   || fail "--out-dir flag must override _OUT_DIR env var"
 pass "--out-dir takes precedence over CODETRACER_ZSH_RECORDER_OUT_DIR"
 
@@ -251,7 +251,7 @@ run_ct_print() {
 }
 
 if [[ -x "${CT_PRINT}" ]]; then
-  CT_JSON="$(run_ct_print --json "${OUT_DIR_T4}/fixture.ct")"
+  CT_JSON="$(run_ct_print --json "${OUT_DIR_T4}/trace.ct")"
   grep -qF "\"program\": \"${FIXTURE_RECORDED}\"" <<< "${CT_JSON}" \
     || fail "ct-print --json: metadata.program missing ${FIXTURE_RECORDED}: ${CT_JSON}"
   grep -qF "\"${FIXTURE_RECORDED}\"" <<< "${CT_JSON}" \
@@ -309,7 +309,7 @@ OUT_DIR_T7="${WORK_DIR}/t7-full-out"
 mkdir -p "${OUT_DIR_T7}"
 zsh "${LAUNCHER}" --out-dir "${OUT_DIR_T7}" "${FIXTURE_FULL}" >/dev/null
 
-CT_FULL="$(run_ct_print --full --strip-paths "${OUT_DIR_T7}/fixture_full.ct")"
+CT_FULL="$(run_ct_print --full --strip-paths "${OUT_DIR_T7}/trace.ct")"
 
 # Sanity: ct-print --full must produce parseable JSON.
 echo "${CT_FULL}" | jq . >/dev/null 2>&1 \
@@ -514,9 +514,9 @@ for flag in -h --help -V --version; do
     shopt -s nullglob
     cts=("${out}"/*.ct)
     shopt -u nullglob
-    [[ "${#cts[@]}" == "1" && -f "${out}/args.ct" ]] \
-      || fail "${label}: expected exactly one *.ct (args.ct) in ${out}, found ${#cts[@]}: $(ls -A "${out}" 2>/dev/null)"
-    SCRIPT_ARGS="$(run_ct_print --full --strip-paths "${out}/args.ct" | jq -c '
+    [[ "${#cts[@]}" == "1" && -f "${out}/trace.ct" ]] \
+      || fail "${label}: expected exactly one *.ct (trace.ct) in ${out}, found ${#cts[@]}: $(ls -A "${out}" 2>/dev/null)"
+    SCRIPT_ARGS="$(run_ct_print --full --strip-paths "${out}/trace.ct" | jq -c '
       [.events[] | select(.kind == "call_entry" and .function == "<script>")
        | [.args[] | [.varname, .value.kind, .value.text]]]')"
     [[ "${SCRIPT_ARGS}" == "[[[\"\$1\",\"String\",\"${flag}\"]]]" ]] \
@@ -526,12 +526,12 @@ for flag in -h --help -V --version; do
 done
 
 # ---------------------------------------------------------------------------
-# T11. A recording whose trace writer finishes without writing `<script>.ct`
+# T11. A recording whose trace writer finishes without writing `trace.ct`
 # fails: a message on stderr naming the missing trace, and exit 1, also when
 # the script itself failed. See T11 in tests/test_bash_recorder_cli.sh for
 # the specification. The trigger is the real writer meeting a directory
-# named `<script>.ct` in the output directory: it cannot create the
-# container and exits 1, and a stale `args.ct` in a read-only output
+# named `trace.ct` in the output directory: it cannot create the
+# container and exits 1, and a stale `trace.ct` in a read-only output
 # directory must not pass for this run's trace. (The bash test's second
 # trigger, an open-files limit, does not reach the writer here:
 # codetracer-zsh-recorder refuses such a limit before zsh starts; see T13.)
@@ -562,45 +562,46 @@ expect_no_trace_failure() {
 }
 
 OUT_DIR_T11="${WORK_DIR}/t11-ct-is-dir"
-mkdir -p "${OUT_DIR_T11}/args.ct"
+mkdir -p "${OUT_DIR_T11}/trace.ct"
 run_launcher "${OUT_DIR_T11}" "${ARGS_FIXTURE}" one
-expect_no_trace_failure "T11 args.ct is a directory" \
-  "${OUT_DIR_T11}/args.ct" "args: one"
+expect_no_trace_failure "T11 trace.ct is a directory" \
+  "${OUT_DIR_T11}/trace.ct" "args: one"
 
 OUT_DIR_T11B="${WORK_DIR}/t11-ct-is-dir-status3"
-mkdir -p "${OUT_DIR_T11B}/args3.ct"
+mkdir -p "${OUT_DIR_T11B}/trace.ct"
 run_launcher "${OUT_DIR_T11B}" "${FAIL3_FIXTURE}" one
-expect_no_trace_failure "T11 args3.ct is a directory, script exits 3" \
-  "${OUT_DIR_T11B}/args3.ct" "args: one" "status 3"
+expect_no_trace_failure "T11 trace.ct is a directory, script exits 3" \
+  "${OUT_DIR_T11B}/trace.ct" "args: one" "status 3"
 
-# A `<script>.ct` left in the output directory by a previous run is not this
+# A `trace.ct` left in the output directory by a previous run is not this
 # run's trace. The writer fails here because it cannot create the container
-# (the old `args.ct` and its directory are read-only), and the launcher must
+# (the old `trace.ct` and its directory are read-only), and the launcher must
 # take the writer's exit status as the verdict rather than find the old file
 # and report success (issue
 # `2026-11-16-shell-trace-writer-exits-0-when-it-cannot-create-the-trace-container`).
-# The old file must be left as it was. Permissions do not bind root, so the
-# case is skipped by name when the file stays writable.
+# The old file must be left as it was, and nothing else written beside it.
+# Permissions do not bind root, so the case is skipped by name when the file
+# stays writable.
 OUT_DIR_T11S="${WORK_DIR}/t11-stale-trace"
 mkdir -p "${OUT_DIR_T11S}"
-printf 'stale trace from a previous run' > "${OUT_DIR_T11S}/args.ct"
-chmod 444 "${OUT_DIR_T11S}/args.ct"
+printf 'stale trace from a previous run' > "${OUT_DIR_T11S}/trace.ct"
+chmod 444 "${OUT_DIR_T11S}/trace.ct"
 chmod 555 "${OUT_DIR_T11S}"
-if [[ -w "${OUT_DIR_T11S}/args.ct" || -w "${OUT_DIR_T11S}" ]]; then
-  echo "skipped: T11 stale args.ct — read-only permissions do not bind this user"
+if [[ -w "${OUT_DIR_T11S}/trace.ct" || -w "${OUT_DIR_T11S}" ]]; then
+  echo "skipped: T11 stale trace.ct — read-only permissions do not bind this user"
 else
   run_launcher "${OUT_DIR_T11S}" "${ARGS_FIXTURE}" one
-  grep -qF "failed to create streaming CTFS container" <<< "${RUN_STDERR}" \
-    || fail "T11 stale args.ct control: the writer must fail to create the container; stderr: ${RUN_STDERR}"
-  expect_no_trace_failure "T11 stale args.ct, writer fails" \
-    "${OUT_DIR_T11S}/args.ct" "args: one" "trace writer exited with status 1"
-  [[ "$(cat "${OUT_DIR_T11S}/args.ct")" == "stale trace from a previous run" ]] \
-    || fail "T11 stale args.ct: the old file must be left as it was"
-  [[ ! -e "${OUT_DIR_T11S}/trace_db_metadata.json" ]] \
-    || fail "T11 stale args.ct: a failed recording must not write the launcher's sidecars"
+  grep -qF "cannot create the trace container ${OUT_DIR_T11S}/trace.ct" <<< "${RUN_STDERR}" \
+    || fail "T11 stale trace.ct control: the writer must fail to create the container; stderr: ${RUN_STDERR}"
+  expect_no_trace_failure "T11 stale trace.ct, writer fails" \
+    "${OUT_DIR_T11S}/trace.ct" "args: one" "trace writer exited with status 1"
+  [[ "$(cat "${OUT_DIR_T11S}/trace.ct")" == "stale trace from a previous run" ]] \
+    || fail "T11 stale trace.ct: the old file must be left as it was"
+  [[ "$(ls -A "${OUT_DIR_T11S}")" == "trace.ct" ]] \
+    || fail "T11 stale trace.ct: a failed recording must write nothing beside it; found: $(ls -A "${OUT_DIR_T11S}")"
 fi
 chmod 755 "${OUT_DIR_T11S}"
-chmod 644 "${OUT_DIR_T11S}/args.ct"
+chmod 644 "${OUT_DIR_T11S}/trace.ct"
 
 # ---------------------------------------------------------------------------
 # T12. The EXIT event carries the status the process exits with, also when
@@ -760,9 +761,9 @@ for fixture in "${FIXTURES_ZSH}"/*.zsh; do
         </dev/null >"${out}.out" 2>"${out}.err" || rc=$?
     fi
     echo "${rc}" > "${out}.rc"
-    [[ -f "${out}/${name}.ct" ]] \
+    [[ -f "${out}/trace.ct" ]] \
       || fail "T13 ${name} (${mode}): no trace written; rc ${rc}; stderr: $(cat "${out}.err")"
-    run_ct_print --full --strip-paths "${out}/${name}.ct" > "${out}.trace.json" \
+    run_ct_print --full --strip-paths "${out}/trace.ct" > "${out}.trace.json" \
       || fail "T13 ${name} (${mode}): ct-print could not decode the trace"
   done
   free="${WORK_DIR}/t13-free-${name}"

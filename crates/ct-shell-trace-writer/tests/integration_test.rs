@@ -95,11 +95,14 @@ enum ExpectedArgValue<'a> {
 /// -> NimTraceWriter -> trace files on disk.
 ///
 /// The Nim trace writer backend always produces a binary `.ct` container file
-/// (CTFS format), regardless of the requested format. The container file is
-/// named after the program basename (e.g. `test_script.ct` for a program
-/// `/tmp/test_script.sh`). The paths passed to `begin_writing_trace_*` are
-/// used internally by the Nim library but the final output is the `.ct` file
-/// in the output directory.
+/// (CTFS format). Whatever the program is called, the bridge leaves it at
+/// `<out-dir>/trace.ct`, the name the recorder CLI conventions give it: the
+/// Nim writer names the file it streams after the program
+/// (`test_script.ct` for `/tmp/test_script.sh`), so the bridge has it write
+/// into a staging directory and moves it to `trace.ct` when it is complete.
+/// Nothing else is left behind: the output directory then holds only
+/// `trace.ct` and `symbols.json` (`/tmp/test_script.sh` is not a file, so
+/// nothing is copied to `files/`).
 #[test]
 fn test_full_event_stream_to_trace() {
     let input = r#"START program=/tmp/test_script.sh shell=bash shell_version=5.2.0
@@ -143,34 +146,49 @@ EXIT code=0"#;
     // Finalize trace files
     bridge.finish().expect("finish() should succeed");
 
-    // The Nim writer produces a .ct container named after the program basename.
-    let ct_path = output_dir.join("test_script.ct");
-
-    assert!(
-        ct_path.exists(),
-        "test_script.ct should exist at {}. Files in output dir: {:?}",
-        ct_path.display(),
-        fs::read_dir(output_dir)
-            .map(|rd| rd
-                .filter_map(|e| e.ok().map(|e| e.file_name()))
-                .collect::<Vec<_>>())
-            .unwrap_or_default()
+    let ct_path = output_dir.join("trace.ct");
+    assert_eq!(
+        entry_names(output_dir),
+        ["symbols.json", "trace.ct"],
+        "the output directory must hold trace.ct and symbols.json, and nothing else"
     );
 
     let ct_size = fs::metadata(&ct_path).unwrap().len();
-    assert!(
-        ct_size > 0,
-        "test_script.ct should be non-empty, got {} bytes",
-        ct_size
-    );
-
     // Sanity check: the file should be reasonably sized (at least a few KB for
     // the events, metadata, and paths streams in the container).
     assert!(
         ct_size >= 1024,
-        "test_script.ct should be at least 1KB (contains multiple streams), got {} bytes",
+        "trace.ct should be at least 1KB (contains multiple streams), got {} bytes",
         ct_size
     );
+    assert_eq!(read_program(&ct_path), "/tmp/test_script.sh");
+}
+
+/// The names of the entries of `dir`, hidden ones included, sorted.
+fn entry_names(dir: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", dir.display()))
+        .map(|e| {
+            e.expect("directory entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+/// The program the `meta.dat` of the container at `ct_path` names.
+fn read_program(ct_path: &std::path::Path) -> String {
+    NimTraceReaderHandle::open(&ct_path.to_string_lossy())
+        .unwrap_or_else(|e| panic!("failed to open Nim CTFS reader for {ct_path:?}: {e}"))
+        .program()
+}
+
+/// Whether `bytes` start with the CTFS magic, C0 DE 72 AC E2.
+fn is_ctfs_container(bytes: &[u8]) -> bool {
+    bytes.starts_with(&[0xC0, 0xDE, 0x72, 0xAC, 0xE2])
 }
 
 /// Verify that ARG events stage call arguments, drain onto the next CALL
@@ -213,10 +231,10 @@ EXIT code=0"#;
     }
     bridge.finish().expect("finish() should succeed");
 
-    let ct_path = output_dir.join("argy.ct");
+    let ct_path = output_dir.join("trace.ct");
     assert!(
         ct_path.exists(),
-        "argy.ct should exist; files: {:?}",
+        "trace.ct should exist; files: {:?}",
         fs::read_dir(output_dir)
             .map(|rd| rd
                 .filter_map(|e| e.ok().map(|e| e.file_name()))
@@ -273,8 +291,7 @@ fn record_calls(program: &str, input: &str) -> Vec<(String, ValueRecord)> {
     }
     bridge.finish().expect("finish() should succeed");
 
-    let stem = std::path::Path::new(program).file_stem().unwrap();
-    let ct_path = output_dir.join(stem).with_extension("ct");
+    let ct_path = output_dir.join("trace.ct");
     let reader = NimTraceReaderHandle::open(&ct_path.to_string_lossy())
         .unwrap_or_else(|e| panic!("failed to open Nim CTFS reader for {ct_path:?}: {e}"));
     (0..reader.call_count())
@@ -457,11 +474,24 @@ const HELP_AND_VERSION_FLAGS: [&str; 4] = ["-h", "--help", "-V", "--version"];
 /// Run the writer binary with `args`, feeding `stdin` to it, and return its
 /// captured output.
 fn run_writer(args: &[&str], stdin: &str) -> std::process::Output {
+    run_writer_in(None, args, stdin)
+}
+
+/// `run_writer`, in the working directory `cwd` when one is given.
+fn run_writer_in(
+    cwd: Option<&std::path::Path>,
+    args: &[&str],
+    stdin: &str,
+) -> std::process::Output {
     use std::io::Write;
     use std::process::{Command, Stdio};
 
     let bin = locate_trace_writer_binary();
-    let mut child = Command::new(&bin)
+    let mut command = Command::new(&bin);
+    if let Some(cwd) = cwd {
+        command.current_dir(cwd);
+    }
+    let mut child = command
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -519,10 +549,10 @@ fn test_cli_script_argument_that_is_a_help_or_version_flag_is_recorded() {
             "`--args {flag}`: the writer must not print its usage; stderr={stderr}"
         );
 
-        let ct_path = tmp_dir.path().join("args.ct");
+        let ct_path = tmp_dir.path().join("trace.ct");
         assert!(
             ct_path.is_file(),
-            "`--args {flag}`: args.ct must be written; files: {:?}; stderr={stderr}",
+            "`--args {flag}`: trace.ct must be written; files: {:?}; stderr={stderr}",
             fs::read_dir(tmp_dir.path())
                 .map(|rd| rd
                     .filter_map(|e| e.ok().map(|e| e.file_name()))
@@ -630,7 +660,7 @@ fn test_cli_help_and_version_options_before_args_are_answered() {
 // completed, trace written", 1 "recording failed (recorder error)"; and
 // `CLI/ct/record.md` "Corner Cases" names a recorder that produced no trace
 // but exited 0 as the silent-incompleteness pattern. Only the writer knows
-// whether it wrote the trace (a caller that tests for `<script>.ct`
+// whether it wrote the trace (a caller that tests for `trace.ct`
 // afterwards cannot tell a fresh container from one a previous run left), so
 // the writer's own exit status must say so. These run the real binary on
 // real filesystem conditions; nothing is mocked.
@@ -642,14 +672,14 @@ const ARGS_SCRIPT_EVENTS: &str = "START program=/tmp/args.sh shell=bash shell_ve
                                   STEP file=/tmp/args.sh line=1\n\
                                   EXIT code=0\n";
 
-/// The container cannot be created because `<out-dir>/args.ct` is already a
+/// The container cannot be created because `<out-dir>/trace.ct` is already a
 /// directory: the writer must fail, naming the container it could not create,
-/// rather than warn and exit 0.
+/// rather than warn and exit 0, and leave nothing of its own behind.
 #[test]
 fn test_cli_exits_nonzero_when_the_trace_container_cannot_be_created() {
     let tmp_dir = tempfile::tempdir().expect("failed to create temp dir");
-    let ct_path = tmp_dir.path().join("args.ct");
-    fs::create_dir(&ct_path).expect("create the blocking args.ct directory");
+    let ct_path = tmp_dir.path().join("trace.ct");
+    fs::create_dir(&ct_path).expect("create the blocking trace.ct directory");
     let out_dir = tmp_dir.path().to_str().expect("utf-8 temp dir");
 
     let output = run_writer(
@@ -665,8 +695,10 @@ fn test_cli_exits_nonzero_when_the_trace_container_cannot_be_created() {
     );
     assert!(
         stderr.contains("ct-shell-trace-writer: error:")
-            && stderr.contains("failed to create streaming CTFS container")
-            && stderr.contains(&*ct_path.to_string_lossy()),
+            && stderr.contains(&format!(
+                "cannot create the trace container {}: a directory of that name is in the way",
+                ct_path.display()
+            )),
         "stderr must report, as an error, the container that could not be created; \
          stderr={stderr}"
     );
@@ -674,9 +706,10 @@ fn test_cli_exits_nonzero_when_the_trace_container_cannot_be_created() {
         ct_path.is_dir(),
         "the blocking directory must be left as it was"
     );
-    assert!(
-        !tmp_dir.path().join("symbols.json").exists(),
-        "a failed recording must not write the symbols.json sidecar"
+    assert_eq!(
+        entry_names(tmp_dir.path()),
+        ["trace.ct"],
+        "a failed recording must write nothing: no symbols.json, no staging directory"
     );
 }
 
@@ -702,20 +735,20 @@ fn test_cli_exits_nonzero_on_an_empty_event_stream() {
         "stderr must say no trace was written because no START arrived; stderr={stderr}"
     );
     assert!(
-        !tmp_dir.path().join("args.ct").exists(),
-        "no container may appear for a stream without START"
+        entry_names(tmp_dir.path()).is_empty(),
+        "no container, and no staging directory, may appear for a stream without START"
     );
 }
 
-/// A `<script>.ct` left by a previous run is not this run's trace. With a
+/// A `trace.ct` left by a previous run is not this run's trace. With a
 /// stream that has events but no START, the writer writes nothing and must
-/// fail even though a regular `args.ct` is present, and must leave that old
+/// fail even though a regular `trace.ct` is present, and must leave that old
 /// file untouched.
 #[test]
 fn test_cli_exits_nonzero_without_start_even_over_a_stale_trace() {
     let tmp_dir = tempfile::tempdir().expect("failed to create temp dir");
-    let ct_path = tmp_dir.path().join("args.ct");
-    fs::write(&ct_path, b"stale trace from a previous run").expect("write stale args.ct");
+    let ct_path = tmp_dir.path().join("trace.ct");
+    fs::write(&ct_path, b"stale trace from a previous run").expect("write stale trace.ct");
     let out_dir = tmp_dir.path().to_str().expect("utf-8 temp dir");
 
     let events_without_start = "PATH file=/tmp/args.sh\n\
@@ -727,7 +760,7 @@ fn test_cli_exits_nonzero_without_start_even_over_a_stale_trace() {
         assert_eq!(
             output.status.code(),
             Some(1),
-            "{label}: a stale args.ct must not make a run without START succeed; \
+            "{label}: a stale trace.ct must not make a run without START succeed; \
              stderr={stderr}"
         );
         assert!(
@@ -735,9 +768,247 @@ fn test_cli_exits_nonzero_without_start_even_over_a_stale_trace() {
             "{label}: stderr must say no trace was written; stderr={stderr}"
         );
         assert_eq!(
-            fs::read(&ct_path).expect("read args.ct"),
+            fs::read(&ct_path).expect("read trace.ct"),
             b"stale trace from a previous run",
             "{label}: the old file must be left as it was"
+        );
+        assert_eq!(
+            entry_names(tmp_dir.path()),
+            ["trace.ct"],
+            "{label}: a failed recording must write nothing beside the old trace.ct"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The container is `<out-dir>/trace.ct`.
+//
+// The CodeTracer recorder CLI conventions ("Output Directory Structure") give
+// a recording's output directory `trace.ct`, `files/` and optional sidecars.
+// The Nim writer names the file it streams after the program, so the writer
+// streams it into a staging directory inside the output directory and moves
+// it to `trace.ct` once the rest of the bundle is written.
+// ---------------------------------------------------------------------------
+
+/// Whatever the program is called (an extension, none, several dots, a
+/// leading dot, or `trace` itself), the container is `trace.ct`, it names
+/// the program in `meta.dat`, and no staging directory or `<program>.ct` is
+/// left beside it.
+#[test]
+fn test_cli_writes_trace_ct_whatever_the_program_is_called() {
+    for program in [
+        "/tmp/args.sh",
+        "/tmp/noext",
+        "/tmp/a.b.c.sh",
+        "/tmp/.hidden",
+        "/tmp/trace.sh",
+        "/tmp/trace.ct",
+    ] {
+        let tmp_dir = tempfile::tempdir().expect("failed to create temp dir");
+        let out_dir = tmp_dir.path().to_str().expect("utf-8 temp dir");
+        let events = format!(
+            "START program={program} shell=bash shell_version=5.2.0\n\
+             PATH file={program}\n\
+             STEP file={program} line=1\n\
+             EXIT code=0\n"
+        );
+        let output = run_writer(&["--out-dir", out_dir, "--program", program], &events);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "{program}: the writer must exit 0; status {:?}, stderr={stderr}",
+            output.status
+        );
+        assert_eq!(
+            entry_names(tmp_dir.path()),
+            ["symbols.json", "trace.ct"],
+            "{program}: the output directory must hold trace.ct and symbols.json only"
+        );
+        let ct_path = tmp_dir.path().join("trace.ct");
+        assert!(
+            is_ctfs_container(&fs::read(&ct_path).expect("read trace.ct")),
+            "{program}: trace.ct must be a CTFS container"
+        );
+        assert_eq!(
+            read_program(&ct_path),
+            program,
+            "{program}: meta.dat program"
+        );
+    }
+}
+
+/// A `trace.ct` a previous run left is replaced by this run's container, and
+/// a file named after the script (`args.ct`, the name the Nim writer streams
+/// to) is not touched: the container is streamed into a staging directory of
+/// its own, not into the output directory.
+#[test]
+fn test_cli_replaces_an_old_trace_ct_and_leaves_a_script_named_file_alone() {
+    let tmp_dir = tempfile::tempdir().expect("failed to create temp dir");
+    let ct_path = tmp_dir.path().join("trace.ct");
+    let script_named = tmp_dir.path().join("args.ct");
+    fs::write(&ct_path, b"stale trace from a previous run").expect("write stale trace.ct");
+    fs::write(&script_named, b"a file of the user's").expect("write args.ct");
+    let out_dir = tmp_dir.path().to_str().expect("utf-8 temp dir");
+
+    let output = run_writer(
+        &["--out-dir", out_dir, "--program", "/tmp/args.sh"],
+        ARGS_SCRIPT_EVENTS,
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "the writer must exit 0; status {:?}, stderr={stderr}",
+        output.status
+    );
+    assert!(
+        is_ctfs_container(&fs::read(&ct_path).expect("read trace.ct")),
+        "trace.ct must now be this run's CTFS container"
+    );
+    assert_eq!(read_program(&ct_path), "/tmp/args.sh");
+    assert_eq!(
+        fs::read(&script_named).expect("read args.ct"),
+        b"a file of the user's",
+        "args.ct must be left as it was"
+    );
+    assert_eq!(
+        entry_names(tmp_dir.path()),
+        ["args.ct", "symbols.json", "trace.ct"],
+        "no staging directory may be left behind"
+    );
+}
+
+/// When finishing the bundle fails after the container was written (here the
+/// `symbols.json` sidecar cannot be written, because a directory of that name
+/// is in the way), the writer exits 1, no `trace.ct` appears, and the staging
+/// directory with the container in it is removed.
+#[test]
+fn test_cli_failed_finish_leaves_no_trace_and_no_staging_directory() {
+    let tmp_dir = tempfile::tempdir().expect("failed to create temp dir");
+    fs::create_dir(tmp_dir.path().join("symbols.json")).expect("create the blocking directory");
+    let out_dir = tmp_dir.path().to_str().expect("utf-8 temp dir");
+
+    let output = run_writer(
+        &["--out-dir", out_dir, "--program", "/tmp/args.sh"],
+        ARGS_SCRIPT_EVENTS,
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "the writer must exit 1; stderr={stderr}"
+    );
+    assert!(
+        stderr.contains("ct-shell-trace-writer: error: failed to finalize trace:"),
+        "stderr must say finishing the trace failed; stderr={stderr}"
+    );
+    assert_eq!(
+        entry_names(tmp_dir.path()),
+        ["symbols.json"],
+        "no trace.ct and no staging directory may be left behind"
+    );
+}
+
+/// An output directory the writer cannot write to stops the recording at
+/// START, naming `trace.ct`, before any event is written. Permissions do not
+/// bind the superuser, so the case is skipped, by name, when the directory
+/// stays writable.
+#[cfg(unix)]
+#[test]
+fn test_cli_exits_nonzero_when_the_output_directory_cannot_be_written() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp_dir = tempfile::tempdir().expect("failed to create temp dir");
+    let out = tmp_dir.path().join("out");
+    fs::create_dir(&out).expect("create the output directory");
+    fs::set_permissions(&out, fs::Permissions::from_mode(0o555)).expect("make it read-only");
+    let probe = out.join("probe");
+    if fs::write(&probe, b"").is_ok() {
+        let _ = fs::remove_file(&probe);
+        eprintln!("skipped: read-only permissions do not bind this user");
+        return;
+    }
+    let output = run_writer(
+        &[
+            "--out-dir",
+            out.to_str().expect("utf-8 temp dir"),
+            "--program",
+            "/tmp/args.sh",
+        ],
+        ARGS_SCRIPT_EVENTS,
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    fs::set_permissions(&out, fs::Permissions::from_mode(0o755)).expect("make it writable");
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "the writer must exit 1; stderr={stderr}"
+    );
+    assert!(
+        stderr.contains(&format!(
+            "cannot create the trace container {}: cannot create a staging directory in {}",
+            out.join("trace.ct").display(),
+            out.display()
+        )),
+        "stderr must name the container and the directory it could not write; stderr={stderr}"
+    );
+    assert!(
+        entry_names(&out).is_empty(),
+        "nothing may be written into the output directory"
+    );
+}
+
+/// `--workdir` names the working directory `meta.dat` records; without it,
+/// the writer records its own working directory.
+#[test]
+fn test_cli_records_the_working_directory() {
+    let tmp_dir = tempfile::tempdir().expect("failed to create temp dir");
+    let out_dir = tmp_dir.path().join("out");
+    let out_dir_str = out_dir.to_str().expect("utf-8 temp dir");
+    let read_workdir = |label: &str, output: std::process::Output| -> String {
+        assert!(
+            output.status.success(),
+            "{label}: the writer must exit 0; stderr={}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        NimTraceReaderHandle::open(&out_dir.join("trace.ct").to_string_lossy())
+            .unwrap_or_else(|e| panic!("{label}: failed to open trace.ct: {e}"))
+            .workdir()
+    };
+
+    let named = "/home/someone/a project";
+    let output = run_writer(
+        &[
+            "--out-dir",
+            out_dir_str,
+            "--program",
+            "/tmp/args.sh",
+            "--workdir",
+            named,
+        ],
+        ARGS_SCRIPT_EVENTS,
+    );
+    assert_eq!(read_workdir("--workdir", output), named);
+
+    let cwd = tmp_dir.path().join("cwd");
+    fs::create_dir(&cwd).expect("create the working directory");
+    let output = run_writer_in(
+        Some(&cwd),
+        &["--out-dir", out_dir_str, "--program", "/tmp/args.sh"],
+        ARGS_SCRIPT_EVENTS,
+    );
+    let recorded = read_workdir("no --workdir", output);
+    if cfg!(unix) {
+        let expected = fs::canonicalize(&cwd).expect("canonicalize the working directory");
+        assert_eq!(
+            recorded,
+            expected.to_string_lossy(),
+            "without --workdir, the writer's own working directory"
+        );
+    } else {
+        // Windows may report the working directory with short (8.3) names,
+        // which `canonicalize` does not give, so only its name is compared.
+        assert!(
+            recorded.ends_with("cwd"),
+            "without --workdir, the writer's own working directory; got {recorded}"
         );
     }
 }

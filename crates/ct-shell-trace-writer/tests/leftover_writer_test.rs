@@ -80,7 +80,7 @@ fn assert_records_exit_zero(shell: &Shell) {
         shell.interpreter
     );
     assert_eq!(String::from_utf8_lossy(&output.stdout), "working\n");
-    let trace = out.path().join("exit_zero.ct");
+    let trace = out.path().join(common::TRACE_CONTAINER);
     assert!(
         trace.is_file(),
         "{} launcher wrote no {}; stderr={stderr}",
@@ -358,7 +358,7 @@ fn test_launcher_runs_a_relative_override_from_the_current_directory() {
             shell.interpreter
         );
         assert!(
-            out.path().join("exit_zero.ct").is_file(),
+            out.path().join(common::TRACE_CONTAINER).is_file(),
             "{} launcher wrote no trace: stderr={stderr}",
             shell.interpreter
         );

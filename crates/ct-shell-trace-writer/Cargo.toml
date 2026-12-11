@@ -20,8 +20,10 @@ codetracer_trace_types = { version = "0.19", path = "../../../codetracer-trace-f
 # json` paths) is no longer pulled in here.  Convert recorded `.ct`
 # bundles to JSON via `ct print` from `codetracer-trace-format-nim`.
 codetracer_trace_writer_nim = { path = "../../../codetracer-trace-format/codetracer_trace_writer_nim" }
+# The private staging directory the container is written in before it is
+# moved to `<out-dir>/trace.ct` (`TraceBridge::handle_start`).
+tempfile = "3"
 
 [dev-dependencies]
 cbor4ii = { version = "1.0.0", features = ["serde1", "use_std"] }
-tempfile = "3"
 serde_json = "1"

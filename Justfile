@@ -6,8 +6,9 @@ build:
     cargo build --release
 
 # Run all tests: cargo (unit + integration) + CLI convention guards.
-# The CLI guards decode their recordings with `ct-print`, so it is rebuilt
-# first from the sibling checkout they read it from.
+# The cargo recording tests and the CLI guards decode their recordings with
+# `ct-print`, so it is rebuilt first from the sibling checkout they read it
+# from.
 test: build-ct-print
     cargo test
     just test-bash-4-0
@@ -20,7 +21,10 @@ test: build-ct-print
     just verify-ci-reaches-every-test-recipe
 
 # Build `ct-print` in the sibling codetracer-trace-format-nim checkout. The
-# CLI guards (`test-bash-cli`, `test-zsh-cli`) decode every recording with
+# cargo recording tests (`ct_print_meta` in
+# crates/ct-shell-trace-writer/tests/common/mod.rs, also run by the
+# `test-bash-4-*` recipes) and the CLI guards (`test-bash-cli`,
+# `test-zsh-cli`) decode recordings with
 # `../codetracer-trace-format-nim/ct-print` (or `$CT_PRINT`), so a binary
 # left there from another revision of the sibling would be used without a
 # word. The sibling's own `buildCtPrint` nimble task owns the compile flags.

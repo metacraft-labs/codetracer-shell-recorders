@@ -37,13 +37,16 @@ The recorder follows the CLI conventions shared by every CodeTracer recorder:
 
 ```
 <out-dir>/
-  <script>.ct                  # CTFS container (program, args, and interned
-                               #   source paths live inside meta.dat / the
-                               #   paths stream)
-  symbols.json
-  trace_db_metadata.json       # language=zsh, zsh_version=...
+  trace.ct                     # CTFS container (program, args, working
+                               #   directory and the interned source paths
+                               #   live inside meta.dat / the paths stream)
+  symbols.json                 # function names for symbol search
   files/                       # copies of every source file referenced by the trace
 ```
+
+As for the Bash recorder, the container is `trace.ct` whatever the script is
+called, and no metadata sidecar is written beside it: `ct` reads the
+recording's metadata from the container's `meta.dat`.
 
 The `files/` directory is populated by the trace writer, which copies each
 source file interned in the container's paths stream to
@@ -51,7 +54,7 @@ source file interned in the container's paths stream to
 self-contained. There is no `trace_paths.json` (retired with the v3 CTFS
 rollout) — the source paths live inside the `.ct` container.
 
-Use `ct print --json|--summary|--follow <out-dir>/<script>.ct` from
+Use `ct print --json|--summary|--follow <out-dir>/trace.ct` from
 `codetracer-trace-format-nim` to inspect the bundle.
 
 ## Environment variables

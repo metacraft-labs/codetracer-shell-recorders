@@ -15,21 +15,24 @@ use ct_shell_trace_writer::wire_protocol;
 fn print_usage() {
     eprintln!(
         "Usage: ct-shell-trace-writer --out-dir <path> [--program <name>] \
-         [--args <arg1> <arg2> ...]"
+         [--workdir <path>] [--args <arg1> <arg2> ...]"
     );
     eprintln!();
-    eprintln!("Reads wire protocol events from stdin and writes a CodeTracer CTFS trace.");
+    eprintln!("Reads wire protocol events from stdin and writes a CodeTracer CTFS trace:");
+    eprintln!("<out-dir>/trace.ct, the recorded sources under <out-dir>/files/, and");
+    eprintln!("<out-dir>/symbols.json.");
     eprintln!();
     eprintln!("Options:");
     eprintln!("  --out-dir <path>      Directory where trace files are written (required)");
     eprintln!("  --program <name>      Override program name (normally from START event)");
+    eprintln!("  --workdir <path>      Working directory to record (default: the writer's own)");
     eprintln!("  --args <arg> ...      Script arguments; must come last: every token after");
     eprintln!("                        it is the script's, even one spelled like an option");
     eprintln!("  --version, -V         Print version and exit");
     eprintln!("  --help, -h            Print this help and exit");
     eprintln!();
     eprintln!("Output: CTFS-only.  Use `ct print` from codetracer-trace-format-nim");
-    eprintln!("to convert the recorded `.ct` bundle to JSON / a follow stream.");
+    eprintln!("to convert the recorded trace.ct to JSON / a follow stream.");
 }
 
 /// The settings of a recording run, parsed from the command line.
@@ -37,6 +40,8 @@ fn print_usage() {
 struct CliArgs {
     output_dir: PathBuf,
     program: String,
+    /// The working directory `--workdir` names, if given.
+    workdir: Option<PathBuf>,
     args: Vec<String>,
 }
 
@@ -64,6 +69,7 @@ enum CliCommand {
 fn parse_cli_args(argv: &[String]) -> Result<CliCommand, String> {
     let mut output_dir: Option<PathBuf> = None;
     let mut program = String::from("unknown");
+    let mut workdir: Option<PathBuf> = None;
     let mut extra_args: Vec<String> = Vec::new();
 
     let mut tokens = argv.iter();
@@ -77,6 +83,10 @@ fn parse_cli_args(argv: &[String]) -> Result<CliCommand, String> {
             }
             "--program" => {
                 program = tokens.next().ok_or("--program requires a value")?.clone();
+            }
+            "--workdir" => {
+                let value = tokens.next().ok_or("--workdir requires a value")?;
+                workdir = Some(PathBuf::from(value));
             }
             "--args" => {
                 // Everything that remains belongs to the script.
@@ -105,26 +115,38 @@ fn parse_cli_args(argv: &[String]) -> Result<CliCommand, String> {
     Ok(CliCommand::Run(CliArgs {
         output_dir,
         program,
+        workdir,
         args: extra_args,
     }))
 }
 
+/// Exit with `run`'s status. `process::exit` runs no destructors, so it is
+/// called only here, once `run` has returned and dropped everything it
+/// held: the trace bridge removes its staging directory when it is dropped
+/// after a failed run.
 fn main() {
+    process::exit(run());
+}
+
+/// The writer's work: parse the command line, read the event stream, write
+/// the trace. Returns the process exit status: 0 when the trace was written
+/// (or help or the version was printed), 1 when it was not.
+fn run() -> i32 {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let cli = match parse_cli_args(&argv) {
         Ok(CliCommand::Run(c)) => c,
         Ok(CliCommand::Version) => {
             println!("ct-shell-trace-writer {}", env!("CARGO_PKG_VERSION"));
-            return;
+            return 0;
         }
         Ok(CliCommand::Help) => {
             print_usage();
-            return;
+            return 0;
         }
         Err(e) => {
             eprintln!("ct-shell-trace-writer: error: {e}");
             print_usage();
-            process::exit(1);
+            return 1;
         }
     };
 
@@ -135,10 +157,22 @@ fn main() {
             cli.output_dir.display(),
             e
         );
-        process::exit(1);
+        return 1;
     }
 
     let mut bridge = TraceBridge::new(&cli.output_dir, &cli.program, &cli.args);
+    // The recording's working directory: the one the caller names, or else
+    // the writer's own, which a caller that starts it in the recorded
+    // program's working directory leaves the same. One that cannot be read
+    // (a directory removed while the writer runs) is left out of `meta.dat`,
+    // with a warning, rather than failing the recording.
+    match cli.workdir.map_or_else(std::env::current_dir, Ok) {
+        Ok(workdir) => bridge.set_workdir(&workdir),
+        Err(e) => eprintln!(
+            "ct-shell-trace-writer: warning: cannot read the working directory, \
+             so the trace names none: {e}"
+        ),
+    }
 
     let stdin = io::stdin();
     let mut reader = stdin.lock();
@@ -181,7 +215,7 @@ fn main() {
 
         if let Err(e) = bridge.handle_event(event) {
             // A failed START means the trace container could not be created
-            // (for instance `<out-dir>/<script>.ct` is a directory). Nothing
+            // (for instance `<out-dir>/trace.ct` is a directory). Nothing
             // that follows can be recorded, so the run has failed: exit 1
             // rather than warn and go on to exit 0 without a trace
             // (`Recorder-CLI-Conventions.md` §6 "Exit Codes"; the
@@ -194,7 +228,7 @@ fn main() {
                     line_number + 1,
                     e
                 );
-                process::exit(1);
+                return 1;
             }
             eprintln!(
                 "ct-shell-trace-writer: warning: line {}: event handling error: {}",
@@ -217,12 +251,13 @@ fn main() {
     // `finish` fails both when the trace could not be finalized and when no
     // trace was written at all (no START event arrived). Either way the run
     // wrote no usable trace, and exit 0 would claim it had: only the writer
-    // knows, since a caller testing for `<script>.ct` cannot tell a fresh
+    // knows, since a caller testing for `trace.ct` cannot tell a fresh
     // container from one a previous run left in the same directory.
     if let Err(e) = bridge.finish() {
         eprintln!("ct-shell-trace-writer: error: {e}");
-        process::exit(1);
+        return 1;
     }
+    0
 }
 
 #[cfg(test)]
@@ -237,8 +272,37 @@ mod tests {
         CliCommand::Run(CliArgs {
             output_dir: PathBuf::from(output_dir),
             program: program.to_string(),
+            workdir: None,
             args: argv(args),
         })
+    }
+
+    #[test]
+    fn workdir_names_the_recorded_working_directory() {
+        assert_eq!(
+            parse_cli_args(&argv(&[
+                "--out-dir",
+                "o",
+                "--workdir",
+                "/home/user/project dir",
+                "--program",
+                "p",
+                "--args",
+                "--workdir",
+                "x"
+            ])),
+            Ok(CliCommand::Run(CliArgs {
+                output_dir: PathBuf::from("o"),
+                program: "p".to_string(),
+                workdir: Some(PathBuf::from("/home/user/project dir")),
+                args: argv(&["--workdir", "x"]),
+            })),
+            "--workdir before --args is the writer's; after it, the script's"
+        );
+        assert_eq!(
+            parse_cli_args(&argv(&["--out-dir", "o", "--workdir"])),
+            Err("--workdir requires a value".to_string())
+        );
     }
 
     #[test]
