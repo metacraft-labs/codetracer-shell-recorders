@@ -1440,6 +1440,39 @@ fn test_bash_script_gets_posix_mode_from_an_exported_posixly_correct() {
     assert_eq!(output.status.code(), Some(0));
 }
 
+/// With `allexport` exported in SHELLOPTS, a function the launcher defines
+/// before it turns `allexport` off for itself is exported, and would reach
+/// the recorder and the script. The script, recorded or run directly by the
+/// launcher with recording disabled, must export the functions it exports
+/// without the launcher, and none of the launcher's or the recorder's.
+#[test]
+fn test_bash_script_gets_no_launcher_function_with_allexport_exported() {
+    let shell = &common::BASH;
+    let shellopts = (
+        "SHELLOPTS",
+        "allexport:braceexpand:hashall:interactive-comments",
+    );
+    let (_out, output) =
+        common::record_like_native_with_env(shell, "exported_functions", &[shellopts]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        !stdout.contains("_ct_"),
+        "no function of the launcher's or the recorder's may be exported: {stdout}"
+    );
+    let native = common::native_output_with_env(shell, "exported_functions", &[shellopts]);
+    let (_out, disabled) = common::run_launcher_with_env(
+        shell,
+        &shell.fixture("exported_functions"),
+        &[shellopts, ("CODETRACER_BASH_RECORDER_DISABLED", "1")],
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&disabled.stdout),
+        String::from_utf8_lossy(&native.stdout),
+        "with recording disabled too; stderr={}",
+        String::from_utf8_lossy(&disabled.stderr)
+    );
+}
+
 /// With CODETRACER_BASH_RECORDER_DISABLED the launcher runs the script
 /// directly, and with SHELLOPTS exported the script must get the caller's
 /// options, not the launcher's own `errexit`, `nounset` and `pipefail`

@@ -112,6 +112,10 @@ if _ct_is_exported SHELLOPTS; then
     _ct_bash=(env "SHELLOPTS=$_ct_shellopts" bash)
     unset _ct_shellopts
 fi
+# Defined before the launcher turns `allexport` off below, the function is
+# exported when an exported SHELLOPTS turns that option on, and would
+# reach the recorder and the script; it is not needed after this.
+unset -f _ct_is_exported
 
 # The options an exported SHELLOPTS gave this launcher are the script's,
 # kept for it above; the launcher's own commands are written for Bash's
