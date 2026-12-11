@@ -461,6 +461,103 @@ pub fn check_string_values_are_recorded_exactly(shell: &Shell) {
     );
 }
 
+// ============================================================================
+// Unicode spaces
+// ============================================================================
+//
+// The wire protocol's whitespace is the space, the tab, the newline and the
+// carriage return. The recorders quote a value on the shell's `[[:space:]]`,
+// so a value holding a character that Unicode counts as whitespace and that
+// class does not (any non-ASCII one in the C locale; U+00A0, U+2007, U+202F
+// and U+0085 in glibc's UTF-8 locales) reaches the writer bare, and the
+// writer must read it whole (`is_wire_whitespace` in wire_protocol.rs).
+
+/// The variables of the `unicode_spaces` fixtures, with their values.
+pub const UNICODE_SPACE_VALUES: &[(&str, &str)] = &[
+    ("nbsp", "a\u{00A0}b"),
+    ("figure", "1\u{2007}234"),
+    ("narrow", "1\u{202F}234"),
+    ("nel", "a\u{0085}b"),
+    ("ideographic", "a\u{3000}b"),
+    ("edges", "\u{00A0}a\u{00A0}"),
+    ("only", "\u{00A0}"),
+];
+
+/// The locales the `unicode_spaces` fixtures are recorded in, each with the
+/// length the script prints for `a<U+00A0>b`: 4 bytes in the C locale, where
+/// the recorder matches `[[:space:]]` byte by byte, and 3 characters in a
+/// glibc UTF-8 locale (Linux only), where it matches character by character.
+fn unicode_space_locales() -> Vec<(&'static str, usize)> {
+    let mut locales = vec![("C", 4)];
+    if cfg!(target_os = "linux") {
+        locales.push(("C.UTF-8", 3));
+    }
+    locales
+}
+
+/// Record `shell`'s `unicode_spaces` fixture in each locale, and assert
+/// that the writer dropped no line and that the trace holds every value
+/// exactly, the argument of the call included.
+pub fn check_unicode_spaces_are_recorded(shell: &Shell) {
+    for (locale, length) in unicode_space_locales() {
+        let what = format!("{} unicode_spaces, LC_ALL={locale}", shell.interpreter);
+        let (out, output) = run_launcher_with_env(
+            shell,
+            &shell.fixture("unicode_spaces"),
+            &[("LC_ALL", locale)],
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "{what}: the launcher failed: {stderr}"
+        );
+        assert!(
+            !stderr.contains("parse error"),
+            "{what}: the writer dropped a line:\n{stderr}"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            format!("a\u{00A0}b {length}\n"),
+            "{what}: the script's own output, with the length that shows its locale"
+        );
+
+        let vars = last_step_vars(out.path());
+        for (name, value) in UNICODE_SPACE_VALUES {
+            assert_string(var(&vars, name), value, &format!("{what}: {name}"));
+        }
+        let arguments = call_argument_values(out.path());
+        assert!(
+            arguments
+                .iter()
+                .any(|v| matches!(v, ValueRecord::String { text, .. } if text == "a\u{00A0}b")),
+            "{what}: the call to `shout` must carry its argument, got {arguments:?}"
+        );
+    }
+}
+
+/// The argument values of every call in the trace in `out_dir`, decoded,
+/// in call-key order.
+pub fn call_argument_values(out_dir: &Path) -> Vec<ValueRecord> {
+    let reader = open_trace(out_dir);
+    (0..reader.call_count())
+        .flat_map(|key| {
+            let json: serde_json::Value =
+                serde_json::from_str(&reader.call_json(key).expect("call_json"))
+                    .expect("call JSON");
+            json["args"].as_array().cloned().unwrap_or_default()
+        })
+        .map(|arg| {
+            let bytes: Vec<u8> = arg["value"]
+                .as_array()
+                .expect("an argument's value is a byte array")
+                .iter()
+                .map(|b| b.as_u64().expect("byte") as u8)
+                .collect();
+            decode_cbor_value_record(&bytes)
+        })
+        .collect()
+}
+
 /// Every call in the trace, in call-key order, as (function name, decoded
 /// return value). A frame that finalisation closed because no `RETURN` or
 /// `EXIT` event reached it decodes to a non-`Int` value (`Void`).

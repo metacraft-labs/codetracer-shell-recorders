@@ -351,6 +351,14 @@ fn test_bash_string_values_are_recorded_exactly() {
     common::check_string_values_are_recorded_exactly(&common::BASH);
 }
 
+/// Values holding a Unicode space that the recorder writes bare are
+/// recorded whole, in the C locale and in a UTF-8 one (see the
+/// `unicode_spaces` fixture).
+#[test]
+fn test_bash_values_holding_unicode_spaces_are_recorded() {
+    common::check_unicode_spaces_are_recorded(&common::BASH);
+}
+
 #[test]
 fn test_bash_array_variable_capture() {
     let (output_dir, _stdout, _stderr) = record_fixture("variables.sh");
@@ -1554,6 +1562,14 @@ fn test_bash_records_script_path_containing_a_tab() {
 #[test]
 fn test_bash_records_script_path_containing_a_quote_and_a_backslash() {
     common::check_records_script_in_dir(&common::BASH, "we\"ird\\dir");
+}
+
+/// A no-break space is not whitespace to the wire protocol, and the
+/// recorder writes the path bare: the writer must read it whole, or the
+/// `START` line is dropped and no trace is written.
+#[test]
+fn test_bash_records_script_path_containing_a_no_break_space() {
+    common::check_records_script_in_dir(&common::BASH, "no\u{00A0}break\u{202F}dir");
 }
 
 #[test]
