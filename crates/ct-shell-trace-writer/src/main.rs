@@ -57,8 +57,8 @@ enum CliCommand {
 /// is an argument of the recorded script, recorded as `$1`, `$2`, ... and
 /// never interpreted, even when it spells one of the writer's own options.
 /// The launchers rely on this, since they pass the script's arguments
-/// verbatim after `--args` (spec `CLI/recorders/shell.md`, "Options": after
-/// the script, everything is the script's arguments). `--help` / `-h` and
+/// verbatim after `--args`: after the script path, everything on the
+/// launcher's command line belongs to the script. `--help` / `-h` and
 /// `--version` / `-V` are therefore honoured only among the options before
 /// `--args`, and the first one seen wins; neither needs `--out-dir`.
 fn parse_cli_args(argv: &[String]) -> Result<CliCommand, String> {
@@ -182,11 +182,11 @@ fn main() {
             // A failed START means the trace container could not be created
             // (for instance `<out-dir>/<script>.ct` is a directory). Nothing
             // that follows can be recorded, so the run has failed: exit 1
-            // rather than warn and go on to exit 0 without a trace
-            // (`Recorder-CLI-Conventions.md` §6 "Exit Codes"; the
-            // silent-incompleteness pattern of `CLI/ct/record.md`). Feeding
-            // the remaining events to a writer that never started would only
-            // produce discard warnings.
+            // rather than warn and go on to exit 0 without a trace: exit 0
+            // must mean the trace was written, and a recorder that writes
+            // nothing yet reports success would leave the caller with a
+            // silently missing recording. Feeding the remaining events to a
+            // writer that never started would only produce discard warnings.
             if is_start {
                 eprintln!(
                     "ct-shell-trace-writer: error: line {}: {}",

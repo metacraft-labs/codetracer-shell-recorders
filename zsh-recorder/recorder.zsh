@@ -38,27 +38,26 @@ _ct_target_script="${_ct_target_script:a}"
 # is one scripts take for themselves (`exec 3>&1` keeps a handle on the
 # original standard output; `exec 3>&-` closes it), and every event written
 # to `>&3` would then go wherever the script pointed it -- onto the user's
-# terminal, or nowhere -- and the trace would end at that line. Spec
-# `Recording-Backends/Shell-Recorder.md`, "Interactive Preservation": the
-# trace channel is invisible to the script and the user.
+# terminal, or nowhere -- and the trace would end at that line. The trace
+# channel must stay invisible to the script and the user.
 #
 # `{var}>&3` has zsh open the lowest free descriptor of 10 or above and
 # store its number in the variable; FD 3 is then closed, leaving the script
 # the descriptors a script normally uses (0-9). A script can still redirect
 # or close a descriptor of 10 or above by number; that is the residual risk
-# the spec names. The variable carries the `_ct_` prefix, so the variable
+# the recorder accepts. The variable carries the `_ct_` prefix, so the variable
 # capture skips it like the recorder's other state.
 # See: https://zsh.sourceforge.io/Doc/Release/Redirection.html (Opening file descriptors in variables)
 #
 # The move is checked: a non-interactive zsh does not exit when a
 # redirection on `exec` fails, it returns non-zero and carries on, so the
 # script would run with no event channel and the writer would get an empty
-# stream. Spec `CLI/recorders/shell.md`, "Rules": the recording fails rather
-# than letting the script run unrecorded. It fails when FD 3 is not open (the
-# recorder was not started by launcher.zsh), and when no descriptor of 10 or
-# above is free under the open-files limit; codetracer-zsh-recorder refuses
-# such a limit before zsh starts, so the second is left to a recorder started
-# otherwise. zsh's own diagnostic, printed just before ours, says which
+# stream. The recording must fail instead of letting the script run
+# unrecorded. It fails when FD 3 is not open (the recorder was not started
+# by launcher.zsh), and when no descriptor of 10 or above is free under the
+# open-files limit; codetracer-zsh-recorder refuses such a limit before zsh
+# starts, so the second is left to a recorder started otherwise. zsh's own
+# diagnostic, printed just before ours, says which
 # ("3: bad file descriptor", "3: too many open files").
 #
 # No separate probe of FD 3 comes first, because one (`{ : >&3 } 2>/dev/null`)
@@ -111,10 +110,7 @@ _ct_inline_quote() {
 # and the trace writer copies sources after the script has ended, from its
 # own directory. So the DEBUG trap calls this for a file the first time it
 # sees it, while `$PWD` is still the directory the path is relative to,
-# and every event carries the result (spec
-# `Recording-Backends/Shell-Recorder.md`, "Wire Protocol (FD 3)";
-# codetracer-pm issue
-# `2026-11-15-shell-recorders-record-a-relatively-sourced-file-by-its-relative-path-and-may-not-copy-it`).
+# and every event carries the result.
 #
 # The same form as the main script's above: joined to the logical `$PWD`,
 # then normalised lexically by `:a`, which drops empty and `.` components
@@ -605,7 +601,7 @@ _ct_close_subshell_frames() {
 # Before the EXIT event of the recorder's own shell: the held RETURNs of
 # frames that returned before the `exit` are written; the frames `exit`
 # unwound are left to the EXIT event, which closes every open frame with
-# the exit status (spec "Script Exit").
+# the exit status.
 _ct_flush_held_returns_before_exit() {
     local _ct_entry
     (( ${#_ct_deferred_fn_returns} == 0 )) || _ct_run_deferred_fn_returns
@@ -1525,13 +1521,12 @@ _ct_decl_prefix_re='^(typeset|export) (([-][[:alpha:]]+[[:digit:]]* )*)([_[:alph
 # environment's), and the recorder's own add as many again. Printing all of
 # them with `typeset -p` in a command substitution at every step, and
 # parsing every line, made a step cost 15 ms or more, thousands of times a
-# step of a loop of arithmetic (spec `Recording-Backends/Shell-Recorder.md`,
-# "Performance Overhead"). So a step lists the names of the parameters from
-# the `parameters` hash of the zsh/parameter module, without their values,
-# and compares them, as one string, with the list the step before saw. Only
-# when they differ does it work out again which of them are the script's
-# (`_ct_update_script_names`). Each of those is then read where it is,
-# without forking, by the type the same hash gives
+# step of a loop of arithmetic. So a step lists the names of the parameters
+# from the `parameters` hash of the zsh/parameter module, without their
+# values, and compares them, as one string, with the list the step before
+# saw. Only when they differ does it work out again which of them are the
+# script's (`_ct_update_script_names`). Each of those is then read where it
+# is, without forking, by the type the same hash gives
 # (`_ct_capture_variables`):
 #
 # - a scalar, an integer in base 10 and a float: its value, which is what
@@ -1551,8 +1546,9 @@ _ct_decl_prefix_re='^(typeset|export) (([-][[:alpha:]]+[[:digit:]]* )*)([_[:alph
 : ${+parameters}
 _ct_var_listing=parameters
 (( ${+parameters} )) || _ct_var_listing=full
-# The `(q+)` flag (zsh 5.3 and later; the spec's floor is older): probed in
-# a subshell, where an unknown flag is only an error of that subshell.
+# The `(q+)` flag (zsh 5.3 and later; the recorder supports older zsh):
+# probed in a subshell, where an unknown flag is only an error of that
+# subshell.
 # Without it an array is read from its `typeset -p` text.
 _ct_quote_like_typeset=0
 if ( _ct_probe=(a 'b c'); [[ "${(j: :)${(@q+)_ct_probe}}" == "a 'b c'" ]] ) 2>/dev/null; then
@@ -1862,7 +1858,7 @@ _ct_capture_declarations() {
 # sets in every function it records, and zsh has one trap per condition (and
 # per function, for EXIT): a `trap` command of the script would replace the
 # recorder's, and the recording would go on silently without the events it
-# produces (spec "Limitations", "Signal Handler Conflicts").
+# produces.
 #
 # So `trap` is an alias, defined just before the script is sourced, for
 # `source trap-shim.zsh --ct-trap`. Sourcing, unlike calling a function,
@@ -2101,7 +2097,7 @@ _ct_in_tracked_function() {
        _ct_frame_depths[-1] == $1 )) && [[ "${_ct_frame_kinds[-1]}" == f ]]
 }
 
-# The condition name the recorder keeps for itself that spec $1 names
+# The condition name the recorder keeps for itself that signal spec $1 names
 # (DEBUG, ZERR, ERR or EXIT, with or without SIG, or 0 for EXIT), in _ct_reply;
 # returns 1 for any other. Whether EXIT is the recorder's depends on where
 # the trap is set (`_ct_in_tracked_function`).

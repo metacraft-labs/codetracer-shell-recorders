@@ -94,8 +94,7 @@
           isDarwin = pkgs.stdenv.isDarwin;
           # Old GNU Bash releases for tests/test_bash_recorder_cli.sh and
           # tests/test_bash_suite_under_old_bash.sh. The
-          # Shell Recorder specification (`Recording-Backends/Shell-Recorder.md`,
-          # "Supported Shells") sets the Bash floor at 4.0, and this shell's own
+          # oldest Bash the recorder supports is 4.0, and this shell's own
           # Bash 5 cannot fail for a pre-4.4 reason (such as `set -u` treating an
           # empty array as unbound), so the test needs the floor release itself,
           # plus a 3.2 to check that an unsupported Bash is refused by name, and

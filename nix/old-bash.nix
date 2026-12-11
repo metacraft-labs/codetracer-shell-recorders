@@ -1,5 +1,5 @@
 # Plain GNU Bash of an old release, built only so the tests can run the
-# recorders under the oldest Bash the specification supports (and under one
+# recorders under the oldest Bash the recorder supports (and under one
 # it does not). These shells are test fixtures: they carry none of the
 # distribution patches, including the 2014 "Shellshock" fixes, and must never
 # be put on the dev shell's PATH or used to run anything else.

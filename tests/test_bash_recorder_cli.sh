@@ -20,7 +20,7 @@
 #     so a recorder regression that silently drops or corrupts a value
 #     is caught loudly rather than passing a substring-presence check.
 #   * A script with no arguments records (and runs under `_DISABLED=1`) on
-#     the installed Bash and on Bash 4.0, the specification's floor, named
+#     the installed Bash and on Bash 4.0, the oldest supported Bash, named
 #     by CT_TEST_BASH_4_0; a Bash 3.2 (CT_TEST_BASH_3_2) is refused by name.
 #     Both variables are exported by the Linux dev shell (flake.nix).
 #   * The recorded script sees its own absolute path as `$0`, so a
@@ -73,8 +73,8 @@ trap 'rm -rf "${WORK_DIR}"' EXIT
 # to the launcher through CODETRACER_BASH_RECORDER_TRACE_WRITER instead of
 # leaving it to the launcher's lookup, which prefers a writer on PATH and a
 # release build to this debug one, so it would otherwise run whatever an
-# earlier `just build` left in target/release (codetracer-pm issue
-# 2026-11-15-shell-recorder-tests-run-a-leftover-release-writer-instead-of-the-one-they-just-built).
+# earlier `just build` left in target/release, and these checks would test a
+# writer other than the one just built.
 # Cargo's build report names the executable it built, wherever
 # CARGO_TARGET_DIR puts it. The variable is exported, so every launcher run
 # below, including those under another Bash or a changed PATH, inherits it.
@@ -506,11 +506,11 @@ pass "T7 exact return: call_exit → Int(0)"
 # ---------------------------------------------------------------------------
 # T8. A script recorded with no arguments, under the oldest supported Bash.
 #
-# The Shell Recorder specification (`Recording-Backends/Shell-Recorder.md`,
-# "Supported Shells") supports Bash 4.0 and newer. The launcher runs under
-# `set -u`, and before Bash 4.4 expanding an array with no elements under
-# `nounset` is an "unbound variable" error (Bash CHANGES, bash-4.4-rc2, "New
-# Features in Bash"); on 4.0 `"$@"` with no positional parameters is one too.
+# The Shell Recorder supports Bash 4.0 and newer, and nothing older. The
+# launcher runs under `set -u`, and before Bash 4.4 expanding an array with
+# no elements under `nounset` is an "unbound variable" error (Bash CHANGES,
+# bash-4.4-rc2, "New Features in Bash"); on 4.0 `"$@"` with no positional
+# parameters is one too.
 # The dev shell's own Bash 5 cannot fail for that reason, so the floor
 # release is named by CT_TEST_BASH_4_0, which the Linux dev shell exports
 # (see `oldBashEnv` in flake.nix). CT_TEST_BASH_3_2 names a Bash below the
@@ -707,12 +707,12 @@ fi
 # T10. A script argument that is one of the recorder's or the writer's own
 # flags (`-h`, `--help`, `-V`, `--version`) belongs to the script.
 #
-# Spec `CLI/recorders/shell.md`, "Options": after the script, everything is
-# the script's arguments. The launcher hands them to `ct-shell-trace-writer`
+# Everything after the script on the recorder's command line is the
+# script's arguments. The launcher hands them to `ct-shell-trace-writer`
 # after `--args`, so the writer must not answer them with its own usage or
 # version: the recording must exit 0 with exactly one trace, print only the
 # script's output, and record the flag as the `<script>` call's `$1`
-# (`Recorder-CLI-Conventions.md` §6: exit 0 means "trace written").
+# (a recorder exits 0 only when it has written the trace).
 # Each flag is given both plainly after the script and after `--`.
 # ---------------------------------------------------------------------------
 
@@ -752,11 +752,11 @@ done
 # T11. A recording whose trace writer finishes without writing `<script>.ct`
 # fails: a message on stderr naming the missing trace, and exit 1.
 #
-# Spec `CLI/ct/record.md`, "Corner Cases": a recorder that produced no trace
-# but exited 0 is the silent-incompleteness pattern. `Recorder-CLI-
-# Conventions.md` §6 gives a recorder error exit 1 "regardless of the target
-# program's exit code", so a script that itself failed still makes the
-# launcher exit 1; the message carries the script's status instead.
+# A recorder that produced no trace but exited 0 would report an incomplete
+# recording as a complete one. An error of the recorder itself exits 1
+# whatever the recorded program's own exit code, so a script that itself
+# failed still makes the launcher exit 1; the message carries the script's
+# status instead.
 #
 # Real ways for the writer to end with no trace, none of them a stub; the
 # writer exits 1 for each, and the launcher must still say why:
@@ -840,8 +840,8 @@ if open_files_limit_binds_fd_numbers; then
   # Positive control: the writer really received no START event.
   grep -qF "EOF reached without EXIT event" <<< "${RUN_STDERR}" \
     || fail "T11 control: under 'ulimit -n 12' the writer should see an empty stream; stderr: ${RUN_STDERR}"
-  # The recorder cannot move the event channel here (issue
-  # `2026-11-16-bash-recorder-ignores-a-failed-move-of-its-event-channel`).
+  # The recorder cannot move the event channel here, and must not ignore
+  # that failure and run the script with no event channel at all.
   # Bash does not exit when a redirection on `exec` fails, so the recorder
   # must check the move itself: the script must not run unrecorded, and
   # stderr must name the descriptor that could not be opened rather than
@@ -873,8 +873,8 @@ fi
 # run's trace. The writer fails here because it cannot create the container
 # (the old `args.ct` and its directory are read-only), and the launcher must
 # take the writer's exit status as the verdict rather than find the old file
-# and report success (issue
-# `2026-11-16-shell-trace-writer-exits-0-when-it-cannot-create-the-trace-container`).
+# and report success; the writer, for its part, must not exit 0 when it
+# could not create the trace container.
 # The old file must be left as it was. Permissions do not bind root, so the
 # case is skipped by name when the file stays writable.
 OUT_DIR_T11S="${WORK_DIR}/t11-stale-trace"
@@ -931,9 +931,9 @@ fi
 # T12. The recorded script sees its own path as `$0`, on the installed Bash
 # and on Bash 4.0.
 #
-# The recorder sources the script, where `$0` would be `recorder.sh`; spec
-# `Recording-Backends/Shell-Recorder.md`, "Interactive Preservation", makes
-# `$0` the script's absolute path, equal to `${BASH_SOURCE[0]}` at its top
+# The recorder sources the script, where `$0` would be `recorder.sh`; since
+# the script must behave as when run directly, the recorder makes `$0`
+# the script's absolute path, equal to `${BASH_SOURCE[0]}` at its top
 # level. Bash 5.0 and later get it from `BASH_ARGV0`; Bash 4 has no such
 # variable, and the recorder re-enters itself under `bash -c` instead, which
 # only the Bash 4.0 leg exercises (CT_TEST_BASH_4_0, checked by T8 above).
@@ -998,10 +998,10 @@ fi
 # T13. The EXIT event carries the status the process exits with when the
 # script's EXIT action changes it, on the installed Bash and on Bash 4.0.
 #
-# codetracer-pm issue
-# `2026-11-16-bash-recorder-exit-event-keeps-the-old-code-when-the-scripts-exit-trap-calls-exit.md`;
-# spec `Recording-Backends/Shell-Recorder.md`, "Script Exit". What an
-# `exit` in a trap action exits with differs between Bash releases (Bash
+# The EXIT event must record the code the process really exits with, not
+# the code that was in effect before the script's EXIT trap called `exit`.
+# What an `exit` in a trap action exits with differs between Bash releases
+# (Bash
 # before 5.1 forgets it runs the EXIT trap once another trap has run in it;
 # Bash 4.0 exits on `exit foo` where later releases go on), so each fixture is
 # compared with its own run without the recorder under the same Bash:

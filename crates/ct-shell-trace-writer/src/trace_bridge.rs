@@ -363,8 +363,8 @@ impl TraceBridge {
     ///
     /// Returns an error when no trace was written: the writer was never
     /// started because the event stream carried no `START` event. A run that
-    /// ends that way has not "completed, trace written"
-    /// (`Recorder-CLI-Conventions.md` §6 "Exit Codes"), so it must not report
+    /// ends that way has not completed with a written trace, which is what a
+    /// recorder's exit 0 means, so it must not report
     /// success; only the writer can tell, since a caller that tests for
     /// `<script>.ct` cannot tell a fresh container from one a previous run
     /// left behind. (A `START` that fails to create the container is reported

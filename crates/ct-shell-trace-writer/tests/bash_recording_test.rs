@@ -336,13 +336,11 @@ fn test_bash_scalar_variable_capture() {
     );
 }
 
-// Issue `2026-11-15-shell-recorders-record-string-values-in-declare-p-quoting-instead-of-the-value`:
-// the recorder took a value from its `declare -p` text and stripped one
+// The recorder took a value from its `declare -p` text and stripped one
 // pair of outer quotes, so the trace held Bash's escapes (`say \"hi\"`,
-// `cost \$5`, `C:\\dir`, `$'line1\nline2'`). Spec
-// `Recording-Backends/Shell-Recorder.md`, "Variable Capture": the value of
-// a scalar is read from the variable, and the recorded string is the
-// variable's value, byte for byte. Under Bash 4.0 (`just test-bash-4-0`)
+// `cost \$5`, `C:\\dir`, `$'line1\nline2'`). The value of a scalar must be
+// read from the variable, so that the recorded string is the variable's
+// value, byte for byte. Under Bash 4.0 (`just test-bash-4-0`)
 // `declare -p` prints a value with a newline across lines; the
 // continuation lines must neither cut the value nor be read as
 // declarations of their own.
@@ -809,9 +807,8 @@ fn e2e_bash_metadata() {
 // Function return recording
 // ============================================================================
 //
-// Codetracer-pm issue
-// `2026-11-15-shell-recorders-never-close-a-function-called-in-command-substitution`.
-// The claims are shared with the other shell; see "Function return
+// Every recorded call gets its return, a call made in a command
+// substitution included. The claims are shared with the other shell; see "Function return
 // recording" in `common/mod.rs`.
 
 #[test]
@@ -874,9 +871,8 @@ fn test_bash_and_list_calls_are_closed() {
 // Traps set by the recorded script
 // ============================================================================
 //
-// Codetracer-pm issue
-// `2026-11-15-shell-recorders-lose-events-when-the-script-sets-its-own-err-or-debug-trap`.
-// The claims shared with the other shell are in "Traps set by the recorded
+// The recorder must not lose events when the script sets its own ERR or
+// DEBUG trap. The claims shared with the other shell are in "Traps set by the recorded
 // script" in `common/mod.rs`.
 
 #[test]
@@ -1403,7 +1399,7 @@ fn test_bash_script_exit_trap_is_chained() {
     common::check_script_exit_trap(&common::BASH);
 }
 
-/// The issue's reproduction: the script runs off its end with status 0 and
+/// The original failure: the script runs off its end with status 0 and
 /// its EXIT action calls `exit 7`, so the process exits 7 and the `EXIT`
 /// event must say 7.
 #[test]
@@ -1510,9 +1506,8 @@ fn test_bash_script_closing_fd3_keeps_the_trace_channel() {
 // Paths and function names that need quoting on the wire
 // ============================================================================
 //
-// Codetracer-pm issue
-// `2026-11-15-shell-recorders-cannot-record-a-script-whose-path-contains-a-space`.
-// The claims are shared with the other shell; see "Paths and function names
+// A script or sourced file whose path contains a space, and a function
+// whose name needs quoting on the wire, must still be recorded. The claims are shared with the other shell; see "Paths and function names
 // that need quoting on the wire" in `common/mod.rs`.
 
 /// The scripts these path tests write are named to the launcher without
@@ -1578,8 +1573,7 @@ fn test_bash_records_sourced_file_whose_path_contains_a_space() {
 }
 
 /// A file sourced by `./name` after a `cd` is recorded by its absolute path
-/// and copied (codetracer-pm issue
-/// `2026-11-15-shell-recorders-record-a-relatively-sourced-file-by-its-relative-path-and-may-not-copy-it`).
+/// and copied.
 #[test]
 fn test_bash_records_file_sourced_by_a_relative_path_after_cd() {
     common::check_records_relatively_sourced_file(&common::BASH, common::RelativeSource::DotSlash);
@@ -1868,9 +1862,9 @@ fn test_bash_recorded_script_dollar_zero_is_script_path() {
 /// recorder (`run_recorder`), the launcher, the launcher's own
 /// `bash recorder.sh`, and the baseline the recordings are compared with
 /// (`native_stdout`). `tests/test_bash_suite_under_old_bash.sh` runs the
-/// suite with Bash 4.0 (the specification's floor), 4.2 or 4.3 put first
-/// on `PATH` that way, and sets `CT_TEST_EXPECT_BASH_VERSION` to that
-/// release (`4.0.`, `4.2.`, `4.3.`). This test
+/// suite with Bash 4.0 (the oldest Bash the recorder supports), 4.2 or
+/// 4.3 put first on `PATH` that way, and sets `CT_TEST_EXPECT_BASH_VERSION`
+/// to that release (`4.0.`, `4.2.`, `4.3.`). This test
 /// then checks that the recorder really ran on that Bash, as its `START`
 /// event and the launcher's metadata report it, so that a `PATH` that
 /// failed to select it cannot pass the suite on the installed Bash. With
@@ -2099,8 +2093,8 @@ fn test_bash_foreground_calls_keep_their_frames_control() {
 
 // No wire event names the shell that wrote it, so the writer attaches one
 // background job's steps, locals and return to the frame another job opened
-// last (Shell-Recorder.md "Known Edge Cases": background jobs' output
-// "interleaves with the main script's trace").
+// last; this is a known limitation, as background jobs' output interleaves
+// with the main script's trace.
 #[test]
 #[should_panic(
     expected = "DEFECT STILL PRESENT: the events of two concurrent background jobs land in one another's frames"
@@ -2115,9 +2109,8 @@ fn test_bash_exit_is_last_when_the_job_is_waited_for_control() {
 }
 
 // Every command inherits the trace descriptor, so a recorded background job
-// that outlives the script writes its events after the script's EXIT
-// (Shell-Recorder.md "Script Exit": EXIT is "the last event of the stream,
-// however the script ends").
+// that outlives the script writes its events after the script's EXIT,
+// which must be the last event of the stream however the script ends.
 #[test]
 #[should_panic(
     expected = "DEFECT STILL PRESENT: a background job that outlives the script writes events after EXIT"

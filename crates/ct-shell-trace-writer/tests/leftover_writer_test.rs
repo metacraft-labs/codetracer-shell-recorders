@@ -1,20 +1,19 @@
 // The recording tests run the `ct-shell-trace-writer` cargo built for them,
 // never another build the launchers' lookup would prefer.
 //
-// codetracer-pm issue
-// `2026-11-15-shell-recorder-tests-run-a-leftover-release-writer-instead-of-the-one-they-just-built`:
-// the launchers look for the writer on `PATH`, then under
-// `$CARGO_TARGET_DIR`, then in `target/release` before `target/debug`. The
-// tests only build the debug profile, so a release binary left by an
-// earlier `just build` was what they recorded with, however old, and
-// nothing in their output said so. They now name the writer to the
-// launcher (`common::launcher_command`) and print which one it is.
+// The defect this guards against: the launchers look for the writer on
+// `PATH`, then under `$CARGO_TARGET_DIR`, then in `target/release` before
+// `target/debug`. The tests only build the debug profile, so a release
+// binary left by an earlier `just build` was what they recorded with,
+// however old, and nothing in their output said so. They now name the
+// writer to the launcher (`common::launcher_command`) and print which one
+// it is.
 //
-// The test recreates the issue's conditions and then runs one recording
+// The test recreates those conditions and then runs one recording
 // test as a child process of this test binary, the way `cargo test` runs it:
 // no `CARGO_TARGET_DIR`, no writer on `PATH`, and an executable stand-in at
 // the launcher's own `../target/release/ct-shell-trace-writer`. Its
-// assertions, one per claim of the issue:
+// assertions, one per claim about that defect:
 //
 // 1. the stand-in did not run (it would have written a marker file);
 // 2. the recording test passed, with the writer built for this run;
@@ -35,8 +34,8 @@
 // replacing it, even briefly, would break a concurrent build, and a test
 // killed before restoring it would leave the stand-in behind as a fresh
 // binary cargo does not rebuild. The launchers resolve `target/` relative to
-// their own directory, so the copy sees exactly the layout the issue
-// describes. Because the tree is private to the test, it cannot disturb the
+// their own directory, so the copy sees exactly the layout described
+// above. Because the tree is private to the test, it cannot disturb the
 // recording tests that run in parallel with it.
 
 use std::ffi::OsString;
@@ -209,8 +208,8 @@ fn set_executable(path: &Path) {
 #[cfg(not(unix))]
 fn set_executable(_path: &Path) {}
 
-/// The environment of the issue, as changes to the inherited one: no
-/// `CARGO_TARGET_DIR`, no writer named to either launcher, and no
+/// The environment the defect showed up in, as changes to the inherited
+/// one: no `CARGO_TARGET_DIR`, no writer named to either launcher, and no
 /// directory on `PATH` that holds a writer. `None` removes a variable.
 fn issue_environment() -> Vec<(&'static str, Option<OsString>)> {
     let inherited = std::env::var_os("PATH").unwrap_or_default();

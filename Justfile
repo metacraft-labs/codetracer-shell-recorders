@@ -42,7 +42,7 @@ verify-cli-convention:
 verify-cross-repo-gate:
     bash tests/verify-cross-repo-gate-rejects-skips.sh
 
-# The Bash recorder's cargo suite again, under Bash 4.0 (the spec's floor),
+# The Bash recorder's cargo suite again, under Bash 4.0 (the oldest supported),
 # named by CT_TEST_BASH_4_0 from the Linux dev shell. Fails on Linux when
 # that variable is unset, rather than skipping; see the script's header.
 test-bash-4-0 *ARGS:
@@ -74,8 +74,8 @@ test-zsh-cli:
     bash tests/test_zsh_recorder_cli.sh
 
 # Benchmark what a recorded step costs in each recorder, over a direct run
-# of the same loop, and fail when it is more than the bound the spec's
-# "Performance Overhead" gives (CT_BENCH_MAX_MS_PER_STEP, default 4 ms).
+# of the same loop, and fail when it is more than the per-step overhead
+# bound (CT_BENCH_MAX_MS_PER_STEP, default 4 ms).
 # See the script's header. Not part of `test`: CI runs it as a step of its
 # own, so a slow runner is reported as what it is.
 bench: build

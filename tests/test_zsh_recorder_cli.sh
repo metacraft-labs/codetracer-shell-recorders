@@ -77,8 +77,8 @@ export ZDOTDIR
 # to the launcher through CODETRACER_ZSH_RECORDER_TRACE_WRITER instead of
 # leaving it to the launcher's lookup, which prefers a writer on PATH and a
 # release build to this debug one, so it would otherwise run whatever an
-# earlier `just build` left in target/release (codetracer-pm issue
-# 2026-11-15-shell-recorder-tests-run-a-leftover-release-writer-instead-of-the-one-they-just-built).
+# earlier `just build` left in target/release, and these checks would test a
+# writer other than the one just built.
 # Cargo's build report names the executable it built, wherever
 # CARGO_TARGET_DIR puts it. The variable is exported, so every launcher run
 # below, including those under another Bash or a changed PATH, inherits it.
@@ -490,7 +490,7 @@ run_launcher() {
 # ---------------------------------------------------------------------------
 # T10. A script argument that is one of the recorder's or the writer's own
 # flags (`-h`, `--help`, `-V`, `--version`) belongs to the script. See T10 in
-# tests/test_bash_recorder_cli.sh for the specification it checks.
+# tests/test_bash_recorder_cli.sh for the behaviour it checks.
 # ---------------------------------------------------------------------------
 
 ARGS_FIXTURE="${WORK_DIR}/args.zsh"
@@ -529,7 +529,7 @@ done
 # T11. A recording whose trace writer finishes without writing `<script>.ct`
 # fails: a message on stderr naming the missing trace, and exit 1, also when
 # the script itself failed. See T11 in tests/test_bash_recorder_cli.sh for
-# the specification. The trigger is the real writer meeting a directory
+# why. The trigger is the real writer meeting a directory
 # named `<script>.ct` in the output directory: it cannot create the
 # container and exits 1, and a stale `args.ct` in a read-only output
 # directory must not pass for this run's trace. (The bash test's second
@@ -577,8 +577,8 @@ expect_no_trace_failure "T11 args3.ct is a directory, script exits 3" \
 # run's trace. The writer fails here because it cannot create the container
 # (the old `args.ct` and its directory are read-only), and the launcher must
 # take the writer's exit status as the verdict rather than find the old file
-# and report success (issue
-# `2026-11-16-shell-trace-writer-exits-0-when-it-cannot-create-the-trace-container`).
+# and report success; the writer, for its part, must not exit 0 when it
+# could not create the trace container.
 # The old file must be left as it was. Permissions do not bind root, so the
 # case is skipped by name when the file stays writable.
 OUT_DIR_T11S="${WORK_DIR}/t11-stale-trace"
@@ -604,9 +604,9 @@ chmod 644 "${OUT_DIR_T11S}/args.ct"
 
 # ---------------------------------------------------------------------------
 # T12. The EXIT event carries the status the process exits with, also when
-# the script's EXIT action changes it with `exit` (codetracer-pm issue
-# `2026-11-24-zsh-recorder-exit-event-keeps-the-old-code-when-the-scripts-exit-trap-calls-exit.md`;
-# spec `Recording-Backends/Shell-Recorder.md`, "Script Exit"). Each
+# the script's EXIT action changes it with `exit`: the event must record
+# the code the process really exits with, not the code that was in effect
+# before the EXIT action ran. Each
 # `trap_exit_*` fixture is compared with its own run without the recorder,
 # as `zsh <file>` (the recorder's shell runs a script file too; `zsh -c`
 # differs in the line and `$0` a script that runs off its end has): the
@@ -646,9 +646,9 @@ done
 # T13. Under an open-files limit too low to record under, the recording fails
 # before the script runs, with exit 1 and a message naming the limit; at the
 # lowest limit the recorder accepts, every Zsh fixture records exactly as it
-# does without a limit. Spec `CLI/recorders/shell.md`, "Rules" ("The
-# open-files limit"); codetracer-pm issue
-# `2026-11-24-zsh-recorder-under-a-low-open-files-limit-fails-silently-or-breaks-the-scripts-output`.
+# does without a limit. A recording must never fail silently under a low
+# open-files limit, nor break the script's own output; it either records
+# the script faithfully or refuses to start, naming the limit.
 #
 # Before the fix, `echo "args: $*"` run as `ulimit -n N && exec
 # codetracer-zsh-recorder ...` exited 1 with messages about the launcher's
@@ -680,8 +680,8 @@ run_bin_limited 11 "${WORK_DIR}/t13-probe" "${ARGS_FIXTURE}" one
 T13_MIN="$(sed -n 's/.*needs at least \([0-9][0-9]*\) .*/\1/p' <<< "${RUN_STDERR}")"
 [[ "${T13_MIN}" =~ ^[0-9]+$ ]] \
   || fail "T13: under 'ulimit -n 11' the recorder must refuse and name the limit it needs; rc ${RUN_RC}; stdout: ${RUN_STDOUT}; stderr: ${RUN_STDERR}"
-# The minimum must lie above every limit the issue observed failing at (11
-# to 14; and 15, where only the simplest script records).
+# The minimum must lie above every limit the recorder was seen failing at
+# (11 to 14; and 15, where only the simplest script records).
 (( T13_MIN > 15 )) \
   || fail "T13: the minimum open-files limit ${T13_MIN} is one the issue observed failing at"
 
@@ -711,8 +711,8 @@ RUN_RC=0
   || fail "T13 disabled under 'ulimit -n 11': the script must run; rc ${RUN_RC}; stdout: $(cat "${WORK_DIR}/run.out"); stderr: $(cat "${WORK_DIR}/run.err")"
 pass "T13 disabled under 'ulimit -n 11': the script runs unrecorded"
 
-# `--help` and `--version` record nothing and must always work (spec
-# `Recorder-CLI-Conventions.md` §2), so a limit below the recording minimum
+# `--help` and `--version` record nothing and must always work, as for
+# every recorder, so a limit below the recording minimum
 # does not refuse them: from the limit the launcher needs to print them up,
 # they print exactly what they print without a limit, and below it they are
 # refused with a message naming that limit, never answered without the
