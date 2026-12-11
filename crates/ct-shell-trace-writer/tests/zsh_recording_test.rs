@@ -74,8 +74,8 @@ fn record_fixture(fixture: &str) -> (TempDir, String, String) {
     (output_dir, stdout, stderr)
 }
 
-/// Find a `.ct` file in the output directory and verify it has valid CTFS magic bytes.
-/// Returns the path to the `.ct` file.
+/// Find the `.ct` file in the output directory: exactly one, named
+/// `trace.ct`, with valid CTFS magic bytes. Returns its path.
 fn find_ct_file(output_dir: &TempDir) -> PathBuf {
     let entries: Vec<PathBuf> = std::fs::read_dir(output_dir.path())
         .expect("Failed to read output dir")
@@ -100,6 +100,11 @@ fn find_ct_file(output_dir: &TempDir) -> PathBuf {
     );
 
     let ct_path = &entries[0];
+    assert_eq!(
+        ct_path.file_name().and_then(|n| n.to_str()),
+        Some(common::TRACE_CONTAINER),
+        "the container must be named trace.ct, whatever the script is called"
+    );
     let data = std::fs::read(ct_path).expect("Failed to read .ct file");
     assert!(
         data.len() >= CTFS_MAGIC.len(),
@@ -538,75 +543,26 @@ fn test_zsh_trace_written_when_errexit_stops_the_script() {
     common::check_nonzero_exit_keeps_trace(&common::ZSH, "exit_status_errexit", 1, 7);
 }
 
+/// The recording's metadata lives in the container's `meta.dat`, read back
+/// through `ct print`: the script as the program, its arguments, and the
+/// directory the launcher ran in (`common::check_meta_dat_names_the_recording`).
+/// These are the fields the launcher's retired `trace_db_metadata.json`
+/// sidecar repeated; `meta.dat` has no field for its language and Zsh
+/// version.
 #[test]
 fn e2e_zsh_metadata() {
     require_zsh!();
-    let (output_dir, _stdout, _stderr) = record_fixture("simple.zsh");
+    common::check_meta_dat_names_the_recording(&common::ZSH, "simple");
+}
 
-    // Read trace_db_metadata.json
-    let db_metadata_json = output_dir.path().join("trace_db_metadata.json");
-    assert!(
-        db_metadata_json.exists(),
-        "trace_db_metadata.json not found"
-    );
-    let db_meta: serde_json::Value = serde_json::from_str(
-        &std::fs::read_to_string(&db_metadata_json).expect("Failed to read trace_db_metadata.json"),
-    )
-    .expect("Invalid trace_db_metadata.json");
-
-    // Verify: language="zsh"
-    assert_eq!(
-        db_meta["language"].as_str(),
-        Some("zsh"),
-        "language should be 'zsh', got: {:?}",
-        db_meta["language"]
-    );
-
-    // Verify: program is the script, in the form a native reader opens
-    let program = db_meta["program"]
-        .as_str()
-        .expect("program field should be a string");
-    let expected_program = recorded_form(&fixture_path("simple.zsh"));
-    assert_eq!(
-        program, expected_program,
-        "program should be {}, got: {}",
-        expected_program, program
-    );
-
-    // Verify: zsh_version is non-empty
-    let zsh_version = db_meta["zsh_version"]
-        .as_str()
-        .expect("zsh_version field should be a string");
-    assert!(!zsh_version.is_empty(), "zsh_version should be non-empty");
-    // Should look like a version number (e.g., 5.9)
-    assert!(
-        zsh_version.contains('.'),
-        "zsh_version should contain a dot (version number), got: {}",
-        zsh_version
-    );
-
-    // Verify: recorder field
-    let recorder = db_meta["recorder"]
-        .as_str()
-        .expect("recorder field should be a string");
-    assert_eq!(
-        recorder, "codetracer-zsh-recorder",
-        "recorder should be 'codetracer-zsh-recorder', got: {}",
-        recorder
-    );
-
-    // Verify: workdir is non-empty
-    let workdir = db_meta["workdir"]
-        .as_str()
-        .expect("workdir field should be a string");
-    assert!(!workdir.is_empty(), "workdir should be non-empty");
-
-    // Verify: args is an array
-    assert!(
-        db_meta["args"].is_array(),
-        "args should be an array, got: {:?}",
-        db_meta["args"]
-    );
+/// Recording a two-line script leaves exactly the bundle of the CodeTracer
+/// recorder CLI conventions ("Output Directory Structure") in `--out-dir`,
+/// as for the Bash recorder: `trace.ct`, `files/` with the script's copy,
+/// and `symbols.json` (`common::check_bundle_matches_the_convention`).
+#[test]
+fn test_zsh_bundle_matches_the_convention() {
+    require_zsh!();
+    common::check_bundle_matches_the_convention(&common::ZSH);
 }
 
 #[test]
@@ -1031,40 +987,21 @@ fn e2e_cross_shell_equivalence() {
         zsh_symbols
     );
 
-    // Verify both traces have the correct language in their metadata
-    let bash_db_meta_path = bash_output.path().join("trace_db_metadata.json");
-    assert!(
-        bash_db_meta_path.exists(),
-        "Bash trace_db_metadata.json not found"
-    );
-    let bash_db_meta: serde_json::Value = serde_json::from_str(
-        &std::fs::read_to_string(&bash_db_meta_path)
-            .expect("Failed to read bash trace_db_metadata.json"),
-    )
-    .expect("Invalid bash trace_db_metadata.json");
-    assert_eq!(
-        bash_db_meta["language"].as_str(),
-        Some("bash"),
-        "Bash trace should have language='bash', got: {:?}",
-        bash_db_meta["language"]
-    );
-
-    let zsh_db_meta_path = zsh_output.path().join("trace_db_metadata.json");
-    assert!(
-        zsh_db_meta_path.exists(),
-        "Zsh trace_db_metadata.json not found"
-    );
-    let zsh_db_meta: serde_json::Value = serde_json::from_str(
-        &std::fs::read_to_string(&zsh_db_meta_path)
-            .expect("Failed to read zsh trace_db_metadata.json"),
-    )
-    .expect("Invalid zsh trace_db_metadata.json");
-    assert_eq!(
-        zsh_db_meta["language"].as_str(),
-        Some("zsh"),
-        "Zsh trace should have language='zsh', got: {:?}",
-        zsh_db_meta["language"]
-    );
+    // Both are the trace bundle, and each `meta.dat` names its own script
+    // as the program. `meta.dat` has no language field: `ct` tells the two
+    // apart by the program's extension.
+    for (output, fixture) in [
+        (&bash_output, cross_shell_fixture_path("equivalent.sh")),
+        (&zsh_output, cross_shell_fixture_path("equivalent.zsh")),
+    ] {
+        common::assert_bundle_matches_convention(output.path(), common::SHELL_RECORDER_SIDECARS);
+        let meta = common::ct_print_meta(&output.path().join(common::TRACE_CONTAINER));
+        assert_eq!(
+            meta["program"].as_str(),
+            Some(recorded_form(&fixture).as_str()),
+            "meta.dat program; meta.dat: {meta}"
+        );
+    }
 }
 
 // Issue `2026-11-15-zsh-recorder-does-not-record-exported-variables`, spec

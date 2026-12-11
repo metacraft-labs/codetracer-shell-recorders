@@ -54,8 +54,8 @@ fn record_fixture(fixture: &str) -> (TempDir, String, String) {
     (output_dir, stdout, stderr)
 }
 
-/// Find a `.ct` file in the output directory and verify it has valid CTFS magic bytes.
-/// Returns the path to the `.ct` file.
+/// Find the `.ct` file in the output directory: exactly one, named
+/// `trace.ct`, with valid CTFS magic bytes. Returns its path.
 fn find_ct_file(output_dir: &TempDir) -> PathBuf {
     let entries: Vec<PathBuf> = std::fs::read_dir(output_dir.path())
         .expect("Failed to read output dir")
@@ -80,6 +80,11 @@ fn find_ct_file(output_dir: &TempDir) -> PathBuf {
     );
 
     let ct_path = &entries[0];
+    assert_eq!(
+        ct_path.file_name().and_then(|n| n.to_str()),
+        Some(common::TRACE_CONTAINER),
+        "the container must be named trace.ct, whatever the script is called"
+    );
     let data = std::fs::read(ct_path).expect("Failed to read .ct file");
     assert!(
         data.len() >= CTFS_MAGIC.len(),
@@ -525,21 +530,10 @@ fn e2e_bash_simple_script() {
     let ct_size = std::fs::metadata(&ct_path).unwrap().len();
     assert!(ct_size > 0, ".ct file is empty");
 
-    // trace_db_metadata.json exists with language="bash"
-    let db_metadata_json = output_dir.path().join("trace_db_metadata.json");
-    assert!(
-        db_metadata_json.exists(),
-        "trace_db_metadata.json not found"
-    );
-    let db_meta: serde_json::Value = serde_json::from_str(
-        &std::fs::read_to_string(&db_metadata_json).expect("Failed to read trace_db_metadata.json"),
-    )
-    .expect("Invalid trace_db_metadata.json");
-    assert_eq!(
-        db_meta["language"].as_str(),
-        Some("bash"),
-        "trace_db_metadata.json language should be 'bash'"
-    );
+    // The output directory is the trace bundle: trace.ct, files/ and
+    // symbols.json, and no trace_db_metadata.json beside them (`ct` reads
+    // the recording's metadata from the container's meta.dat).
+    common::assert_bundle_matches_convention(output_dir.path(), common::SHELL_RECORDER_SIDECARS);
 
     // symbols.json exists
     let symbols_json = output_dir.path().join("symbols.json");
@@ -717,83 +711,201 @@ fn e2e_bash_complex_script() {
     );
 }
 
+/// The recording's metadata lives in the container's `meta.dat`, read back
+/// through `ct print`: the script as the program, its arguments, and the
+/// directory the launcher ran in (`common::check_meta_dat_names_the_recording`).
+/// These are the fields the launcher's retired `trace_db_metadata.json`
+/// sidecar repeated; `meta.dat` has no field for its language and Bash
+/// version.
 #[test]
 fn e2e_bash_metadata() {
-    // Record simple.sh
-    let (output_dir, _stdout, _stderr) = record_fixture("simple.sh");
+    common::check_meta_dat_names_the_recording(&common::BASH, "simple");
+}
 
-    // Read trace_db_metadata.json
-    let db_metadata_json = output_dir.path().join("trace_db_metadata.json");
-    assert!(
-        db_metadata_json.exists(),
-        "trace_db_metadata.json not found"
-    );
-    let db_meta: serde_json::Value = serde_json::from_str(
-        &std::fs::read_to_string(&db_metadata_json).expect("Failed to read trace_db_metadata.json"),
-    )
-    .expect("Invalid trace_db_metadata.json");
+// ============================================================================
+// The trace bundle
+// ============================================================================
 
-    // Verify: language="bash"
+/// Recording a two-line script leaves exactly the bundle of the CodeTracer
+/// recorder CLI conventions ("Output Directory Structure") in `--out-dir`:
+/// `trace.ct`, `files/` with the script's copy, and the one sidecar the
+/// Bash recorder may write, `symbols.json`. The container is `trace.ct`
+/// whatever the script is called, and no `trace_db_metadata.json` is
+/// written: its `meta.dat` names the recording, as `ct print` reads it back
+/// (`common::check_bundle_matches_the_convention`).
+#[test]
+fn test_bash_bundle_matches_the_convention() {
+    common::check_bundle_matches_the_convention(&common::BASH);
+}
+
+/// The first bytes of a CTFS container, which is all the layout check reads
+/// of `trace.ct`.
+fn write_container_stub(path: &std::path::Path) {
+    let mut bytes = CTFS_MAGIC.to_vec();
+    bytes.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0]);
+    std::fs::write(path, bytes).expect("failed to write a container stub");
+}
+
+/// The layout check (`tests/check-trace-bundle.sh`) on hand-made output
+/// directories: it accepts the bundle, with and without its sidecar, and
+/// rejects each way of breaking it with exactly the violations named,
+/// among them the layout the Bash launcher wrote before (`<script>.ct`
+/// beside a `trace_db_metadata.json`) and a bundle one directory down
+/// (`trace-<n>/<program>.ct`). The accepted cases are its positive control:
+/// a check that rejected every directory would fail them.
+#[test]
+fn test_bundle_check_rejects_layouts_that_break_the_convention() {
+    use std::path::Path;
+    type Setup = fn(&Path);
+    fn dir(path: &Path) {
+        std::fs::create_dir_all(path).expect("failed to create a directory");
+    }
+    fn file(path: &Path, text: &str) {
+        std::fs::write(path, text).expect("failed to write a file");
+    }
+    fn bundle(out: &Path) {
+        write_container_stub(&out.join("trace.ct"));
+        dir(&out.join("files/home"));
+        file(&out.join("files/home/two_lines.sh"), "echo hello\n");
+    }
+    let cases: &[(&str, Setup, &[&str])] = &[
+        (
+            "the bundle with its sidecar",
+            |out| {
+                bundle(out);
+                file(&out.join("symbols.json"), "[]");
+            },
+            &[],
+        ),
+        ("the bundle without a sidecar", bundle, &[]),
+        (
+            "the Bash launcher's former layout",
+            |out| {
+                write_container_stub(&out.join("two_lines.ct"));
+                dir(&out.join("files"));
+                file(&out.join("symbols.json"), "[]");
+                file(&out.join("trace_db_metadata.json"), "{}");
+            },
+            &[
+                "trace.ct is missing",
+                "unexpected container two_lines.ct (the bundle's container is trace.ct)",
+                "unexpected entry trace_db_metadata.json (not a sidecar this recorder may write)",
+            ],
+        ),
+        (
+            "a bundle one directory down",
+            |out| {
+                dir(&out.join("trace-1/files"));
+                write_container_stub(&out.join("trace-1/two_lines.ct"));
+            },
+            &[
+                "trace.ct is missing",
+                "files/ is missing",
+                "unexpected directory trace-1/",
+            ],
+        ),
+        (
+            "an unnamed sidecar beside the bundle",
+            |out| {
+                bundle(out);
+                file(&out.join("trace_db_metadata.json"), "{}");
+            },
+            &["unexpected entry trace_db_metadata.json (not a sidecar this recorder may write)"],
+        ),
+        (
+            "a second container",
+            |out| {
+                bundle(out);
+                write_container_stub(&out.join("two_lines.ct"));
+            },
+            &["unexpected container two_lines.ct (the bundle's container is trace.ct)"],
+        ),
+        (
+            "a staging directory left behind",
+            |out| {
+                bundle(out);
+                dir(&out.join(".trace.ct.Ab12Cd"));
+            },
+            &["unexpected directory .trace.ct.Ab12Cd/"],
+        ),
+        (
+            "trace.ct is a directory",
+            |out| {
+                dir(&out.join("trace.ct"));
+                dir(&out.join("files"));
+            },
+            &["trace.ct is a directory, not a regular file"],
+        ),
+        (
+            "trace.ct is not a CTFS container",
+            |out| {
+                file(&out.join("trace.ct"), "stale trace");
+                dir(&out.join("files"));
+            },
+            &["trace.ct does not start with the CTFS magic C0 DE 72 AC E2 (starts with '7374616c65')"],
+        ),
+        (
+            "trace.ct is empty",
+            |out| {
+                file(&out.join("trace.ct"), "");
+                dir(&out.join("files"));
+            },
+            &["trace.ct does not start with the CTFS magic C0 DE 72 AC E2 (starts with '')"],
+        ),
+        (
+            "files/ is missing",
+            |out| write_container_stub(&out.join("trace.ct")),
+            &["files/ is missing"],
+        ),
+        (
+            "files is a regular file",
+            |out| {
+                write_container_stub(&out.join("trace.ct"));
+                file(&out.join("files"), "");
+            },
+            &["files is not a directory"],
+        ),
+        (
+            "the sidecar is a directory",
+            |out| {
+                bundle(out);
+                dir(&out.join("symbols.json"));
+            },
+            &["sidecar symbols.json is not a regular file"],
+        ),
+    ];
+    for (name, setup, expected) in cases {
+        let work = TempDir::new().expect("failed to create temp dir");
+        let out = work.path().join("out");
+        dir(&out);
+        setup(&out);
+        let (status, report) = common::check_trace_bundle(&out, common::SHELL_RECORDER_SIDECARS);
+        let prefix = format!("{}: ", out.display());
+        let mut found: Vec<&str> = report
+            .lines()
+            .map(|line| line.strip_prefix(&prefix).unwrap_or(line))
+            .collect();
+        found.sort_unstable();
+        let mut wanted = expected.to_vec();
+        wanted.sort_unstable();
+        assert_eq!(
+            (status, found),
+            (Some(if expected.is_empty() { 0 } else { 1 }), wanted),
+            "{name}: exit status and violations; report:\n{report}"
+        );
+    }
+
+    // An output directory that is not there is not a bundle.
+    let work = TempDir::new().expect("failed to create temp dir");
+    let missing = work.path().join("missing");
+    let (status, report) = common::check_trace_bundle(&missing, common::SHELL_RECORDER_SIDECARS);
     assert_eq!(
-        db_meta["language"].as_str(),
-        Some("bash"),
-        "language should be 'bash', got: {:?}",
-        db_meta["language"]
-    );
-
-    // Verify: program is the script, in the form a native reader opens
-    let program = db_meta["program"]
-        .as_str()
-        .expect("program field should be a string");
-    let expected_program = recorded_form(&fixture_path("simple.sh"));
-    assert_eq!(
-        program, expected_program,
-        "program should be {}, got: {}",
-        expected_program, program
-    );
-
-    // Verify: bash_version is non-empty
-    let bash_version = db_meta["bash_version"]
-        .as_str()
-        .expect("bash_version field should be a string");
-    assert!(!bash_version.is_empty(), "bash_version should be non-empty");
-    // Should look like a version number (e.g., 5.2.0)
-    assert!(
-        bash_version.contains('.'),
-        "bash_version should contain a dot (version number), got: {}",
-        bash_version
-    );
-
-    // Verify: recorder field
-    let recorder = db_meta["recorder"]
-        .as_str()
-        .expect("recorder field should be a string");
-    assert_eq!(
-        recorder, "codetracer-bash-recorder",
-        "recorder should be 'codetracer-bash-recorder', got: {}",
-        recorder
-    );
-
-    // Verify: workdir is non-empty
-    let workdir = db_meta["workdir"]
-        .as_str()
-        .expect("workdir field should be a string");
-    assert!(!workdir.is_empty(), "workdir should be non-empty");
-
-    // Verify: args is an array
-    assert!(
-        db_meta["args"].is_array(),
-        "args should be an array, got: {:?}",
-        db_meta["args"]
-    );
-
-    // Also verify the .ct container's metadata records the script as the
-    // program, named exactly as trace_db_metadata.json names it
-    let meta_program = read_trace_program(&output_dir);
-    assert_eq!(
-        meta_program, expected_program,
-        "meta.dat program should be {}, got: {}",
-        expected_program, meta_program
+        (status, report.trim_end()),
+        (
+            Some(1),
+            format!("{}: not a directory", missing.display()).as_str()
+        ),
+        "a missing output directory"
     );
 }
 
@@ -1856,7 +1968,8 @@ fn test_bash_recorded_script_dollar_zero_is_script_path() {
 /// on `PATH` that way, and sets `CT_TEST_EXPECT_BASH_VERSION` to that
 /// release (`4.0.`, `4.2.`, `4.3.`). This test
 /// then checks that the recorder really ran on that Bash, as its `START`
-/// event and the launcher's metadata report it, so that a `PATH` that
+/// event reports it, and that a script recorded through the launcher runs
+/// on it, as the script's own `BASH_VERSION` says, so that a `PATH` that
 /// failed to select it cannot pass the suite on the installed Bash. With
 /// the variable unset (a plain `cargo test`) there is nothing to check.
 #[test]
@@ -1879,21 +1992,26 @@ fn test_bash_suite_runs_on_the_expected_bash() {
         "the recorder ran on Bash {version}, expected {expected}*"
     );
 
-    let (out, output) = common::run_launcher(shell, &shell.fixture("exit_zero"));
+    // The recorded script runs in the shell the launcher starts the
+    // recorder in, so its `BASH_VERSION` names the Bash the launcher used.
+    let dir = TempDir::new().expect("failed to create temp dir");
+    let script = dir.path().join("print_bash_version.sh");
+    std::fs::write(&script, "echo \"bash_version=${BASH_VERSION}\"\n")
+        .expect("failed to write the script");
+    let (_out, output) = common::run_launcher(shell, &script);
+    let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
         output.status.success(),
         "launcher failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let metadata: serde_json::Value = serde_json::from_str(
-        &std::fs::read_to_string(out.path().join("trace_db_metadata.json"))
-            .expect("trace_db_metadata.json"),
-    )
-    .expect("metadata JSON");
-    let launcher_bash = metadata["bash_version"].as_str().unwrap_or_default();
+    let launcher_bash = stdout
+        .trim_end()
+        .strip_prefix("bash_version=")
+        .unwrap_or_else(|| panic!("the script printed no bash_version: {stdout:?}"));
     assert!(
         launcher_bash.starts_with(&expected),
-        "the launcher ran on Bash {launcher_bash}, expected {expected}*"
+        "the launcher ran the script on Bash {launcher_bash}, expected {expected}*"
     );
 }
 
