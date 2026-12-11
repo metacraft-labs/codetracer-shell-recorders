@@ -1072,17 +1072,21 @@ pub fn check_and_list_calls(shell: &Shell) {
 /// `Error` event, when a trap of theirs was replaced behind their back.
 pub const REPLACED_TRAP_WARNING: &str = "replaced the recorder's";
 
-/// Run the fixture `stem` without the recorder, in the shell environment
-/// the recorder gives the script, and return its standard output.
+/// Run the fixture `stem` without the recorder, sourced as the recorder
+/// sources it, and return its standard output.
 ///
-/// The bash recorder sources the script with `functrace`, `errtrace` and
-/// `extdebug` on (`recorder.sh`), and those options change when Bash runs a
-/// `DEBUG`, `RETURN` or `ERR` trap (they are inherited by functions and
-/// subshells). The baseline sets the same options and sources the script
-/// the same way, so that the comparison isolates the trap chaining. Zsh
-/// options are left as they are: the zsh recorder only sets
-/// `DEBUG_BEFORE_CMD`, which is on by default.
-/// See: https://www.gnu.org/software/bash/manual/html_node/The-Shopt-Builtin.html (extdebug)
+/// The script runs with the shell's options as it would on its own: none of
+/// the options the recorders set for themselves is set for it. The bash
+/// recorder runs with `functrace`, `errtrace` and `extdebug` on
+/// (`recorder.sh`), which change where Bash runs a `DEBUG`, `RETURN` or
+/// `ERR` trap (they are inherited by functions and subshells), and it keeps
+/// the script's `ERR` action where Bash runs it under the script's own
+/// `errtrace`: so the baseline must not turn them on, or it would hide a
+/// script whose `ERR` action runs where it does not without the recorder. A
+/// fixture that needs one of them for what it shows turns it on itself.
+/// The zsh recorder only sets `DEBUG_BEFORE_CMD`, which is on by default.
+/// See: https://www.gnu.org/software/bash/manual/html_node/The-Set-Builtin.html (-E, -T)
+///      https://www.gnu.org/software/bash/manual/html_node/The-Shopt-Builtin.html (extdebug)
 pub fn native_stdout(shell: &Shell, stem: &str) -> String {
     String::from_utf8_lossy(&native_output(shell, stem).stdout).into_owned()
 }
@@ -1091,15 +1095,11 @@ pub fn native_stdout(shell: &Shell, stem: &str) -> String {
 /// and return its whole output, exit status included.
 pub fn native_output(shell: &Shell, stem: &str) -> Output {
     let fixture = shell.fixture(stem);
-    let prelude = match shell.interpreter {
-        "bash" => "set -o functrace -o errtrace; shopt -s extdebug; ",
-        _ => "",
-    };
     Command::new(shell.interpreter)
         .current_dir(repo_root())
         .args([
             "-c",
-            &format!(r#"{prelude}source "$1""#),
+            r#"source "$1""#,
             shell.interpreter,
             fixture.to_str().unwrap(),
         ])
