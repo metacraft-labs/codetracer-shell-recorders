@@ -41,17 +41,27 @@ replaces
 # Bash 5 keeps the function's action, Bash 4 puts the outer one back.
 source "$HERE/return_trap_scope_lib.sh"
 trap 'echo "  top action"' RETURN
-echo "functrace on, then off again, in a subshell:"
+echo "functrace on, then off again, in a subshell that sets its own action:"
 (
     set -o functrace
+    trap 'echo "  sub action"' RETURN
     later
     set +o functrace
     later
 )
 later
+echo "the same with shopt -s -o and shopt -u -o:"
+(
+    shopt -s -o functrace
+    trap 'echo "  sub action"' RETURN
+    later
+    shopt -u -o functrace
+    later
+)
 echo "extdebug, in a subshell (Bash 5 turns functrace on with it):"
 (
     shopt -s extdebug
+    trap 'echo "  sub action"' RETURN
     later
 )
 trap - RETURN

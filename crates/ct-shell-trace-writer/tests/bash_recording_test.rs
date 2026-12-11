@@ -971,14 +971,82 @@ fn test_bash_script_return_trap_reaches_traced_functions() {
 /// Where the script's `RETURN` action runs: set in a function and run as
 /// its callers return, set at the top level and run by a sourced file but
 /// not by a function, reset and replaced inside functions, set in a
-/// subshell, reaching a traced function, and with `functrace` turned on and
-/// off and `extdebug` set in subshells. The recorded script prints, reports
-/// and exits as the plain run does.
+/// subshell, reaching a traced function, and in subshells that set an
+/// action of their own and then turn `functrace` on and off (with `set -o`
+/// and with `shopt -s -o` / `-u -o`) or set `extdebug` (which turns
+/// `functrace` on with it on Bash 5 only): a function called there runs
+/// the action exactly while the option is on. The recorded script prints,
+/// reports and exits as the plain run does.
 #[test]
 fn test_bash_script_return_trap_runs_where_plain_bash_runs_it() {
     let shell = &common::BASH;
     common::assert_stream_balanced(shell, "return_trap_scope");
     common::record_like_plain(shell, "return_trap_scope");
+}
+
+/// The script's `ERR` and `RETURN` actions together, as the script has
+/// `errtrace` and `functrace` (off, then on): each runs only where Bash
+/// runs it. A file sourced by the `ERR` action, by the `DEBUG` action, or
+/// by a subshell's or the script's own `EXIT` action runs the `RETURN`
+/// action of the function it was sourced in as it ends; the end of such a
+/// file is not taken for the return of a function. In the `EXIT` action,
+/// after the recording has ended, the action stays scoped as Bash scopes
+/// it, and `trap -p RETURN` lists the one Bash has. The functions that fail
+/// still return their own statuses.
+#[test]
+fn test_bash_script_err_and_return_actions_run_where_plain_bash_runs_them() {
+    let shell = &common::BASH;
+    common::assert_stream_balanced(shell, "return_trap_err_action");
+    let out = common::record_like_plain(shell, "return_trap_err_action");
+    let calls = common::recorded_calls(out.path());
+    common::assert_calls(&calls, "g", 2, &[4]);
+    common::assert_calls(&calls, "h", 2, &[5, 5]);
+}
+
+/// An ignored `RETURN` trap (`trap '' RETURN`) is neither saved nor put
+/// back as a function is entered and returns, as Bash does, during the
+/// recording and in the `EXIT` action after it: the listing after each
+/// step, and the actions that run, are the plain run's.
+#[test]
+fn test_bash_script_ignored_return_trap_is_kept_as_plain_bash_keeps_it() {
+    let shell = &common::BASH;
+    common::assert_stream_balanced(shell, "return_trap_ignored");
+    common::record_like_plain(shell, "return_trap_ignored");
+}
+
+/// The script's `RETURN` action with the decimal digits in `IFS`: the
+/// recorder's own numbers, passed as arguments and used as array
+/// subscripts, are not split by it, so the action runs where it runs
+/// without the recorder.
+#[test]
+fn test_bash_script_return_trap_with_digits_in_ifs() {
+    let shell = &common::BASH;
+    common::assert_stream_balanced(shell, "return_trap_ifs");
+    common::record_like_plain(shell, "return_trap_ifs");
+}
+
+/// The script's own `functrace` in the forms Bash takes it (quoted option
+/// words, `shopt -s -o` / `-u -o`, an expansion, `local -`): a function
+/// takes the `RETURN` action set outside it exactly when the script had
+/// `functrace` on as the function was called, whatever it or a function it
+/// calls turns on or off.
+#[test]
+fn test_bash_script_return_trap_follows_functrace_in_every_form() {
+    let shell = &common::BASH;
+    common::assert_stream_balanced(shell, "return_trap_functrace_forms");
+    common::record_like_plain(shell, "return_trap_functrace_forms");
+}
+
+/// The trace attribute given to a function and taken away again while the
+/// script's `RETURN` action is set (`typeset -ft`, `declare -f +t`,
+/// `declare -f -t`, a new definition after `unset -f`, a command name made
+/// by an expansion or quoted): the function inherits the action exactly
+/// while it has the attribute.
+#[test]
+fn test_bash_script_return_trap_follows_the_trace_attribute() {
+    let shell = &common::BASH;
+    common::assert_stream_balanced(shell, "return_trap_trace_attribute");
+    common::record_like_plain(shell, "return_trap_trace_attribute");
 }
 
 /// `trap '... $LINENO ...; return 1' ERR` and a failure inside a function:
