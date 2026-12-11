@@ -725,33 +725,35 @@ fn test_meta_dat_records_the_language_check_control() {
 }
 
 /// The check `test_bash_expected_failure_meta_dat_records_the_shell_version`
-/// makes accepts metadata with a string of its own that is the version, or
-/// goes on from it with anything but a digit, and only that.
+/// makes accepts metadata with a value of its own that holds the version as
+/// a whole version, whatever surrounds it, and only that.
 #[test]
 fn test_meta_dat_records_the_shell_version_check_control() {
     let records = |metadata: serde_json::Value, version: &str| {
         common::metadata_records_the_shell_version(&metadata, version)
     };
-    assert!(records(
-        serde_json::json!({"shell_version": "5.2.21"}),
-        "5.2.21"
-    ));
-    assert!(records(
-        serde_json::json!({"shell_version": "5.2.21(1)-release"}),
-        "5.2.21"
-    ));
+    for text in [
+        "5.2.21",
+        "5.2.21(1)-release",
+        "bash-5.2.21",
+        "GNU bash, version 5.2.21(1)-release",
+    ] {
+        assert!(
+            records(serde_json::json!({ "shell_version": text }), "5.2.21"),
+            "{text}"
+        );
+    }
     assert!(records(
         serde_json::json!({"language": {"version": "5.9"}}),
         "5.9"
     ));
-    assert!(!records(
-        serde_json::json!({"shell_version": "5.2.210"}),
-        "5.2.21"
-    ));
-    assert!(!records(
-        serde_json::json!({"shell_version": "4.4.20"}),
-        "5.2.21"
-    ));
+    assert!(records(serde_json::json!({"shell_version": 5.9}), "5.9"));
+    for text in ["5.2.210", "15.2.21", "5.2.21.1", "4.4.20", "5.2"] {
+        assert!(
+            !records(serde_json::json!({ "shell_version": text }), "5.2.21"),
+            "{text}"
+        );
+    }
     assert!(!records(
         serde_json::json!({"program": "5.2.21", "args": ["5.2.21"], "workdir": "5.2.21"}),
         "5.2.21"

@@ -2453,19 +2453,21 @@ pub fn check_records_from_a_working_directory_that_is_not_utf8(shell: &Shell) {
 // and keep the test.
 // ---------------------------------------------------------------------------
 
-/// Whether a string in `metadata`, the `metadata` object of
-/// `ct print --meta-json`, satisfies `matches`. Every string is looked at,
-/// at any depth (a field, a nested object's field, an array's element),
-/// except the recording's own text: `program`, `args` and `workdir`, which
-/// can hold any word. So a fix that records a value under a name or in a
-/// shape not settled yet is still seen.
-fn metadata_has_string(metadata: &serde_json::Value, matches: &dyn Fn(&str) -> bool) -> bool {
+/// Whether a value in `metadata`, the `metadata` object of
+/// `ct print --meta-json`, read as text (a string, or a number's decimal
+/// form), satisfies `matches`. Every value is looked at, at any depth (a
+/// field, a nested object's field, an array's element), except the
+/// recording's own text: `program`, `args` and `workdir`, which can hold any
+/// word. So a fix that records a value under a name or in a shape not
+/// settled yet is still seen.
+fn metadata_has_text(metadata: &serde_json::Value, matches: &dyn Fn(&str) -> bool) -> bool {
     fn walk(value: &serde_json::Value, matches: &dyn Fn(&str) -> bool) -> bool {
         match value {
             serde_json::Value::String(text) => matches(text),
+            serde_json::Value::Number(number) => matches(&number.to_string()),
             serde_json::Value::Array(items) => items.iter().any(|item| walk(item, matches)),
             serde_json::Value::Object(fields) => fields.values().any(|v| walk(v, matches)),
-            _ => false,
+            serde_json::Value::Bool(_) | serde_json::Value::Null => false,
         }
     }
     metadata.as_object().is_some_and(|fields| {
@@ -2477,10 +2479,10 @@ fn metadata_has_string(metadata: &serde_json::Value, matches: &dyn Fn(&str) -> b
 }
 
 /// Whether `metadata`, the `metadata` object of `ct print --meta-json`,
-/// records the language `language`: a string of its own
-/// (`metadata_has_string`) is that name, in any case (`bash`, `Bash`).
+/// records the language `language`: a value of its own (`metadata_has_text`)
+/// is that name, in any case (`bash`, `Bash`).
 pub fn metadata_records_the_language(metadata: &serde_json::Value, language: &str) -> bool {
-    metadata_has_string(metadata, &|text| text.eq_ignore_ascii_case(language))
+    metadata_has_text(metadata, &|text| text.eq_ignore_ascii_case(language))
 }
 
 pub const DEFECT_META_DAT_RECORDS_NO_LANGUAGE: &str =
@@ -2525,15 +2527,21 @@ pub fn interpreter_version(shell: &Shell) -> String {
 }
 
 /// Whether `metadata`, the `metadata` object of `ct print --meta-json`,
-/// records the shell version `version`: a string of its own
-/// (`metadata_has_string`) is `version`, or goes on from it with anything
-/// but a digit, so `5.2.21(1)-release` counts for `5.2.21` and `5.2.210`
-/// does not. An empty `version` counts for nothing.
+/// records the shell version `version`: a value of its own
+/// (`metadata_has_text`) holds `version` as a whole version, neither
+/// preceded nor followed by a digit or a dot. So `5.2.21`,
+/// `5.2.21(1)-release`, `bash-5.2.21` and `GNU bash, version 5.2.21` count
+/// for `5.2.21`, and `5.2.210`, `15.2.21` and `5.2.21.1` do not; for `5.9`,
+/// the number `5.9` counts too. An empty `version` counts for nothing.
 pub fn metadata_records_the_shell_version(metadata: &serde_json::Value, version: &str) -> bool {
+    let is_version_char = |c: char| c.is_ascii_digit() || c == '.';
     !version.is_empty()
-        && metadata_has_string(metadata, &|text| {
-            text.strip_prefix(version)
-                .is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_digit()))
+        && metadata_has_text(metadata, &|text| {
+            text.match_indices(version).any(|(at, _)| {
+                let before = text[..at].chars().next_back();
+                let after = text[at + version.len()..].chars().next();
+                !before.is_some_and(is_version_char) && !after.is_some_and(is_version_char)
+            })
         })
 }
 
@@ -2577,9 +2585,19 @@ pub const DEFECT_META_DAT_NAMES_NO_RECORDER: &str =
 /// empty until the library is fixed. Which id a shell recording carries is
 /// not checked: the sidecar named one per shell, and the writer passes one
 /// for both.
+///
+/// `ct print` must still print the field as `recorder`: were it renamed,
+/// this check would read nothing there and stay a passing expected failure
+/// after a fix, so a missing key fails the fixture instead, with another
+/// message.
 pub fn check_meta_dat_names_a_recorder(shell: &Shell) {
     let recording = record_two_line_script(shell);
     let meta = ct_print_meta(&recording.out_dir.join(TRACE_CONTAINER));
+    assert!(
+        meta.get("recorder").is_some(),
+        "fixture: ct-print --meta-json printed no `recorder` field, so the check below \
+         cannot tell whether meta.dat names a recorder; meta.dat: {meta}"
+    );
     assert!(
         metadata_names_a_recorder(&meta),
         "{DEFECT_META_DAT_NAMES_NO_RECORDER}: {} recording; meta.dat: {meta}",

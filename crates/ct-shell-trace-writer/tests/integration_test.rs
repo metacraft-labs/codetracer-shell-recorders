@@ -1424,15 +1424,25 @@ fn test_cli_a_run_whose_staging_directory_another_run_removed_writes_nothing() {
         .write_all(events(&a, "a").as_bytes())
         .expect("write run A's stream");
     stdin_a.flush().expect("flush run A's stream");
+    // Wait until run A's START has created its container in its staging
+    // directory, not only the directory: run B removing the directory in
+    // between would fail run A at START, which is not the case here.
+    let container_staged = || -> bool {
+        fs::read_dir(&out).is_ok_and(|entries| {
+            entries.flatten().any(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".trace.ct.")
+                    && fs::read_dir(entry.path()).is_ok_and(|mut inside| inside.next().is_some())
+            })
+        })
+    };
     let deadline = Instant::now() + Duration::from_secs(30);
-    while !out.is_dir()
-        || !entry_names(&out)
-            .iter()
-            .any(|name| name.starts_with(".trace.ct."))
-    {
+    while !container_staged() {
         assert!(
             Instant::now() < deadline,
-            "run A created no staging directory in {out:?} after START"
+            "run A staged no container in {out:?} after START"
         );
         std::thread::sleep(Duration::from_millis(20));
     }

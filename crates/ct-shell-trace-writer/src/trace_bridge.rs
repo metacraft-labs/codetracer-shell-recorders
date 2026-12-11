@@ -582,12 +582,19 @@ impl TraceBridge {
             .as_ref()
             .ok_or("the trace container was never created")?;
         let entries = fs::read_dir(staging.path()).map_err(|e| {
-            format!(
-                "the staging directory {} is gone ({e}): another run in the same output \
-                 directory removes it at its START, and two runs in one output directory \
-                 at once are not supported",
-                staging.path().display()
-            )
+            if e.kind() == std::io::ErrorKind::NotFound {
+                format!(
+                    "the staging directory {} is gone ({e}): another run in the same output \
+                     directory removes it at its START, and two runs in one output directory \
+                     at once are not supported",
+                    staging.path().display()
+                )
+            } else {
+                format!(
+                    "cannot read the staging directory {}: {e}",
+                    staging.path().display()
+                )
+            }
         })?;
         let written: Vec<PathBuf> = entries
             .map(|entry| entry.map(|e| e.path()))
