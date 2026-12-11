@@ -1215,10 +1215,16 @@ pub fn record_like_native(shell: &Shell, stem: &str) -> TempDir {
 }
 
 /// The fixture `stem` run as its user runs it: as a script file
-/// (`bash <file>`), from the repository root, with no option added. Unlike
-/// `native_output`, whose run turns on the options the Bash recorder sets
-/// for itself (`functrace`, `errtrace`, `extdebug`), this shows what one
-/// of those options changes in what the script does.
+/// (`bash <file>`), from the repository root, with no option added.
+/// `native_output` sources the file instead (`bash -c 'source <file>'`),
+/// and the two differ for a script that has a `RETURN` action set as it
+/// ends: the end of a sourced file is a return, where Bash runs the action
+/// once more (`return_trap_set_in_function` prints one more `r`,
+/// `return_trap_err_action` one more `top action`). The Bash recorder
+/// sources the script too, but runs no action of the script's there, as a
+/// script run as a file has no such return; the fixtures about the
+/// `RETURN` action are compared with this run for that reason.
+/// See: https://www.gnu.org/software/bash/manual/html_node/Bourne-Shell-Builtins.html#index-trap (RETURN)
 pub fn plain_output(shell: &Shell, stem: &str) -> Output {
     Command::new(shell.interpreter)
         .current_dir(repo_root())
