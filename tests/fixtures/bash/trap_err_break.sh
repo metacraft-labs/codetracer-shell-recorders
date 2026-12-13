@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# An ERR action that leaves a loop with `break`: the action ends without
-# running to its end, and the commands after the loop are the script's own,
-# to be recorded (lines 11 and 12).
+# An ERR action that leaves a loop in a function (`errtrace`) with `break`: it
+# ends early, and the commands after the loop (lines 11, 12) are recorded.
+set -o errtrace
 trap 'echo caught; break' ERR
 f() {
     for i in 1 2; do

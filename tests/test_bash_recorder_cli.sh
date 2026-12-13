@@ -1016,8 +1016,11 @@ check_exit_action_fixtures() {
   for fixture in "${FIXTURES_BASH}"/trap_exit_*.sh; do
     name="$(basename "${fixture}" .sh)"
     native_rc=0
+    # Sourced as the recorder sources it, with the shell's options as the
+    # script has them on its own (none of the recorder's: see
+    # `native_output` in crates/ct-shell-trace-writer/tests/common/mod.rs).
     # shellcheck disable=SC2016 # $1 is the inner shell's first argument
-    "${shell}" -c 'set -o functrace -o errtrace; shopt -s extdebug; source "$1"' \
+    "${shell}" -c 'source "$1"' \
       bash "${fixture}" >/dev/null 2>&1 || native_rc=$?
     events="${WORK_DIR}/t13-${label}-${name}.events"
     # The recorder's scratch directory, owned here as the launcher owns it.
