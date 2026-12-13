@@ -4192,8 +4192,7 @@ _ct_in_script_debug=0
 # The recorder turns `functrace` on for its own DEBUG and RETURN traps, so
 # Bash runs the recorder's RETURN trap whenever any function returns. The
 # script's RETURN action, chained into that trap, must still run only where
-# Bash runs it without the recorder (spec "Interactive Preservation": the
-# script behaves as when run directly).
+# Bash runs it without the recorder: the script behaves as when run directly.
 #
 # Without `functrace`, on entry to a function that does not have the trace
 # attribute (`declare -ft`), Bash saves the RETURN trap and clears it for
