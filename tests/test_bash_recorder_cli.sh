@@ -1048,5 +1048,55 @@ else
   echo "skipped: T13 under Bash 4.0 — CT_TEST_BASH_4_0 is unset (Linux dev shell only)"
 fi
 
+# ---------------------------------------------------------------------------
+# T14. The script's RETURN action when `functrace` comes from SHELLOPTS in
+# the environment, on the installed Bash and on Bash 4.0.
+#
+# Bash turns on the options an exported SHELLOPTS names as it starts, before
+# the script's first line: the script has `functrace` on from the start,
+# and every function it calls inherits its RETURN action
+# (`return_trap_set_in_function.sh` then prints `r` twice, not once). The
+# recorder must take the option for the script's own, from `$-`, although
+# no command of the script turned it on. `recorder.sh` runs directly, as
+# in T13; its standard output, standard error and status must be those of
+# the script run as a file in the same environment. SHELLOPTS is read-only
+# in Bash, so `env` puts it in the environment.
+# See: https://www.gnu.org/software/bash/manual/html_node/Bash-Variables.html (SHELLOPTS)
+# ---------------------------------------------------------------------------
+
+# check_shellopts_functrace <label> <bash>
+check_shellopts_functrace() {
+  local label="$1" shell="$2"
+  local fixture="${FIXTURES_BASH}/return_trap_set_in_function.sh"
+  local opts="braceexpand:hashall:interactive-comments:functrace"
+  local base="${WORK_DIR}/t14-${label}" plain_rc=0 rec_rc=0
+  (cd "${REPO_ROOT}" && env SHELLOPTS="${opts}" "${shell}" "${fixture}") \
+    >"${base}-plain.out" 2>"${base}-plain.err" || plain_rc=$?
+  # The recorder's scratch directory, owned here as the launcher owns it.
+  mkdir -p "${WORK_DIR}/t14-scratch"
+  (cd "${REPO_ROOT}" && env SHELLOPTS="${opts}" \
+    _CT_BASH_RECORDER_SCRATCH_DIR="${WORK_DIR}/t14-scratch" \
+    "${shell}" "${REPO_ROOT}/bash-recorder/recorder.sh" "${fixture}" 3>/dev/null) \
+    >"${base}-rec.out" 2>"${base}-rec.err" || rec_rc=$?
+  [[ "$(cat "${base}-plain.out")" == $'r\nr' && "${plain_rc}" == 3 ]] \
+    || fail "T14 ${label}: the plain run under SHELLOPTS must print r twice and exit 3; got '$(cat "${base}-plain.out")' (exit ${plain_rc}); stderr: $(cat "${base}-plain.err")"
+  cmp -s "${base}-plain.out" "${base}-rec.out" \
+    || fail "T14 ${label}: the recorded script must print what it prints without the recorder; plain '$(cat "${base}-plain.out")', recorded '$(cat "${base}-rec.out")'; stderr: $(cat "${base}-rec.err")"
+  cmp -s "${base}-plain.err" "${base}-rec.err" \
+    || fail "T14 ${label}: the recorded script must report on standard error what it reports without the recorder; plain '$(cat "${base}-plain.err")', recorded '$(cat "${base}-rec.err")'"
+  [[ "${rec_rc}" == "${plain_rc}" ]] \
+    || fail "T14 ${label}: the recorder exited ${rec_rc}, the script exits ${plain_rc} without it"
+  pass "T14 ${label}: functrace from SHELLOPTS reaches the script's RETURN action as without the recorder"
+}
+
+check_shellopts_functrace "installed-bash" "$(command -v bash)"
+if [[ -n "${CT_TEST_BASH_4_0:-}" ]]; then
+  check_shellopts_functrace "bash-4.0" "${CT_TEST_BASH_4_0}"
+elif [[ "$(uname -s)" == Linux ]]; then
+  fail "T14: no Bash 4.0 (CT_TEST_BASH_4_0) to run under; run this test in the dev shell"
+else
+  echo "skipped: T14 under Bash 4.0 — CT_TEST_BASH_4_0 is unset (Linux dev shell only)"
+fi
+
 echo ""
 echo "test_bash_recorder_cli: ${PASS_COUNT} assertions passed"

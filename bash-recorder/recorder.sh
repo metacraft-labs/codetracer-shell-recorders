@@ -4,23 +4,30 @@
 # recorder moves that channel to a free descriptor of 10 or above before the
 # script runs (see `_ct_events_fd` below).
 
-# Whether the script has `errtrace` (`set -E`) of its own: as this shell
-# was started (an exported SHELLOPTS can turn it on, as for a direct run),
-# before the recorder turns it on for its own ERR trap below. The script's
-# ERR action runs only where it does without the recorder (see "The
-# script's own `errtrace`"). In the shell Bash 4 re-enters the recorder in
-# (see "Give the script its own `$0`"), `$-` cannot tell: when SHELLOPTS is
-# exported, that shell starts with the option the first one turned on below
-# for the recorder. The first shell's answer is passed on instead
-# (`_ct_reentered_errtrace`, 0 or 1).
+# Whether the script has `errtrace` (`set -E`) and `functrace` (`set -T`)
+# of its own: as this shell was started (an exported SHELLOPTS can turn
+# them on, as for a direct run), before the recorder turns them on for its
+# own traps below. The script's ERR and RETURN actions run only where they
+# do without the recorder (see "The script's own `errtrace`" and "Where the
+# script's RETURN action runs"). In the shell Bash 4 re-enters the recorder
+# in (see "Give the script its own `$0`"), `$-` cannot tell: when SHELLOPTS
+# is exported, that shell starts with the options the first one turned on
+# below for the recorder. The first shell's answers are passed on instead
+# (`_ct_reentered_errtrace` and `_ct_reentered_functrace`, 0 or 1 each).
+_ct_script_errtrace=0
+_ct_script_functrace=0
 if [[ -n "${_ct_reentered_with_argv0:-}" &&
-      ( "${_ct_reentered_errtrace-}" == 0 || "${_ct_reentered_errtrace-}" == 1 ) ]]; then
+      ( "${_ct_reentered_errtrace-}" == 0 || "${_ct_reentered_errtrace-}" == 1 ) &&
+      ( "${_ct_reentered_functrace-}" == 0 || "${_ct_reentered_functrace-}" == 1 ) ]]; then
     _ct_script_errtrace=$_ct_reentered_errtrace
-    unset _ct_reentered_errtrace
+    _ct_script_functrace=$_ct_reentered_functrace
+    unset _ct_reentered_errtrace _ct_reentered_functrace
 else
     case $- in
         *E*) _ct_script_errtrace=1 ;;
-        *) _ct_script_errtrace=0 ;;
+    esac
+    case $- in
+        *T*) _ct_script_functrace=1 ;;
     esac
 fi
 
@@ -80,7 +87,7 @@ fi
 _ct_reentry_command='source "$1" "$0" "${@:2}"'
 if (( BASH_VERSINFO[0] < 5 )); then
     if [[ -z "${_ct_reentered_with_argv0:-}" ]]; then
-        exec "$BASH" -c "_ct_reentered_with_argv0=1; _ct_reentered_errtrace=$_ct_script_errtrace; $_ct_reentry_command" \
+        exec "$BASH" -c "_ct_reentered_with_argv0=1; _ct_reentered_errtrace=$_ct_script_errtrace; _ct_reentered_functrace=$_ct_script_functrace; $_ct_reentry_command" \
             "$_ct_target_script" "$_ct_recorder_file" "$@"
     fi
     unset BASH_EXECUTION_STRING
@@ -488,9 +495,10 @@ _ct_handler_pid=0
 # (bash puts a `source` frame on FUNCNAME for `source` and `.`), and the
 # command of the caller's that opened it: the step last recorded at the
 # caller's depth when the frame's CALL was written (see `_ct_return_trap`),
-# the script's ERR action the frame put aside, or nothing, and the script's
-# `errtrace` when the function ran `local -`, or nothing (see "The script's
-# own `errtrace`").
+# the script's ERR action the frame put aside, or nothing, the script's
+# `errtrace` and `functrace` when the function ran `local -`, or nothing
+# (see "The script's own `errtrace`"), and the script's `functrace` when
+# the frame was entered (see "Where the script's RETURN action runs").
 #
 # Every RETURN the recorder writes pops one entry, so the event stream holds
 # exactly one RETURN per CALL. A subshell (`( ... )`, `$( ... )`) inherits a
@@ -503,6 +511,7 @@ _ct_frame_kinds=()
 _ct_frame_cmds=()
 _ct_frame_errs=()
 _ct_frame_opts=()
+_ct_frame_fts=()
 
 # Who closes a frame. A function's frame is closed by the RETURN trap, which
 # bash runs in the returning function's own shell, subshell or not, before
@@ -586,6 +595,8 @@ _ct_exit_pending_cmd=""
 # for the DEBUG trap Bash runs before a trap action, the command that
 # triggered the trap (see `_ct_trap_action_keeps_command`).
 _ct_debug_command=""
+# The command text the last DEBUG trap ran for (see `_ct_debug_trap`).
+_ct_prev_command=""
 
 # The status every `return` of `_ct_return_trap` returns, and the text Bash
 # gives those commands: the BASH_COMMAND a trap action leaves behind on a
@@ -2572,11 +2583,12 @@ unset _ct_probe
 
 # The script's command $1: when it is `local` (or, where this Bash saves
 # the options for it, `declare` or `typeset`) with a `-` operand, run inside
-# a function, keep the script's `errtrace` of this moment in the innermost
-# function's frame (a sourced file's frame may lie above it), so that it is
-# the script's again when that frame closes, as Bash puts the option back
-# (see "The script's own `errtrace`"). A second such command in the same
-# function counts only where this Bash saves the options again
+# a function, keep the script's `errtrace` and `functrace` of this moment
+# in the innermost function's frame (a sourced file's frame may lie above
+# it), as two digits, so that they are the script's again when that frame
+# closes, as Bash puts the options back (see "The script's own `errtrace`"
+# and "Where the script's RETURN action runs"). A second such command in
+# the same function counts only where this Bash saves the options again
 # (`_ct_local_dash_last`). `case` patterns, not `=~`, which would overwrite
 # the script's BASH_REMATCH.
 _ct_note_local_options() {
@@ -2594,7 +2606,7 @@ _ct_note_local_options() {
     done
     if (( _ct_i >= 0 )) &&
        { (( _ct_local_dash_last )) || [[ -z "${_ct_frame_opts[_ct_i]-}" ]]; }; then
-        _ct_frame_opts[_ct_i]=$_ct_script_errtrace
+        _ct_frame_opts[_ct_i]=$_ct_script_errtrace$_ct_script_functrace
     fi
     return 0
 }
@@ -2692,7 +2704,9 @@ _ct_err_put_back() {
 # Open a frame: depth $1, name $2, kind $3 (`f` or `s`), opened by the
 # caller's command $4. A function called without the script's `errtrace`
 # puts the script's ERR action aside until its frame closes (see "The
-# script's own `errtrace`"); a sourced file runs with its caller's.
+# script's own `errtrace`"); a sourced file runs with its caller's. The
+# script's `functrace` as the frame is entered decides whether a function
+# inherits the RETURN trap (see "Where the script's RETURN action runs").
 _ct_push_frame() {
     _ct_frame_depths+=("$1")
     _ct_frame_names+=("$2")
@@ -2706,21 +2720,30 @@ _ct_push_frame() {
     fi
     _ct_frame_errs+=("$_ct_aside")
     _ct_frame_opts+=("")
+    _ct_frame_fts+=("$_ct_script_functrace")
 }
+
+# The script's `functrace` when the frame `_ct_pop_frame` closed last was
+# entered (see `_ct_push_frame`).
+_ct_popped_functrace=0
 
 # Close the innermost open frame with status $1.
 _ct_pop_frame() {
     local _ct_last=$(( ${#_ct_frame_depths[@]} - 1 ))
     local _ct_aside=${_ct_frame_errs[_ct_last]-}
     local _ct_opts=${_ct_frame_opts[_ct_last]-}
+    _ct_popped_functrace=${_ct_frame_fts[_ct_last]:-$_ct_script_functrace}
     unset "_ct_frame_depths[$_ct_last]" "_ct_frame_names[$_ct_last]" "_ct_frame_kinds[$_ct_last]" \
-        "_ct_frame_cmds[$_ct_last]" "_ct_frame_errs[$_ct_last]" "_ct_frame_opts[$_ct_last]"
+        "_ct_frame_cmds[$_ct_last]" "_ct_frame_errs[$_ct_last]" "_ct_frame_opts[$_ct_last]" \
+        "_ct_frame_fts[$_ct_last]"
     _ct_deferred_pop=-1
     printf 'RETURN status=%d\n' "$1" >&"$_ct_events_fd"
     # The function ran `local -`: Bash puts its caller's options back, the
-    # script's `errtrace` included (see "The script's own `errtrace`").
+    # script's `errtrace` and `functrace` included (see "The script's own
+    # `errtrace`").
     if [[ -n "$_ct_opts" ]]; then
-        _ct_script_errtrace=$_ct_opts
+        _ct_script_errtrace=${_ct_opts:0:1}
+        _ct_script_functrace=${_ct_opts:1:1}
     fi
     if [[ -n "$_ct_aside" ]]; then
         _ct_err_put_back "$_ct_aside"
@@ -2927,9 +2950,13 @@ _ct_debug_trap() {
     # (see `_ct_recorder_handlers`).
     _ct_trap_line_DEBUG=${BASH_LINENO[0]}
     # The script's `errtrace` after a `set` or `shopt` command, and in a
-    # subshell's first handler (see `_ct_track_errtrace`).
+    # subshell's first handler (see `_ct_track_errtrace`); its `functrace`
+    # after one, and once it is off (see `_ct_track_functrace`).
     if (( _ct_errtrace_probe || BASHPID != _ct_err_scope_pid )) || [[ $- != *E* ]]; then
         _ct_track_errtrace
+    fi
+    if (( _ct_functrace_next >= 0 )) || [[ $- != *T* ]]; then
+        _ct_track_functrace
     fi
 
     # The script's DEBUG action runs only for a command this trap records;
@@ -2937,8 +2964,20 @@ _ct_debug_trap() {
     _ct_run_script_DEBUG=0
     _ct_in_script_debug=0
 
-    # A subshell that is exiting runs no more script commands.
-    (( _ct_subshell_exiting )) && return 0
+    # Whether the last DEBUG trap ran for the same command text: on a Bash
+    # that keeps BASH_COMMAND through a trap action
+    # (`_ct_trap_action_keeps_command`), every command of the action shows
+    # the command that came before the action.
+    local _ct_same_command=0
+    [[ "$BASH_COMMAND" == "$_ct_prev_command" ]] && _ct_same_command=1
+    _ct_prev_command=$BASH_COMMAND
+
+    # A subshell that is exiting runs no more script commands. A file its
+    # EXIT action sources is noted for the RETURN trap (see `_ct_ret_srcs`).
+    if (( _ct_subshell_exiting )); then
+        _ct_ret_note_frame "${#FUNCNAME[@]}" "${FUNCNAME[1]-}"
+        return 0
+    fi
 
     # BASH_SOURCE[0] is the recorder itself when in the trap function
     # BASH_SOURCE[1] is the actual source file being executed. It is unset
@@ -2971,14 +3010,24 @@ _ct_debug_trap() {
     case "$BASH_COMMAND" in
         *declare*|*typeset*|*local*|*readonly*|*export*|*unset*|[\$\"\'\\\`]*)
             _ct_decl_this="$BASH_COMMAND"$'\n'
+            # Some such commands can also give a function the trace
+            # attribute, take it away, or remove a traced function (see
+            # `_ct_function_traced`).
+            _ct_may_retrace "$BASH_COMMAND" && _ct_traced_stale=1
             ;;
     esac
+    # The exit of a function whose RETURN action ran, once a command runs
+    # shallower than it (see "Where the script's RETURN action runs").
+    (( BASHPID == _ct_ret_pid )) || _ct_ret_enter_shell
+    (( _ct_ret_pending >= 0 && _ct_depth < _ct_ret_pending )) && _ct_ret_apply_pending
 
     [[ "$_ct_file" == "" ]] && return 0
 
     # A `set` or `shopt` command, of the script or of one of its trap
     # actions, runs with `errtrace` as the script has it, and the next
-    # handler reads what it left (see "The script's own `errtrace`").
+    # handler reads what it left (see "The script's own `errtrace`"); the
+    # `functrace` its words turn on or off is the script's after it (see
+    # `_ct_note_functrace_command`).
     # An assignment-led command (`X=1 set -E`) is looked at only when it
     # names `set` or `shopt` somewhere: two linear patterns, not one with
     # several `*`, which could backtrack on a long command.
@@ -2996,6 +3045,12 @@ _ct_debug_trap() {
         if (( ! _ct_script_errtrace )); then
             set +o errtrace
         fi
+        # `_ct_is_option_command` leaves the command from its `set` or
+        # `shopt` on in `_ct_cw_rest`, perhaps with a backslash before it.
+        # Read once: the same text seen again by the next DEBUG trap is the
+        # command a trap action came after (see `_ct_same_command`), whose
+        # setting may have changed since (`local -`).
+        (( _ct_same_command )) || _ct_note_functrace_command "${_ct_cw_rest#\\}"
     fi
 
     # A script command: a step a DEBUG trap held back was not one before an
@@ -3007,6 +3062,9 @@ _ct_debug_trap() {
     # record (nor to hand to the script's DEBUG action: see
     # `_ct_begin_script_action`).
     if _ct_in_script_action_command "$_ct_depth" "$_ct_file" "$_ct_line"; then
+        # A file the action sources, for the RETURN trap at its end (see
+        # `_ct_ret_srcs`).
+        _ct_ret_note_frame "$_ct_depth" "${FUNCNAME[1]-}"
         # A `return` of the script's ERR action, at the action's own depth
         # (not one of a function it calls): before Bash 4.4 the function
         # the action returns from ends with the `$?` it runs with (see
@@ -3373,6 +3431,10 @@ _ct_debug_trap() {
         if (( BASHPID != _ct_recorder_pid && _ct_exit_trap_pid != BASHPID )); then
             builtin trap '\_ct_flush_pending' EXIT
             _ct_pend_exit_trap=$BASHPID
+            # The first `trap` command of a subshell may have dropped the
+            # traps it inherited (see `_ct_subshell_trap_reset`), which the
+            # script still has without the recorder.
+            _ct_subshell_traps_dropped && _ct_restore_dropped_traps ""
         fi
     else
         _ct_emit_step "$_ct_file_q" "$_ct_line" "$_ct_command" "$_ct_depth" "$_ct_file"
@@ -3386,6 +3448,7 @@ _ct_debug_trap() {
         _ct_eval_line_DEBUG=$(( _ct_trap_line_DEBUG - _ct_eval_shift ))
         _ct_script_status_DEBUG=$_ct_status
         _ct_in_script_debug=1
+        _ct_script_debug_depth=$_ct_depth
         # Bash runs no DEBUG trap for the commands of the DEBUG action, nor
         # of a function it calls, so nothing tells what they declared: the
         # next step takes a full scan (see "Variable capture").
@@ -3406,6 +3469,9 @@ _ct_err_trap() {
     # See `_ct_debug_trap`.
     if (( _ct_errtrace_probe || BASHPID != _ct_err_scope_pid )) || [[ $- != *E* ]]; then
         _ct_track_errtrace
+    fi
+    if (( _ct_functrace_next >= 0 )) || [[ $- != *T* ]]; then
+        _ct_track_functrace
     fi
     _ct_script_status_ERR=$_ct_status
     local _ct_trapped_cmd
@@ -3556,6 +3622,9 @@ _ct_return_trap() {
     if (( _ct_errtrace_probe || BASHPID != _ct_err_scope_pid )) || [[ $- != *E* ]]; then
         _ct_track_errtrace
     fi
+    if (( _ct_functrace_next >= 0 )) || [[ $- != *T* ]]; then
+        _ct_track_functrace
+    fi
     # The script's RETURN action runs only for a return this function
     # accepts below; every early return leaves it off.
     _ct_run_script_RETURN=0
@@ -3579,31 +3648,53 @@ _ct_return_trap() {
     # Before Bash 4.4 the function ends with the status
     # `_ct_err_action_return_status` gives, not the `return`'s; `$?` here
     # stays what the script's RETURN action sees.
-    local _ct_frame_rc=$_ct_status
+    # Not a file the action sourced that ends (see `_ct_ret_srcs`).
+    local _ct_frame_rc=$_ct_status _ct_src_depth=$(( ${#FUNCNAME[@]} + 1 ))
     if (( _ct_in_script_action && BASHPID == _ct_script_action_pid &&
           ${#FUNCNAME[@]} <= _ct_script_action_depth )) &&
-       [[ "$_ct_script_action_owner" == ERR ]]; then
+       [[ "$_ct_script_action_owner" == ERR && -z "${_ct_ret_srcs[_ct_src_depth]-}" ]]; then
         (( _ct_err_action_return_status >= 0 )) && _ct_frame_rc=$_ct_err_action_return_status
         _ct_end_script_action
     fi
 
-    # The script's RETURN action runs for every return of a script function
-    # or sourced file, recorded or not, with `$?` set back to `_ct_status`.
-    local _ct_has_script_action=0
-    if [[ -n "${_ct_script_traps[RETURN]:-}" ]]; then
-        _ct_has_script_action=1
-    fi
+    # The script's RETURN action runs, with `$?` set back to `_ct_status`,
+    # for a return of a script function or sourced file, recorded or not,
+    # where Bash would run it without the recorder's `functrace` (see
+    # "Where the script's RETURN action runs").
     _ct_script_status_RETURN=$_ct_status
 
     # A function called by one of the script's own trap actions returning, a
-    # function returning in a subshell that is exiting: not recorded.
+    # function returning in a subshell that is exiting: not recorded. It is
+    # a file such an action sourced that ends, instead, when one was seen
+    # open one frame deeper (`_ct_ret_srcs`), and always in the script's
+    # DEBUG action, which runs no DEBUG trap to see one, and where only a
+    # sourced file runs the RETURN trap: a function called there starts
+    # without it, `functrace` or not.
     if (( _ct_in_script_action || _ct_in_script_debug || _ct_subshell_exiting )); then
-        _ct_run_script_RETURN=$_ct_has_script_action
+        local _ct_early_kind=f _ct_early_depth=${#FUNCNAME[@]}
+        if (( _ct_in_script_debug && _ct_early_depth >= _ct_script_debug_depth )) ||
+           [[ -n "${_ct_ret_srcs[_ct_early_depth + 1]-}" ]]; then
+            _ct_early_kind=s
+            _ct_early_depth=$(( _ct_early_depth + 1 ))
+            unset "_ct_ret_srcs[$_ct_early_depth]"
+        fi
+        if (( ${#_ct_ret_depths[@]} || _ct_ret_pending >= 0 )) &&
+           _ct_script_return_runs "$_ct_early_kind" "$_ct_early_depth"; then
+            _ct_run_script_RETURN=1
+        fi
         _ct_eval_line_RETURN=$(( _ct_trap_line_RETURN - _ct_eval_shift ))
         return "$_ct_trap_done"
     fi
     (( _ct_in_return_trap )) && return "$_ct_trap_done"
     _ct_in_return_trap=1
+
+    # Whether the trap action running now holds a script action, and so
+    # goes on after this handler with the check of `_ct_run_script_RETURN`
+    # and `_ct_script_action_end` (see `_ct_compose_trap_action`). Taken
+    # before the script's RETURN trap entries are updated below, which can
+    # install another action for the next return.
+    local _ct_action_tail=0
+    [[ -n "${_ct_script_traps[RETURN]:-}" ]] && _ct_action_tail=1
 
     local _ct_depth=${#FUNCNAME[@]}
     local _ct_n=${#_ct_frame_depths[@]}
@@ -3614,7 +3705,14 @@ _ct_return_trap() {
         _ct_top_name=${_ct_frame_names[_ct_n - 1]}
     fi
 
+    # The frame that returned, for the script's RETURN action: a function at
+    # this depth, unless it is found below to be a sourced file one deeper,
+    # and the script's `functrace` as it was entered, when the recorder
+    # opened its frame (see `_ct_push_frame`).
+    local _ct_ret_kind=f _ct_ret_depth=$_ct_depth _ct_ret_entry_ft=""
     if [[ "$_ct_top_kind" == s ]] && (( _ct_top_depth == _ct_depth + 1 )); then
+        _ct_ret_kind=s
+        _ct_ret_depth=$_ct_top_depth
         # The `source` command that opened the frame has now run, and is the
         # command a trap action that comes next was triggered by: the ERR
         # action of a file that returned non-zero names it, as Bash 4.3 and
@@ -3633,6 +3731,8 @@ _ct_return_trap() {
         _ct_returned_into=$_ct_depth
     elif (( _ct_cmd_depth == _ct_depth && _ct_cmd_hits >= 2 )) &&
          _ct_is_source_command "$_ct_cmd_text"; then
+        _ct_ret_kind=s
+        _ct_ret_depth=$(( _ct_depth + 1 ))
         _ct_prev_depth=$_ct_depth
         _ct_returned_into=$_ct_depth
     elif [[ "$_ct_top_kind" == f && "$_ct_top_name" == "${FUNCNAME[1]}" ]] &&
@@ -3641,6 +3741,7 @@ _ct_return_trap() {
         _ct_pop_frame "$_ct_frame_status_result"
         _ct_prev_depth=$(( _ct_depth - 1 ))
         _ct_returned_into=$_ct_prev_depth
+        _ct_ret_entry_ft=$_ct_popped_functrace
     fi
 
     # The remembered command belonged to the frame that just ended.
@@ -3650,9 +3751,16 @@ _ct_return_trap() {
     _ct_deferred_pop=-1
     _ct_in_return_trap=0
 
-    if (( _ct_has_script_action )); then
+    if (( ${#_ct_ret_depths[@]} || _ct_ret_pending >= 0 )) &&
+       _ct_script_return_runs "$_ct_ret_kind" "$_ct_ret_depth" "$_ct_ret_entry_ft"; then
         _ct_run_script_RETURN=1
         _ct_eval_line_RETURN=$(( _ct_trap_line_RETURN - _ct_eval_shift ))
+        _ct_begin_script_action RETURN
+    elif (( _ct_action_tail )); then
+        # The script's action does not run for this return, but the rest of
+        # the trap action, its check and its end, still runs in the frame
+        # that returned, which is closed by now: the DEBUG trap must take
+        # those commands for the action's, not for a new call of the frame.
         _ct_begin_script_action RETURN
     fi
     return "$_ct_trap_done"
@@ -3685,6 +3793,11 @@ _ct_stop_recording() {
     builtin trap - DEBUG
     builtin trap - RETURN
     builtin trap - ERR
+
+    # Without the DEBUG trap the recorder no longer sees the script's
+    # frames: Bash scopes the script's RETURN action from here on, starting
+    # with the one the script has now.
+    _ct_ret_go_native
 }
 
 # Emit the EXIT event for exit status $1: the event that closes the
@@ -3902,11 +4015,12 @@ _ct_define_exit_function() {
 #   `trap` in POSIX mode (`set -o posix`), where special builtins are found
 #   before functions. A trap of the recorder's replaced that way is reported
 #   at exit (`_ct_report_replaced_traps`).
-# - The script's DEBUG and RETURN actions run under the recorder's
-#   `functrace` and `extdebug`, so they are inherited by functions and
-#   subshells as if the script had run `set -T` itself. Its ERR action runs
-#   only where Bash runs it under the script's own `errtrace` (see "The
-#   script's own `errtrace`").
+# - The script's DEBUG action runs under the recorder's `functrace` and
+#   `extdebug`, so it is inherited by functions and subshells as if the
+#   script had run `set -T` itself. Its RETURN action runs only where Bash
+#   runs it under the script's own `functrace` (see "Where the script's
+#   RETURN action runs"), and its ERR action only where Bash runs it under
+#   the script's own `errtrace` (see "The script's own `errtrace`").
 # - Bash runs the DEBUG trap before the action of every RETURN trap, and
 #   the recorder always has one: the script's DEBUG action also runs once
 #   when each function or sourced file returns.
@@ -4087,6 +4201,749 @@ unset _ct_probe
 # trap inside a DEBUG action, but it runs the ERR trap.
 _ct_in_script_debug=0
 
+# ---------------------------------------------------------------------------
+# Where the script's RETURN action runs
+# ---------------------------------------------------------------------------
+# The recorder turns `functrace` on for its own DEBUG and RETURN traps, so
+# Bash runs the recorder's RETURN trap whenever any function returns. The
+# script's RETURN action, chained into that trap, must still run only where
+# Bash runs it without the recorder: the script behaves as when run directly.
+#
+# Without `functrace`, on entry to a function that does not have the trace
+# attribute (`declare -ft`), Bash saves the RETURN trap and clears it for
+# the function's run, when it is set and not ignored (`trap '' RETURN` is
+# neither saved nor cleared). When the function returns, Bash runs the
+# RETURN trap set at that point (one the function set, or a function it
+# called), and then puts the saved one back, if it saved one. Bash 5 does
+# that only when the function left no trap set (an ignored one counts as
+# set); Bash 4 does it in any case (probed below). A sourced
+# file neither saves nor clears the trap, and with `functrace` on, or for a
+# traced function, nothing is saved or cleared either. So without
+# `functrace`, the action set in a function runs when that function
+# returns, again when each caller that was running at the time returns, and
+# when a sourced file ends; it never runs when a function called after it
+# was set returns. With `functrace` on it runs whenever any function returns.
+# Measured with Bash 4.0, 4.2, 4.3.48, 5.2 and 5.3.
+# See: https://www.gnu.org/software/bash/manual/html_node/Bourne-Shell-Builtins.html#index-trap
+#      https://www.gnu.org/software/bash/manual/html_node/The-Set-Builtin.html (-T)
+#      https://www.gnu.org/software/bash/manual/html_node/Bash-Builtins.html#index-declare (-t)
+#      https://git.savannah.gnu.org/cgit/bash.git/tree/execute_cmd.c (execute_function)
+#
+# The recorder keeps the script's RETURN trap as Bash would have it, by the
+# FUNCNAME depth of the frames as the handlers count them (see
+# `_ct_return_trap`): one entry per frame that set or reset it, outermost
+# first, with strictly increasing depths. Each entry holds the depth of the
+# frame it belongs to, whether it is set (1), ignored (2) or a reset (0),
+# and the action. The innermost entry is the current action, the one
+# `_ct_script_traps[RETURN]` holds, and the ones below it are what the
+# frames between saved on entry. When a frame returns, its entry stays
+# set in its caller (an action outlives the function that set it, as in
+# Bash), unless the frame saved and cleared the trap on entry and puts the
+# saved one back: then the entry goes, and the one below is current again.
+#
+# A frame that does not inherit the trap (a function without the trace
+# attribute, while the script's `functrace` is off) runs the current action
+# only when the action is its own. One that inherits it (a sourced file, a
+# traced function, or any function while the script has `functrace` on)
+# also runs an action set before it started, when every frame between the
+# one the action belongs to and itself inherits the trap too. Bash decides
+# whether a function inherits it when the function is called. The script's
+# `functrace` of that moment is kept in the recorder's frame for the
+# function (`_ct_push_frame`); a frame the recorder did not open (a
+# function one of the script's trap actions calls) is taken with the
+# script's `functrace` as it returns. The trace attribute is looked up as
+# the function returns, which only differs for a function that changes
+# its own attribute while a RETURN action is set outside it.
+_ct_ret_depths=()
+_ct_ret_isset=()
+_ct_ret_actions=()
+
+# The depth of a function whose RETURN action is running, or -1 when there
+# is none. The action runs in the function's context and can set or reset
+# the trap before Bash puts the saved one back, so the frame's exit
+# (`_ct_ret_frame_exit`) is only applied once the action is over: at its
+# end (`_ct_script_action_end`). An action that does not reach its end
+# (one that runs `return`) has it applied at the first DEBUG trap
+# shallower than the function, the next RETURN of a frame that is not
+# deeper, or the next `trap` for RETURN made shallower than it, whichever
+# comes first. Whether the function saved a set trap on entry, which its
+# exit needs, is kept beside it.
+_ct_ret_pending=-1
+_ct_ret_pending_saved=0
+
+# The script's own `functrace` (`_ct_script_functrace`, taken from `$-` as
+# the recorder starts) is read from `$-` once a command turned it off: the
+# recorder keeps the option on for its own traps, and the next of its
+# handlers that finds it off takes it as the script's and turns it on again
+# (`_ct_track_functrace`). That sees `set +T` however it is written (`set
+# +o functrace`, `set +$opt`, `shopt -u extdebug` on Bash 5) and wherever
+# it runs, the script's DEBUG action included.
+#
+# Turning the option on cannot be read that way: it is on already. The way
+# the script's `errtrace` is read (see "The script's own `errtrace`"),
+# with the option turned off for the `set` or `shopt` command so that `$-`
+# shows what the command left, cannot serve here: a
+# subshell started before the next handler (`set -e; ( cmd )`, where Bash
+# runs no DEBUG trap for the subshell itself) would start without the
+# recorder's DEBUG and RETURN traps, and nothing could put them back in it
+# (measured with Bash 4.0, 4.2, 4.3.48, 5.2 and 5.3). So `set -T` and the
+# other commands that turn it on are read from their words, with simple
+# quotes removed (`set -o 'functrace'`, `set "-T"`): see
+# `_ct_note_functrace_command`. An option word made by an expansion
+# (`set -$opt`, `set "${opts[@]}"`) is not seen to turn it on, nor is a
+# command of the script's DEBUG action, for which Bash runs no DEBUG trap.
+#
+# The value a command's words give is the script's from the recorder's
+# next handler on (`_ct_functrace_next`, -1 for none), once the command has
+# run: a function the command is the first of has been entered with the
+# script's `functrace` of before it (see `_ct_push_frame`).
+_ct_functrace_next=-1
+
+# The script's `functrace` after the command that ran last: the value its
+# words gave (`_ct_functrace_next`), and off when the option is off, which
+# only a command of the script's turns off. The option is turned on again
+# for the recorder's traps, but where Bash scopes the script's RETURN action
+# (`_ct_ret_native`): there it stays the script's.
+_ct_track_functrace() {
+    (( _ct_ret_native )) && return 0
+    if (( _ct_functrace_next >= 0 )); then
+        _ct_script_functrace=$_ct_functrace_next
+        _ct_functrace_next=-1
+    fi
+    if [[ $- != *T* ]]; then
+        _ct_script_functrace=0
+        set -o functrace
+    fi
+}
+
+# The script's traced functions as `declare -Ft` lists them, and whether a
+# command that can change them has run since they were listed (see
+# `_ct_function_traced`).
+_ct_traced_listing=""
+_ct_traced_stale=0
+
+# Whether a RETURN trap that a function sets is still set after the
+# function returns, when the function saved another one on entry (1: Bash
+# keeps it and puts the saved one back only when none is set), and whether
+# `shopt -s extdebug` turns `functrace` on and `shopt -u extdebug` turns it
+# off (1), probed as the trap behaviours above are. The probe runs with
+# `functrace` off (the recorder turned it on above) and before the recorder
+# sets any trap. Measured: Bash 4.0, 4.2 and 4.3.48 put the saved trap back
+# and leave `functrace` as it is; 5.2 and 5.3 keep the function's trap and
+# turn `functrace` on and off with `extdebug`.
+# See: https://www.gnu.org/software/bash/manual/html_node/The-Shopt-Builtin.html (extdebug)
+# shellcheck disable=SC2016 # expanded by the probe
+_ct_probe=$(
+    set +o functrace
+    builtin trap ': saved' RETURN
+    _ct_probe_f() {
+        builtin trap ': own' RETURN
+    }
+    _ct_probe_f
+    builtin trap -p RETURN
+    builtin trap - RETURN
+    shopt -u extdebug
+    shopt -s extdebug
+    printf ' flags=%s' "$-"
+)
+_ct_return_trap_kept=0
+[[ "$_ct_probe" == *"': own'"* ]] && _ct_return_trap_kept=1
+_ct_extdebug_traces=0
+[[ "${_ct_probe##* flags=}" == *T* ]] && _ct_extdebug_traces=1
+unset _ct_probe
+
+# Whether the first `trap` command that sets a trap in a subshell (`( ... )`,
+# a pipeline element) also drops the DEBUG and RETURN traps the subshell
+# inherited under `functrace` (1), whatever condition it sets. Bash keeps a
+# parent's trap strings in a subshell until then, and on these releases the
+# builtin frees all of them at that point; later ones keep those of the
+# traps the subshell inherited. Measured: Bash 4.2 and 4.3.48 drop them,
+# 4.0, 5.2 and 5.3 keep them. The recorder's own DEBUG, ERR and RETURN
+# traps go too, and with them its view of the subshell's frames: they are
+# set again (`_ct_restore_dropped_traps`, `_ct_mirror_trap_reset`).
+# See: https://git.savannah.gnu.org/cgit/bash.git/tree/builtins/trap.def?h=bash-4.3 (trap_builtin)
+#      https://git.savannah.gnu.org/cgit/bash.git/tree/trap.c?h=bash-4.3 (free_trap_strings)
+_ct_probe=$(
+    set -o functrace
+    builtin trap ':' DEBUG
+    ( builtin trap ':' USR1; builtin trap -p DEBUG )
+)
+_ct_subshell_trap_reset=0
+[[ -n "$_ct_probe" ]] || _ct_subshell_trap_reset=1
+unset _ct_probe
+
+# Note what the `set` or `shopt` command $1 (its text from the builtin's
+# name on, as `_ct_is_option_command` leaves it) does to the script's own
+# `functrace`, into `_ct_functrace_next`, when its option words are
+# written out: `set -T`, `set -o functrace` and their `+` forms, in a
+# cluster too (`set -eTu`, `set -euo functrace`), `shopt -s -o functrace`
+# and `shopt -u -o functrace`, and `shopt -s extdebug` and
+# `shopt -u extdebug` where they turn `functrace` on and off
+# (`_ct_extdebug_traces`). A word in quotes, or with a backslash, is taken
+# without them, as Bash takes it (`set -o 'functrace'`, `set "-T"`). A word
+# with an expansion (`set -$opt`) is not known: for `set` it ends the
+# option words, and for `shopt` it leaves the command unread. An option the
+# builtin rejects is not seen either. Turning the option on needs this
+# only: a command that turns it off is also seen by `_ct_track_functrace`
+# (see "Where the script's RETURN action runs").
+# See: https://www.gnu.org/software/bash/manual/html_node/The-Set-Builtin.html
+#      https://www.gnu.org/software/bash/manual/html_node/The-Shopt-Builtin.html
+#      https://www.gnu.org/software/bash/manual/html_node/Quoting.html
+_ct_note_functrace_command() {
+    local IFS=' '
+    local _ct_rest=$1 _ct_name _ct_word
+    _ct_name=${_ct_rest%%[[:space:]]*}
+    _ct_rest=${_ct_rest:${#_ct_name}}
+    # The words after the name, with quotes and backslashes removed, but
+    # for one that holds an expansion, which is kept as it is: neither `$`
+    # nor a backquote is part of an option word.
+    local -a _ct_words=()
+    while :; do
+        _ct_rest=${_ct_rest#"${_ct_rest%%[![:space:]]*}"}
+        [[ -n "$_ct_rest" ]] || break
+        _ct_word=${_ct_rest%%[[:space:]]*}
+        _ct_rest=${_ct_rest:${#_ct_word}}
+        case "$_ct_word" in
+            *[\$\`]*) ;;
+            *) _ct_word=${_ct_word//[\'\"\\]/} ;;
+        esac
+        _ct_words+=("$_ct_word")
+    done
+    local _ct_i=0 _ct_n=${#_ct_words[@]} _ct_flags _ct_on
+    if [[ "$_ct_name" == set ]]; then
+        # Option words come first, each a `-` or `+` and option letters;
+        # `-` or `--` ends them, as does the first other word. Each `o`
+        # takes the next word as an option name, unless there is none or it
+        # starts with `-` or `+` (`set -o` alone lists the options).
+        while (( _ct_i < _ct_n )); do
+            _ct_word=${_ct_words[_ct_i]}
+            case "$_ct_word" in
+                *[\$\`]* | - | --) break ;;
+                [-+]?*) ;;
+                *) break ;;
+            esac
+            _ct_on=0
+            [[ "$_ct_word" == -* ]] && _ct_on=1
+            _ct_flags=${_ct_word:1}
+            while [[ -n "$_ct_flags" ]]; do
+                case "$_ct_flags" in
+                    T*) _ct_functrace_next=$_ct_on ;;
+                    o*)
+                        if (( _ct_i + 1 < _ct_n )) && [[ "${_ct_words[_ct_i + 1]}" != [-+]* ]]; then
+                            _ct_i=$(( _ct_i + 1 ))
+                            [[ "${_ct_words[_ct_i]}" == functrace ]] && _ct_functrace_next=$_ct_on
+                        fi
+                        ;;
+                esac
+                _ct_flags=${_ct_flags:1}
+            done
+            _ct_i=$(( _ct_i + 1 ))
+        done
+        return 0
+    fi
+    # `shopt [-pqsu] [-o] [optname ...]`: `-s` sets and `-u` unsets the
+    # options named (both together is an error), `-o` names `set -o`
+    # options; without `-s` or `-u` it only reports.
+    local _ct_set=-1 _ct_long=0
+    while (( _ct_i < _ct_n )); do
+        _ct_word=${_ct_words[_ct_i]}
+        case "$_ct_word" in
+            *[\$\`]*) return 0 ;;
+            --) _ct_i=$(( _ct_i + 1 )); break ;;
+            -?*) ;;
+            *) break ;;
+        esac
+        _ct_flags=${_ct_word:1}
+        while [[ -n "$_ct_flags" ]]; do
+            case "$_ct_flags" in
+                s*) (( _ct_set == 0 )) && return 0; _ct_set=1 ;;
+                u*) (( _ct_set == 1 )) && return 0; _ct_set=0 ;;
+                o*) _ct_long=1 ;;
+            esac
+            _ct_flags=${_ct_flags:1}
+        done
+        _ct_i=$(( _ct_i + 1 ))
+    done
+    (( _ct_set >= 0 )) || return 0
+    for (( ; _ct_i < _ct_n; _ct_i++ )); do
+        _ct_word=${_ct_words[_ct_i]}
+        if (( _ct_long )); then
+            [[ "$_ct_word" == functrace ]] && _ct_functrace_next=$_ct_set
+        elif (( _ct_extdebug_traces )) && [[ "$_ct_word" == extdebug ]]; then
+            _ct_functrace_next=$_ct_set
+        fi
+    done
+    return 0
+}
+
+# Status 0 when the function named $1 has the trace attribute. The traced
+# functions are listed with `declare -Ft`, which every supported Bash
+# answers (4.0 and 4.2 reject `declare -Fp <name>`), and listed again only
+# once a command that can give or take the attribute has run
+# (`_ct_traced_stale`, set by the DEBUG trap: see `_ct_may_retrace`). The
+# listing is written to a file in the scratch directory and read back, as
+# `_ct_canonical_text` does, rather than taken from a command substitution,
+# which would fork a subshell for it; only a file that cannot be written
+# makes it a command substitution.
+_ct_function_traced() {
+    if (( _ct_traced_stale )); then
+        _ct_traced_stale=0
+        local _ct_out="$_ct_scratch_dir/traced.$BASHPID"
+        _ct_traced_listing=""
+        if { \builtin declare -Ft >| "$_ct_out"; } 2>/dev/null; then
+            # `read` returns 1 at the end of the file, which it reads whole.
+            { IFS= read -r -d '' _ct_traced_listing < "$_ct_out"; } 2>/dev/null || :
+        else
+            _ct_traced_listing=$(\builtin declare -Ft 2>/dev/null)
+            # Run by the RETURN handler (see `_ct_comsub_dangles`).
+            _ct_forget_comsub
+        fi
+    fi
+    [[ -n "$_ct_traced_listing" && $'\n'"$_ct_traced_listing"$'\n' == *" $1"$'\n'* ]]
+}
+
+# Status 0 when the command $1, as BASH_COMMAND shows it, which the DEBUG
+# trap took for one that may declare a variable (see `_ct_decl_this`), can
+# also change which functions have the trace attribute: `declare`,
+# `typeset` or `local` with an option word that holds a `t` (`-ft`, `+t`,
+# `-f -t`), `unset` (of a traced function), or a command whose name is an
+# expansion or quoted, which could be any of them. `export` and `readonly`
+# take no `t`, and a function defined again keeps the attribute. Matched as
+# text: a match too many costs one listing (see `_ct_function_traced`).
+_ct_may_retrace() {
+    case "$1" in
+        [\$\"\'\\\`]* | *unset*) return 0 ;;
+        *declare* | *typeset* | *local*) ;;
+        *) return 1 ;;
+    esac
+    local _ct_rest=$1
+    while [[ "$_ct_rest" == *[[:space:]][-+]* ]]; do
+        _ct_rest=${_ct_rest#*[[:space:]][-+]}
+        [[ "${_ct_rest%%[[:space:]]*}" == *t* ]] && return 0
+    done
+    return 1
+}
+
+# The script's `functrace` when the open frame at depth $1 was entered, into
+# `_ct_entry_functrace`: as the recorder's frame for it holds it (see
+# `_ct_push_frame`), or, for a frame the recorder did not open (a function
+# that one of the script's trap actions called), the script's `functrace`
+# now.
+_ct_entry_functrace=0
+_ct_frame_entry_functrace() {
+    local _ct_i=$(( ${#_ct_frame_depths[@]} - 1 ))
+    _ct_entry_functrace=$_ct_script_functrace
+    while (( _ct_i >= 0 )); do
+        if (( _ct_frame_depths[_ct_i] <= $1 )); then
+            if (( _ct_frame_depths[_ct_i] == $1 )); then
+                _ct_entry_functrace=${_ct_frame_fts[_ct_i]:-$_ct_script_functrace}
+            fi
+            return 0
+        fi
+        _ct_i=$(( _ct_i - 1 ))
+    done
+    return 0
+}
+
+# Status 0 when every frame at depths $2 to $3 inherits the RETURN trap: a
+# sourced file (Bash names its frame `source` on FUNCNAME, for `.` too), a
+# function entered while the script had `functrace` on (see
+# `_ct_frame_entry_functrace`), or a traced one. $1 is the FUNCNAME index of
+# depth 0 in the caller, so that depth k is FUNCNAME[$1 + 1 - k] here.
+_ct_ret_frames_inherit() {
+    local _ct_base=$1 _ct_k _ct_name
+    for (( _ct_k = $2; _ct_k <= $3; _ct_k++ )); do
+        _ct_name=${FUNCNAME[_ct_base + 1 - _ct_k]-}
+        [[ "$_ct_name" == source ]] && continue
+        _ct_frame_entry_functrace "$_ct_k"
+        (( _ct_entry_functrace )) && continue
+        _ct_function_traced "$_ct_name" || return 1
+    done
+    return 0
+}
+
+# The shell the entries belong to. A subshell (`( ... )`, `$( ... )`, a
+# pipeline element) gets a copy of them, but without `functrace` Bash does
+# not let a subshell inherit the RETURN trap at all: there it starts with
+# none, even when the subshell turns `functrace` on afterwards. So the
+# first DEBUG trap of a subshell (or its first RETURN or `trap` for RETURN,
+# whichever comes first) clears the copy, unless the script has `functrace`
+# on (`_ct_ret_enter_shell`).
+# See: https://www.gnu.org/software/bash/manual/html_node/The-Set-Builtin.html (-T)
+_ct_ret_pid=$BASHPID
+
+_ct_ret_enter_shell() {
+    _ct_ret_pid=$BASHPID
+    (( _ct_script_functrace )) && return 0
+    _ct_ret_depths=()
+    _ct_ret_isset=()
+    _ct_ret_actions=()
+    _ct_ret_pending=-1
+}
+
+# Once recording has stopped, for the script's EXIT action, the recorder
+# runs no DEBUG trap (see `_ct_stop_recording`), and so no longer sees the
+# script's frames: nothing tells a file that ends from a function that
+# returns. From then on Bash scopes the script's RETURN action itself (1).
+# The script's own `functrace` is the shell's again, and Bash's RETURN trap
+# is what the script set: its action, with a handler before it that leaves
+# out the returns of the recorder's own functions (`_ct_ret_native_trap`);
+# ignored; or none. Each action set this way gets a number, under which
+# its text is kept, and the trap names it: the trap Bash saves as a
+# function is entered, and puts back as it returns, then runs the action
+# it had.
+#
+# The shadow `trap`, and `_ct_install_trap`, which sets the trap for it,
+# get the trace attribute: without it, a function saves the trap as it is
+# entered and puts the saved one back as it returns, over the one the
+# script just set on Bash 4, and over a reset on Bash 5.
+# See: https://www.gnu.org/software/bash/manual/html_node/Bash-Builtins.html#index-declare (-t)
+_ct_ret_native=0
+_ct_ret_native_texts=()
+_ct_ret_native_evals=()
+
+# Hand the script's RETURN action, as it is now, over to Bash (see
+# `_ct_ret_native`).
+_ct_ret_go_native() {
+    (( _ct_ret_native )) && return 0
+    _ct_track_functrace
+    (( BASHPID == _ct_ret_pid )) || _ct_ret_enter_shell
+    (( _ct_ret_pending >= 0 )) && _ct_ret_apply_pending
+    _ct_ret_native=1
+    builtin declare -ft trap _ct_install_trap
+    (( _ct_script_functrace )) || set +o functrace
+    _ct_ret_restore_current
+}
+
+# Status 0 when Bash no longer has one of the recorder's DEBUG, ERR and
+# RETURN traps but for condition $1 (if given) in this subshell, on a Bash
+# whose first `trap` command in a subshell drops them all
+# (`_ct_subshell_trap_reset`). Asked after each command that can be that
+# first one, once per subshell. Bash's listing is written to a file in the
+# scratch directory and read back, as `_ct_function_traced` does, rather
+# than taken from a command substitution; each of the recorder's traps is
+# one line of it, which ends with the condition's name.
+_ct_trap_reset_pid=0
+# Set (as a local) while the shadow `trap` runs a command of the script's.
+_ct_trap_command_running=0
+_ct_subshell_traps_dropped() {
+    (( _ct_subshell_trap_reset )) || return 1
+    # Once recording has stopped Bash's traps are the script's own (see
+    # `_ct_ret_native`), dropped as Bash drops them without the recorder;
+    # the recorder's DEBUG and ERR traps stay removed.
+    (( ! _ct_ret_native )) || return 1
+    (( BASHPID != _ct_recorder_pid && BASHPID != _ct_trap_reset_pid )) || return 1
+    _ct_trap_reset_pid=$BASHPID
+    local _ct_out="$_ct_scratch_dir/traps.$BASHPID" _ct_listing="" _ct_sig
+    if { \builtin trap -p DEBUG ERR RETURN >| "$_ct_out"; } 2>/dev/null; then
+        # `read` returns 1 at the end of the file, which it reads whole.
+        { IFS= read -r -d '' _ct_listing < "$_ct_out"; } 2>/dev/null || :
+    else
+        _ct_listing=$(\builtin trap -p DEBUG ERR RETURN 2>/dev/null)$'\n'
+        # See `_ct_comsub_dangles`.
+        _ct_forget_comsub
+    fi
+    for _ct_sig in DEBUG ERR RETURN; do
+        [[ "$_ct_sig" != "${1-}" && -n "${_ct_installed_traps[$_ct_sig]-}" ]] || continue
+        [[ "$_ct_listing" == *" $_ct_sig"$'\n'* ]] || return 0
+    done
+    return 1
+}
+
+# Set the recorder's DEBUG, ERR and RETURN traps again but for condition $1,
+# after Bash dropped them at a `trap` command of the recorder's own, which
+# the script does not run without the recorder (see
+# `_ct_subshell_trap_reset`): the script keeps every action it had.
+_ct_restore_dropped_traps() {
+    local _ct_sig
+    for _ct_sig in DEBUG ERR RETURN; do
+        [[ "$_ct_sig" != "$1" && -n "${_ct_installed_traps[$_ct_sig]-}" ]] || continue
+        builtin trap -- "${_ct_installed_traps[$_ct_sig]}" "$_ct_sig"
+    done
+}
+
+# The script's `trap` command, which the shadow `trap` ran in the frame at
+# depth $1, dropped every trap the subshell inherited, as it does without
+# the recorder (see `_ct_subshell_trap_reset`): the script's DEBUG, ERR and
+# RETURN actions are reset there, as by `trap -` before the command, but
+# for the conditions the command set itself ($2 ...), and the recorder's
+# traps are set again. A function that saved the script's action as it was
+# entered still puts it back as it returns, as Bash does.
+_ct_mirror_trap_reset() {
+    local _ct_depth=$1 _ct_sig
+    shift
+    for _ct_sig in DEBUG ERR RETURN; do
+        if [[ " $* " != *" $_ct_sig "* ]]; then
+            [[ "$_ct_sig" == RETURN ]] && _ct_ret_note_setting "$_ct_depth" reset ""
+            unset "_ct_script_traps[$_ct_sig]"
+        fi
+        _ct_install_trap "$_ct_sig"
+    done
+}
+
+# The handler that Bash's RETURN trap runs before the script's action
+# number $1 where Bash scopes the action itself (see `_ct_ret_native`): the
+# action runs, with `$?` set back, unless one of the recorder's functions
+# returned (the shadow `trap`, which has the trace attribute, among them).
+# The action Bash runs is the script's current one again, should Bash have
+# put it back as a function returned.
+_ct_ret_native_trap() {
+    _ct_script_status_RETURN=$?
+    _ct_eval_line_RETURN=$(( BASH_LINENO[0] - _ct_eval_shift ))
+    local _ct_slot=$1
+    _ct_script_traps[RETURN]=${_ct_ret_native_texts[_ct_slot]}
+    _ct_run_script_RETURN=1
+    if [[ "${BASH_SOURCE[1]-}" == "$_ct_recorder_file" ]]; then
+        case ${FUNCNAME[1]-} in
+            trap | exit | _ct_*) _ct_run_script_RETURN=0 ;;
+        esac
+    fi
+    return 0
+}
+
+# Make `_ct_script_traps[RETURN]` the action of the trap Bash has now,
+# where Bash scopes it (see `_ct_ret_native`), for the shadow `trap` to
+# list it: Bash puts a saved trap back as a function returns, which no
+# handler sees. $1 is a file that holds what `trap -p RETURN` printed where
+# the trap is the script's: in a function that has the trace attribute, as
+# the shadow `trap` has then. Not here: Bash enters this function with the
+# trap saved and cleared. Nor in a command substitution, which has it under
+# `functrace` only. A trap of the recorder's is known by the number it
+# names; another, set where the shadow `trap` does not see it (`builtin
+# trap`), is the script's as Bash prints it.
+_ct_ret_native_sync() {
+    local _ct_line=""
+    # `read` returns 1 at the end of the file, which it reads whole.
+    { IFS= read -r -d '' _ct_line < "$1"; } 2>/dev/null || :
+    case $_ct_line in
+        '')
+            unset '_ct_script_traps[RETURN]'
+            ;;
+        "trap -- '\\_ct_ret_native_trap "*)
+            local _ct_slot=${_ct_line#"trap -- '\\_ct_ret_native_trap "}
+            _ct_slot=${_ct_slot%%;*}
+            case $_ct_slot in
+                '' | *[!0-9]*) ;;
+                *) [[ -z "${_ct_ret_native_texts[_ct_slot]+set}" ]] ||
+                       _ct_script_traps[RETURN]=${_ct_ret_native_texts[_ct_slot]} ;;
+            esac
+            ;;
+        *)
+            # `trap -p` prints `trap -- 'action' RETURN`, quoted for reuse
+            # as input (see `_ct_trap_action_of`).
+            local -a _ct_words
+            eval "_ct_words=($_ct_line)"
+            _ct_script_traps[RETURN]=${_ct_words[2]-}
+            ;;
+    esac
+    return 0
+}
+
+# The files one of the script's ERR or RETURN actions, or the EXIT action
+# of a subshell that is exiting, has sourced and that have not ended yet, by
+# the FUNCNAME depth of their frame (1 at that index). The recorder opens no
+# frame for the commands of those actions, and the RETURN trap that Bash
+# runs as such a file ends comes after Bash has removed the file's frame:
+# at the depth of the frame that sourced it, where it looks like a return
+# of that frame. The DEBUG trap notes each frame such a command runs in
+# (`_ct_ret_note_frame`), and the RETURN trap one deeper than itself is
+# taken for the file's (see `_ct_return_trap`). Kept for the duration of an
+# action (`_ct_begin_script_action`, `_ct_end_script_action`). The
+# script's DEBUG action runs no DEBUG trap: there the RETURN trap is taken
+# for a sourced file's at the depth the action runs at
+# (`_ct_script_debug_depth`) or deeper.
+_ct_ret_srcs=()
+_ct_script_debug_depth=0
+
+# Note, for a command at FUNCNAME depth $1 whose frame is named $2 (`source`
+# for a sourced file), which frames are open: the one at $1 is a sourced
+# file or not, and none is deeper than $1 + 1 (see `_ct_ret_srcs`). A file
+# one deeper stays noted: Bash runs a DEBUG trap at the depth of the frame
+# that sourced it just before the RETURN trap at its end, with no command
+# run since.
+_ct_ret_note_frame() {
+    local _ct_d=$1 _ct_k
+    for _ct_k in ${_ct_ret_srcs[@]+"${!_ct_ret_srcs[@]}"}; do
+        if (( _ct_k > _ct_d + 1 )); then
+            unset "_ct_ret_srcs[$_ct_k]"
+        fi
+    done
+    if [[ "$2" == source ]]; then
+        _ct_ret_srcs[_ct_d]=1
+    else
+        unset "_ct_ret_srcs[$1]"
+    fi
+}
+
+# The array tests below keep each subscript that can be negative out of an
+# arithmetic `&&`: Bash 4.0 and 4.2 evaluate the subscript of a
+# short-circuited operand too, and report "bad array subscript". Numbers
+# passed as arguments are quoted, so that the script's IFS (which may hold
+# digits) cannot split them, and a subscript names a variable instead of
+# expanding one (`${a[k]}`, not `${a[$1]}`): Bash 4.0, 4.2 and 4.3 split
+# the expansions in a subscript with IFS too (measured; 5.2 and 5.3 do
+# not).
+
+# Remove entry $1 of the script's RETURN trap entries.
+_ct_ret_drop() {
+    unset "_ct_ret_depths[$1]" "_ct_ret_isset[$1]" "_ct_ret_actions[$1]"
+    _ct_ret_depths=(${_ct_ret_depths[@]+"${_ct_ret_depths[@]}"})
+    _ct_ret_isset=(${_ct_ret_isset[@]+"${_ct_ret_isset[@]}"})
+    _ct_ret_actions=(${_ct_ret_actions[@]+"${_ct_ret_actions[@]}"})
+}
+
+# Take the entries of frames deeper than depth $1 as the frame at $1's: those
+# frames have returned without their exit being applied here. The innermost
+# such entry stays current, and the ones it covers go.
+_ct_ret_collapse_to() {
+    local _ct_top=$(( ${#_ct_ret_depths[@]} - 1 ))
+    (( _ct_top >= 0 )) || return 0
+    (( _ct_ret_depths[_ct_top] > $1 )) || return 0
+    _ct_ret_depths[_ct_top]=$1
+    while (( _ct_top > 0 )); do
+        (( _ct_ret_depths[_ct_top - 1] >= $1 )) || break
+        _ct_ret_drop "$(( _ct_top - 1 ))"
+        _ct_top=$(( _ct_top - 1 ))
+    done
+    return 0
+}
+
+# Make the innermost entry the script's current RETURN action again, after
+# the one above it went, and install the trap with it: set (an ignored
+# trap's action is empty), or reset.
+_ct_ret_restore_current() {
+    local _ct_top=$(( ${#_ct_ret_depths[@]} - 1 )) _ct_set=0
+    if (( _ct_top >= 0 )); then
+        _ct_set=${_ct_ret_isset[_ct_top]}
+    fi
+    if (( _ct_set )); then
+        _ct_script_traps[RETURN]=${_ct_ret_actions[_ct_top]}
+    else
+        unset '_ct_script_traps[RETURN]'
+    fi
+    _ct_install_trap RETURN
+}
+
+# The frame at depth $1 has returned. $2 is 1 when it saved a set trap on
+# entry (a function that does not inherit the trap, called while one was
+# set and not ignored), which Bash puts back as it returns: Bash 4 in any
+# case, Bash 5 only when the frame left none set (a reset), not over one it
+# set or ignored (`_ct_return_trap_kept`). The frame's entry then goes, and
+# the one below is current again; otherwise the entry stays set, ignored or
+# reset in the frame's caller, over the caller's own entry.
+_ct_ret_frame_exit() {
+    local _ct_d=$1
+    (( ${#_ct_ret_depths[@]} )) || return 0
+    _ct_ret_collapse_to "$_ct_d"
+    local _ct_top=$(( ${#_ct_ret_depths[@]} - 1 ))
+    (( _ct_ret_depths[_ct_top] == _ct_d )) || return 0
+    if (( $2 )) && { (( ! _ct_return_trap_kept )) || (( _ct_ret_isset[_ct_top] == 0 )); }; then
+        _ct_ret_drop "$_ct_top"
+        _ct_ret_restore_current
+        return 0
+    fi
+    _ct_ret_depths[_ct_top]=$(( _ct_d - 1 ))
+    if (( _ct_top > 0 )) && (( _ct_ret_depths[_ct_top - 1] == _ct_d - 1 )); then
+        _ct_ret_drop "$(( _ct_top - 1 ))"
+    fi
+    return 0
+}
+
+# Apply the exit of the function whose RETURN action ran (`_ct_ret_pending`).
+_ct_ret_apply_pending() {
+    local _ct_d=$_ct_ret_pending
+    _ct_ret_pending=-1
+    _ct_ret_frame_exit "$_ct_d" "$_ct_ret_pending_saved"
+}
+
+# The script set its RETURN trap (`$2` = assign, with action $3, empty to
+# ignore it) or reset it (`$2` = reset) in the frame at depth $1 (see the
+# `trap` function). The setting replaces the frame's own entry, and those of
+# frames deeper than it, which have returned. A reset with nothing below it
+# clears nothing, and leaves no entry.
+_ct_ret_note_setting() {
+    (( BASHPID == _ct_ret_pid )) || _ct_ret_enter_shell
+    (( _ct_ret_pending >= 0 && $1 < _ct_ret_pending )) && _ct_ret_apply_pending
+    local _ct_n=${#_ct_ret_depths[@]}
+    while (( _ct_n > 0 )); do
+        (( _ct_ret_depths[_ct_n - 1] >= $1 )) || break
+        _ct_n=$(( _ct_n - 1 ))
+        unset "_ct_ret_depths[$_ct_n]" "_ct_ret_isset[$_ct_n]" "_ct_ret_actions[$_ct_n]"
+    done
+    if [[ "$2" == reset ]]; then
+        (( _ct_n )) || return 0
+        _ct_ret_depths[_ct_n]=$1
+        _ct_ret_isset[_ct_n]=0
+        _ct_ret_actions[_ct_n]=""
+    else
+        _ct_ret_depths[_ct_n]=$1
+        _ct_ret_isset[_ct_n]=1
+        [[ -n "$3" ]] || _ct_ret_isset[_ct_n]=2
+        _ct_ret_actions[_ct_n]=$3
+    fi
+    return 0
+}
+
+# Whether the script's RETURN action runs for the return of a frame of kind
+# $1 (`f` for a function, `s` for a sourced file) at depth $2, as Bash runs
+# it without the recorder's `functrace`; then the frame's exit, applied now
+# or, when the action runs in the function's own context, once it is over
+# (`_ct_ret_pending`). $3, when given, is the script's `functrace` as the
+# function was entered (see `_ct_push_frame`); otherwise its `functrace`
+# now stands for it. Called by `_ct_return_trap` only, which the FUNCNAME
+# offsets below rely on: FUNCNAME[2] is the returning function (for a
+# sourced file, whose entry Bash has removed by now, the frame that sourced
+# it), and depth k is FUNCNAME[base - k].
+_ct_script_return_runs() {
+    local _ct_kind=$1 _ct_d=$2 _ct_entry_ft=${3:-$_ct_script_functrace}
+    local _ct_base=$(( ${#FUNCNAME[@]} + 1 ))
+    (( BASHPID == _ct_ret_pid )) || _ct_ret_enter_shell
+    # A function whose RETURN action ran has returned by now: this frame is
+    # not one its action called, which would be deeper.
+    (( _ct_ret_pending >= 0 && _ct_d <= _ct_ret_pending )) && _ct_ret_apply_pending
+    (( ${#_ct_ret_depths[@]} )) || return 1
+    _ct_ret_collapse_to "$_ct_d"
+    local _ct_top=$(( ${#_ct_ret_depths[@]} - 1 ))
+    local _ct_owner=${_ct_ret_depths[_ct_top]} _ct_isset=${_ct_ret_isset[_ct_top]}
+    local _ct_inherits=1
+    if [[ "$_ct_kind" == f ]] && (( ! _ct_entry_ft )); then
+        _ct_function_traced "${FUNCNAME[2]-}" || _ct_inherits=0
+    fi
+    # Only a set trap runs; an ignored one (`trap '' RETURN`) runs nothing.
+    local _ct_runs=0
+    if (( _ct_isset == 1 )); then
+        if (( _ct_owner == _ct_d )); then
+            _ct_runs=1
+        elif (( _ct_inherits )) &&
+             _ct_ret_frames_inherit "$_ct_base" "$(( _ct_owner + 1 ))" "$(( _ct_d - 1 ))"; then
+            _ct_runs=1
+        fi
+    fi
+    [[ -n "${_ct_script_traps[RETURN]:-}" ]] || _ct_runs=0
+    # Whether this function saved a set trap on entry, which Bash puts back
+    # as it returns (see `_ct_ret_frame_exit`): it does not inherit the
+    # trap, and the trap at its call was set and not ignored. That is the
+    # entry below its own, when every frame between that entry's frame and
+    # this one inherits the trap too (one that does not would have cleared
+    # it). Bash saves an ignored trap, or none, not at all, and puts nothing
+    # back then.
+    local _ct_saved=0
+    if (( ! _ct_inherits && _ct_owner == _ct_d && _ct_top > 0 )) &&
+       (( _ct_ret_isset[_ct_top - 1] == 1 )) &&
+       _ct_ret_frames_inherit "$_ct_base" "$(( _ct_ret_depths[_ct_top - 1] + 1 ))" "$(( _ct_d - 1 ))"; then
+        _ct_saved=1
+    fi
+    if (( _ct_runs )) && [[ "$_ct_kind" == f ]]; then
+        _ct_ret_pending=$_ct_d
+        _ct_ret_pending_saved=$_ct_saved
+    else
+        # A sourced file's action runs in the caller's context, after the
+        # file's frame is gone: its exit comes first.
+        _ct_ret_frame_exit "$_ct_d" "$_ct_saved"
+    fi
+    (( _ct_runs ))
+}
+
 # Start the script's action for condition $1: what runs until it ends is not
 # recorded. A nested action (ERR inside a RETURN action) leaves the outer
 # one in charge. Called by the handler (`_ct_err_trap`, `_ct_return_trap`)
@@ -4101,6 +4958,7 @@ _ct_in_script_debug=0
 _ct_begin_script_action() {
     (( _ct_in_script_action )) && return 0
     _ct_in_script_action=1
+    _ct_ret_srcs=()
     _ct_script_action_owner="$1"
     # The caller's depth: this function's own frame is not counted.
     _ct_script_action_depth=$(( ${#FUNCNAME[@]} - 1 ))
@@ -4119,6 +4977,7 @@ _ct_begin_script_action() {
 
 _ct_end_script_action() {
     _ct_in_script_action=0
+    _ct_ret_srcs=()
     _ct_action_leaving=0
     _ct_loop_msg=x
     _ct_script_action_owner=""
@@ -4144,6 +5003,14 @@ _ct_script_action_end() {
         _ct_in_script_debug=0
     elif [[ "$_ct_script_action_owner" == "$1" ]]; then
         _ct_end_script_action
+    fi
+    # The function whose RETURN action this was is about to return: its
+    # exit can be applied now. Here, rather than in the DEBUG trap that
+    # would otherwise apply it, because Bash 4 puts back the RETURN trap
+    # of the functions the DEBUG trap calls when they return, so a trap
+    # installed from there would not stay (see `_ct_ret_pending`).
+    if [[ "$1" == RETURN ]] && (( _ct_ret_pending >= 0 )); then
+        _ct_ret_apply_pending
     fi
     # The last command before the `return`, where Bash 4.2 takes `$?`
     # after an ERR action from (see `_ct_err_status_lost`): the status the
@@ -4217,6 +5084,11 @@ _ct_in_script_action_command() {
         return 1
     fi
     (( $1 == _ct_script_action_depth )) || return 0
+    # The DEBUG trap Bash runs at the action's depth just before the RETURN
+    # trap at the end of a file the action sourced, with the file's last
+    # command (see `_ct_ret_srcs`).
+    local _ct_src_depth=$(( $1 + 1 ))
+    [[ -n "${_ct_ret_srcs[_ct_src_depth]-}" ]] && return 0
     # shellcheck disable=SC2016 # the recorder's own command texts
     case "$BASH_COMMAND" in
         "\\_ct_script_action_end $_ct_script_action_owner" | '\_ct_set_status '* | '(( _ct_run_script_'* | \
@@ -4399,7 +5271,16 @@ _ct_compose_trap_action() {
         _ct_orelse=' || \:'
     fi
     _ct_script_eval[$_ct_sig]="${_ct_prologue}${_ct_script_traps[$_ct_sig]}${_ct_epilog}"
-    _ct_reply="${_ct_handler}; (( _ct_run_script_${_ct_sig} )) && LINENO=\$_ct_eval_line_${_ct_sig} && \\builtin eval \"\${_ct_script_eval[${_ct_sig}]}\"${_ct_orelse}; \\_ct_script_action_end ${_ct_sig}${_ct_recorder_finishers[$_ct_sig]-}"
+    # Where Bash scopes the script's RETURN action, the trap names the
+    # action by its number (see `_ct_ret_native`).
+    if [[ "$_ct_sig" == RETURN ]] && (( _ct_ret_native )); then
+        local _ct_n=${#_ct_ret_native_evals[@]}
+        _ct_ret_native_evals[_ct_n]=${_ct_script_eval[RETURN]}
+        _ct_ret_native_texts[_ct_n]=${_ct_script_traps[RETURN]}
+        _ct_reply="\\_ct_ret_native_trap ${_ct_n}; (( _ct_run_script_RETURN )) && LINENO=\$_ct_eval_line_RETURN && \\builtin eval \"\${_ct_ret_native_evals[${_ct_n}]}\"${_ct_orelse}; \\_ct_script_action_end RETURN"
+        return 0
+    fi
+    _ct_reply="${_ct_handler};(( _ct_run_script_${_ct_sig} )) && LINENO=\$_ct_eval_line_${_ct_sig} && \\builtin eval \"\${_ct_script_eval[${_ct_sig}]}\"${_ct_orelse}; \\_ct_script_action_end ${_ct_sig}${_ct_recorder_finishers[$_ct_sig]-}"
 }
 
 # Install the recorder's trap for condition $1, with the script's action
@@ -4412,6 +5293,19 @@ _ct_install_trap() {
     _ct_script_trap_breaks_out[$1]=""
     _ct_script_trap_breaks_in[$1]=""
     _ct_script_trap_open[$1]=0
+    # Where Bash scopes the script's RETURN action (see `_ct_ret_native`),
+    # Bash's RETURN trap is ignored or reset when the script's is, rather
+    # than set to the handler alone: whether it is set decides what Bash
+    # saves as a function is entered and puts back as it returns.
+    if [[ "$1" == RETURN ]] && (( _ct_ret_native )) && [[ -z "${_ct_script_traps[RETURN]:-}" ]]; then
+        _ct_installed_traps[RETURN]=""
+        if [[ -n "${_ct_script_traps[RETURN]+x}" ]]; then
+            builtin trap '' RETURN
+        else
+            builtin trap - RETURN
+        fi
+        return 0
+    fi
     if [[ -n "${_ct_script_traps[$1]:-}" ]]; then
         # The DEBUG trap is set aside while the action is read: Bash would
         # run it before every command of the functions that read it (see
@@ -4452,6 +5346,12 @@ _ct_install_trap() {
     _ct_compose_trap_action "$1"
     _ct_installed_traps[$1]="$_ct_reply"
     builtin trap -- "$_ct_reply" "$1"
+    # That may have been the first `trap` command of a subshell, which
+    # drops the others (see `_ct_subshell_trap_reset`). The shadow `trap`
+    # sees to a command of the script's as a whole.
+    if (( ! _ct_trap_command_running )) && _ct_subshell_traps_dropped "$1"; then
+        _ct_restore_dropped_traps "$1"
+    fi
     if [[ "$1" == ERR ]]; then
         # The action the trap now runs, which runs in this shell even where
         # the parent's was hidden (see "The script's own `errtrace`").
@@ -4506,10 +5406,14 @@ _ct_virtual_condition() {
 # condition $1, one the recorder keeps: the script's own action. Should the
 # recorder's trap have been replaced behind its back, what Bash really has.
 _ct_print_script_trap() {
-    if ! _ct_trap_is_recorders "$1"; then
-        # shellcheck disable=SC2064 # $2 is the -p or -P option, not an action
-        builtin trap "$2" "$1"
-        return
+    # Where Bash scopes the script's RETURN action, the action is the one
+    # `_ct_ret_native_sync` read: Bash's RETURN trap is not seen in here.
+    if [[ "$1" != RETURN ]] || (( ! _ct_ret_native )); then
+        if ! _ct_trap_is_recorders "$1"; then
+            # shellcheck disable=SC2064 # $2 is the -p or -P option, not an action
+            builtin trap "$2" "$1"
+            return
+        fi
     fi
     [[ -n "${_ct_script_traps[$1]+x}" ]] || return 0
     if [[ "$2" == -P ]]; then
@@ -4641,6 +5545,15 @@ trap() {
 
     # Listing.
     if (( _ct_list || $# == 0 )); then
+        if (( _ct_ret_native )); then
+            # Here the RETURN trap is the script's (see
+            # `_ct_ret_native_sync`). Without a scratch directory the
+            # action last set or run is listed.
+            local _ct_native_out="$_ct_scratch_dir/return.$BASHPID"
+            if { \builtin trap -p RETURN >| "$_ct_native_out"; } 2>/dev/null; then
+                _ct_ret_native_sync "$_ct_native_out"
+            fi
+        fi
         if (( $# == 0 )); then
             if [[ "$_ct_popt" == -P ]]; then
                 _ct_builtin_trap "${_ct_args[@]}" || return
@@ -4699,6 +5612,10 @@ trap() {
     # conditions the recorder keeps are set even then, as the builtin sets
     # the valid conditions of a list with an invalid one.
     local _ct_rc=0
+    # This command may be the first `trap` command of a subshell, which
+    # drops every trap the subshell inherited; that is seen to once the
+    # command is done (`_ct_mirror_trap_reset`), not by `_ct_install_trap`.
+    local _ct_trap_command_running=1
     if (( ${#_ct_others[@]} > 0 )); then
         if [[ "$_ct_mode" == reset ]]; then
             _ct_builtin_trap - "${_ct_others[@]}" || _ct_rc=$?
@@ -4707,6 +5624,13 @@ trap() {
         fi
     fi
     for _ct_spec in ${_ct_mine[@]+"${_ct_mine[@]}"}; do
+        # The RETURN trap belongs to the frame that sets it, at this
+        # function's caller's depth as the handlers count it (see "Where
+        # the script's RETURN action runs"), unless Bash scopes it
+        # (`_ct_ret_native`).
+        if [[ "$_ct_spec" == RETURN ]] && (( ! _ct_ret_native )); then
+            _ct_ret_note_setting "${#FUNCNAME[@]}" "$_ct_mode" "${_ct_action-}"
+        fi
         if [[ "$_ct_mode" == reset ]]; then
             unset "_ct_script_traps[$_ct_spec]"
         else
@@ -4714,6 +5638,9 @@ trap() {
         fi
         _ct_install_trap "$_ct_spec"
     done
+    if _ct_subshell_traps_dropped; then
+        _ct_mirror_trap_reset "${#FUNCNAME[@]}" ${_ct_mine[@]+"${_ct_mine[@]}"}
+    fi
     return "$_ct_rc"
 }
 
