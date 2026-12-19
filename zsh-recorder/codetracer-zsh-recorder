@@ -11,9 +11,7 @@
 # descriptors of the recorder's traps. Under a limit that leaves too few,
 # the launcher's own commands fail with messages about its internals, or the
 # recorder's traps fail and take the script's standard output with them,
-# while the run still exits 0 (codetracer-pm issue
-# `2026-11-24-zsh-recorder-under-a-low-open-files-limit-fails-silently-or-breaks-the-scripts-output`).
-# Spec `CLI/recorders/shell.md`, "Rules": below this limit the recording fails
+# while the run still exits 0. So below this limit the recording must fail
 # with a message naming the limit, before the script runs.
 #
 # The check is made here, in Bash, because zsh cannot read the limit without
@@ -28,11 +26,10 @@
 # checks both that the limit suffices and that one below it is refused.
 _ct_min_open_files=17
 
-# `--help` and `--version` record nothing, and spec
-# `Recorder-CLI-Conventions.md` §2 has them "always work", so they are held
-# only to the limit launcher.zsh needs to print them: below 13 its `$(...)`
-# for the version has no descriptor and the text comes out without the
-# version, with exit 0.
+# `--help` and `--version` record nothing, and every recorder must answer
+# them whatever else is wrong, so they are held only to the limit
+# launcher.zsh needs to print them: below 13 its `$(...)` for the version
+# has no descriptor and the text comes out without the version, with exit 0.
 _ct_min_open_files_info=13
 
 # _ct_asks_for_info ARGS... -- succeeds when launcher.zsh would answer ARGS

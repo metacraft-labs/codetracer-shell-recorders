@@ -2,13 +2,13 @@
 # Run the Bash recorder's cargo suite (crates/ct-shell-trace-writer/tests/
 # bash_recording_test.rs) under an old Bash release: 4.0, 4.2 or 4.3.
 #
-# The Shell Recorder specification (`Recording-Backends/Shell-Recorder.md`,
-# "Supported Shells") supports Bash 4.0 and newer. The recorder depends on
-# trap behaviour that changed release by release between 4.0 and 5.1 (the
-# line numbers of an ERR action, BASH_COMMAND inside trap actions, the
-# status a trap action leaves behind, pipelines and the DEBUG trap; see
-# bash-recorder/recorder.sh), so the suite that checks recordings runs on
-# the floor release and on the releases in between too, not only on the
+# The Shell Recorder supports Bash 4.0 and newer, and nothing older. The
+# recorder depends on trap behaviour that changed release by release
+# between 4.0 and 5.1 (the line numbers of an ERR action, BASH_COMMAND
+# inside trap actions, the status a trap action leaves behind, pipelines
+# and the DEBUG trap; see bash-recorder/recorder.sh), so the suite that
+# checks recordings runs on the floor release and on the releases in
+# between too, not only on the
 # dev shell's Bash 5: 4.0 is the floor, 4.2 is the one release whose trap
 # actions share one saved status, and 4.3 the first that names a failing
 # subshell in BASH_COMMAND (built at its last patch level, 4.3.48; see
