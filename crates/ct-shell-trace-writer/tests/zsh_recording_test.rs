@@ -1943,6 +1943,59 @@ fn test_zsh_exit_action_hook_readonly_error_writes_the_exit_event() {
     );
 }
 
+/// After an `exit` made inside a function, zsh runs only the first hook of
+/// `zshexit_functions`. The recorder's own hook is the first entry there and
+/// runs the script's hooks itself: it must run that one and no other.
+#[test]
+fn test_zsh_hooks_after_exit_in_a_function_run_only_the_first() {
+    require_zsh!();
+    common::check_exit_action_sets_exit_code(
+        &common::ZSH,
+        "zshexit_hooks_after_exit_in_function",
+        2,
+        9,
+    );
+}
+
+/// As above, with an `exit` in that first hook: the process exits with its
+/// status, which the EXIT event says, and still no hook after it runs.
+#[test]
+fn test_zsh_hooks_after_exit_in_a_function_when_the_first_exits() {
+    require_zsh!();
+    common::check_exit_action_sets_exit_code(
+        &common::ZSH,
+        "zshexit_hooks_after_exit_in_function_first_exits",
+        6,
+        9,
+    );
+}
+
+/// An `exit` at the top level of a sourced file is not made inside a
+/// function: every hook still runs.
+#[test]
+fn test_zsh_hooks_after_exit_in_a_sourced_file_all_run() {
+    require_zsh!();
+    common::check_exit_action_sets_exit_code(
+        &common::ZSH,
+        "zshexit_hooks_after_exit_in_sourced_file",
+        2,
+        6,
+    );
+}
+
+/// A function whose last command names `exit` without running it makes no
+/// `exit`: when the script then runs off its end, every hook still runs.
+#[test]
+fn test_zsh_hooks_after_an_exit_not_run_in_a_function_all_run() {
+    require_zsh!();
+    common::check_exit_action_sets_exit_code(
+        &common::ZSH,
+        "zshexit_hooks_after_exit_not_run_in_function",
+        0,
+        8,
+    );
+}
+
 /// An `exit` in an `always` block of the EXIT action ends that block.
 #[test]
 fn test_zsh_exit_action_exit_in_an_always_block_ends_it() {

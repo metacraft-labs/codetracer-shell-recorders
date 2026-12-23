@@ -243,10 +243,15 @@ typeset -a _ct_frame_depths _ct_frame_kinds
 # the next DEBUG or ZERR trap writes the held RETURNs (the shell went on),
 # and the zshexit hook decides for an exit. `_ct_exit_suspect_size` is the
 # number of frames open when the `exit` was seen: frames at or below that
-# position are the ones `exit` unwinds.
+# position are the ones `exit` unwinds. `_ct_exit_suspect_fn` is the
+# position of the innermost function frame among them, or 0: only an `exit`
+# made inside a function is left pending while the functions return, while
+# one made at the top level of the script or of a sourced file ends the
+# shell at once (see `_ct_hooks_first_only`).
 typeset -a _ct_held_returns
 _ct_exit_suspect=0
 _ct_exit_suspect_size=0
+_ct_exit_suspect_fn=0
 
 # While `exit` is pending, zsh ends the list of a function's EXIT trap as
 # soon as a shell function the list calls returns: it sets `retflag` there,
@@ -831,6 +836,18 @@ _ct_hooks_status=0
 # whether that error was the one of `${name?message}` (see there).
 _ct_hook_failed=0
 _ct_hook_hard=0
+# Whether `_ct_run_script_hooks` runs only the first of its hooks that is a
+# function. zsh leaves an `exit` made inside a function pending while the
+# functions return (`bin_break`), and exits as the last of them returns (the
+# end of `doshfunc`). It exits again as the first exit hook function it
+# calls returns, and, already exiting, then ends each function it calls
+# before the function's first command (`zexit`): of the exit hooks only the
+# first function runs, `zshexit` if there is one, else the first of
+# `zshexit_functions` (`callhookfunc`).
+# See: https://github.com/zsh-users/zsh/blob/zsh-5.9/Src/builtin.c (bin_break, zexit)
+#      https://github.com/zsh-users/zsh/blob/zsh-5.9/Src/exec.c (doshfunc)
+#      https://github.com/zsh-users/zsh/blob/zsh-5.9/Src/utils.c (callhookfunc)
+_ct_hooks_first_only=0
 # Set while `_ct_zshexit_first` calls the hook, and once the hook has run the
 # action there and left the rest to `_ct_zshexit_first` (`_ct_exit_finish`).
 _ct_in_wrapper=0
@@ -1025,7 +1042,8 @@ _ct_exit_finish() {
 # the recorder's, in order, with `$?` at `_ct_hooks_status`, as zsh would,
 # and then keep zsh from running any hook of `zshexit_functions` again (see
 # `_ct_zshexit_first`): they are removed, at the exit. In the script's
-# options.
+# options. With `_ct_hooks_first_only` set, only the first of them that is
+# a function runs.
 #
 # An error in a hook (an unset parameter under NO_UNSET, an assignment to a
 # read-only one, a bad substitution) ends that hook, and zsh, whose error
@@ -1062,7 +1080,7 @@ _ct_run_script_hooks() {
                     _ct_exit_action_status=1
                 fi
             }
-            if (( _ct_hook_failed )); then
+            if (( _ct_hook_failed || _ct_hooks_first_only )); then
                 break
             fi
         fi
@@ -1559,12 +1577,17 @@ _ct_zshexit_hook() {
 # with, and then write the EXIT event, with the status the last `exit` of
 # a hook set, or $1. An `exit` in a hook ends that hook only, as it does
 # natively (see `_ct_exit_continue_action`), and the hooks after it still
-# run. The hooks run under the script's options
-# (`_ct_restore_script_options`), as in `_ct_zshexit_first`.
+# run; but after an `exit` made inside a function, zsh runs only the first
+# of them (`_ct_hooks_first_only`). The hooks run under the script's
+# options (`_ct_restore_script_options`), as in `_ct_zshexit_first`.
 _ct_exit_through_hooks() {
     setopt localoptions noerrexit noerrreturn
     _ct_hooks_status=$1
     shift
+    # Not after the script ran off its end: the `exit` the DEBUG trap saw
+    # last did not run then. Tested inline, as the other checks on the path
+    # of a pending `exit` are (see `_ct_run_script_hooks`).
+    _ct_hooks_first_only=$(( _ct_exit_suspect && _ct_exit_suspect_fn && ! _ct_ran_off_end ))
     _ct_exit_action_setup "$_ct_hooks_status"
     _ct_restore_script_options $_ct_hooks_status && :
     _ct_run_script_hooks "$@"
@@ -2915,6 +2938,7 @@ _ct_debug_action='
             if _ct_mentions_exit "$_ct_cmd"; then
                 _ct_exit_suspect=1
                 _ct_exit_suspect_size=${#_ct_frame_depths}
+                _ct_exit_suspect_fn=${_ct_frame_kinds[(Ie)f]}
             fi
 
             _ct_prev_depth=$_ct_depth
