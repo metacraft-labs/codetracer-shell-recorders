@@ -1820,12 +1820,7 @@ fn test_zsh_hook_rewriting_the_hooks_without_exit_action_runs_each_once() {
 #[test]
 fn test_zsh_hook_calling_a_function_with_an_exit_trap_runs_that_trap() {
     require_zsh!();
-    common::check_exit_action_sets_exit_code(
-        &common::ZSH,
-        "zshexit_hook_function_exit_trap",
-        0,
-        8,
-    );
+    common::check_exit_action_sets_exit_code(&common::ZSH, "zshexit_hook_function_exit_trap", 0, 8);
 }
 
 /// As above, after the script's own `exit 4`: the function's EXIT trap
@@ -1935,12 +1930,7 @@ fn test_zsh_exit_action_hook_unset_parameter_error_writes_the_exit_event() {
 #[test]
 fn test_zsh_exit_action_hook_readonly_error_writes_the_exit_event() {
     require_zsh!();
-    common::check_exit_action_sets_exit_code(
-        &common::ZSH,
-        "trap_exit_hook_readonly_error",
-        2,
-        10,
-    );
+    common::check_exit_action_sets_exit_code(&common::ZSH, "trap_exit_hook_readonly_error", 2, 10);
 }
 
 /// After an `exit` made inside a function, zsh runs only the first hook of
