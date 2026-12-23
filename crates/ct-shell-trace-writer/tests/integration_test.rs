@@ -361,8 +361,8 @@ EXIT code=3"#,
 
 /// The writer cargo built for this test run. Not a lookup in `target/`:
 /// with `CARGO_TARGET_DIR` set, `target/debug` holds whatever build was
-/// left there, not the one under test (codetracer-pm issue
-/// `2026-11-15-shell-recorder-tests-run-a-leftover-release-writer-instead-of-the-one-they-just-built`).
+/// left there, not the one under test, and the tests would silently record
+/// with a leftover writer.
 fn locate_trace_writer_binary() -> std::path::PathBuf {
     std::path::PathBuf::from(env!("CARGO_BIN_EXE_ct-shell-trace-writer"))
 }
@@ -444,11 +444,10 @@ fn test_cli_version_prints_canonical_line() {
 //
 // The launchers pass the recorded script's own arguments to the writer after
 // `--args`, which ends the writer's options: everything after it belongs to
-// the script (spec `CLI/recorders/shell.md`, "Options", `--`). A script
-// argument of `-h`, `--help`, `-V` or `--version` must therefore be recorded
-// as the script's `$1`, not answered with the writer's usage or version, and
-// the writer must still write the trace (`Recorder-CLI-Conventions.md` §6:
-// exit 0 means "recording completed, trace written").
+// the script. A script argument of `-h`, `--help`, `-V` or `--version` must
+// therefore be recorded as the script's `$1`, not answered with the writer's
+// usage or version, and the writer must still write the trace (exit 0 means
+// the recording completed and the trace was written).
 // ---------------------------------------------------------------------------
 
 /// The writer's own help and version flags, in both spellings.
@@ -626,14 +625,14 @@ fn test_cli_help_and_version_options_before_args_are_answered() {
 // ---------------------------------------------------------------------------
 // A run that writes no trace must not exit 0.
 //
-// `Recorder-CLI-Conventions.md` §6 "Exit Codes": 0 means "recording
-// completed, trace written", 1 "recording failed (recorder error)"; and
-// `CLI/ct/record.md` "Corner Cases" names a recorder that produced no trace
-// but exited 0 as the silent-incompleteness pattern. Only the writer knows
-// whether it wrote the trace (a caller that tests for `<script>.ct`
-// afterwards cannot tell a fresh container from one a previous run left), so
-// the writer's own exit status must say so. These run the real binary on
-// real filesystem conditions; nothing is mocked.
+// Exit 0 means the recording completed and the trace was written; exit 1
+// means the recording failed with a recorder error. A recorder that produced
+// no trace but exited 0 would leave the caller with a silently incomplete
+// recording. Only the writer knows whether it wrote the trace (a caller
+// that tests for `<script>.ct` afterwards cannot tell a fresh container from
+// one a previous run left), so the writer's own exit status must say so.
+// These run the real binary on real filesystem conditions; nothing is
+// mocked.
 // ---------------------------------------------------------------------------
 
 /// A well-formed event stream for `/tmp/args.sh`, from START to EXIT.

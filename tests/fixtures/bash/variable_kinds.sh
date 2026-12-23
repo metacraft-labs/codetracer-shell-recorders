@@ -9,7 +9,7 @@
 # with a recording that parses a full `declare -p` at every step
 # (`_CT_BASH_RECORDER_VAR_LISTING=full`).
 #
-# It runs on Bash 4.0, the floor the spec supports: namerefs (Bash 4.3) are
+# It runs on Bash 4.0, the recorder's floor: namerefs (Bash 4.3) are
 # made through `eval` on a Bash that has them, so the script parses on 4.0.
 #
 # shellcheck disable=SC2034 # the variables are made to be recorded, not used

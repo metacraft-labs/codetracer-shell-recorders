@@ -240,17 +240,24 @@ fn test_zsh_variable_capture() {
     );
 }
 
-// Issue `2026-11-15-shell-recorders-record-string-values-in-declare-p-quoting-instead-of-the-value`:
-// the recorder took a value from its `typeset -p` text and stripped one
+// The recorder took a value from its `typeset -p` text and stripped one
 // pair of outer quotes, so a value zsh prints in `$'...'` form (a newline,
-// a carriage return) was recorded as that spelling. Spec
-// `Recording-Backends/Shell-Recorder.md`, "Variable Capture": the value is
-// the printed value text with its quoting removed as zsh removes it, and
-// the recorded string is the variable's value, byte for byte.
+// a carriage return) was recorded as that spelling. The recorder must take
+// the printed value text with its quoting removed as zsh removes it, so
+// that the recorded string is the variable's value, byte for byte.
 #[test]
 fn test_zsh_string_values_are_recorded_exactly() {
     require_zsh!();
     common::check_string_values_are_recorded_exactly(&common::ZSH);
+}
+
+/// Values holding a Unicode space that the recorder writes bare are
+/// recorded whole, in the C locale and in a UTF-8 one (see the
+/// `unicode_spaces` fixture).
+#[test]
+fn test_zsh_values_holding_unicode_spaces_are_recorded() {
+    require_zsh!();
+    common::check_unicode_spaces_are_recorded(&common::ZSH);
 }
 
 /// Environment for the exported-variable tests: an inherited `HOME` the test
@@ -295,12 +302,10 @@ fn record_last_step_vars(
     common::last_step_vars(out.path())
 }
 
-// Issue `2026-11-15-zsh-recorder-does-not-record-exported-variables`: zsh's
-// `typeset -p` prints an exported parameter with the keyword `export`, and
-// the recorder accepted only `typeset` lines, so an exported variable of the
-// script was never recorded. Spec `Recording-Backends/Shell-Recorder.md`,
-// "Variable Capture": exported (`-x`) and other attributes do not affect the
-// type mapping.
+// zsh's `typeset -p` prints an exported parameter with the keyword
+// `export`, and the recorder accepted only `typeset` lines, so an exported
+// variable of the script was never recorded. Exported (`-x`) and other
+// attributes must not affect the type mapping.
 #[test]
 fn test_zsh_exported_variable_capture() {
     require_zsh!();
@@ -328,11 +333,11 @@ fn test_zsh_exported_variable_capture() {
 }
 
 // The type of an exported parameter comes from its type flag, as for any
-// other parameter (spec `Recording-Backends/Shell-Recorder.md`, "Variable
-// Capture": exported (`-x`) attributes do not affect the type mapping). Each
-// exported parameter must carry the same trace type as a non-exported one of
-// the same zsh type: `export -i`, `export -F`, an exported array, and
-// `typeset -gx` inside a function (printed `export`, like a plain string).
+// other parameter: the exported (`-x`) attribute does not affect the type
+// mapping. Each exported parameter must carry the same trace type as a
+// non-exported one of the same zsh type: `export -i`, `export -F`, an
+// exported array, and `typeset -gx` inside a function (printed `export`,
+// like a plain string).
 #[test]
 fn test_zsh_exported_variable_types() {
     require_zsh!();
@@ -377,15 +382,13 @@ fn test_zsh_exported_variable_types() {
     assert_no_inherited_vars(&vars, "zsh exported_typed");
 }
 
-// Issue `2026-11-15-zsh-recorder-drops-variables-whose-typeset-flag-carries-a-number`:
 // `typeset -p` prints an integer base or a field width inside the flag word
 // (`typeset -i16 h=255`, `typeset -Z5 z=42`, `export -Z4 gx=1`), and the
 // recorder accepted only letters there, so every such variable was dropped.
-// Spec `Recording-Backends/Shell-Recorder.md`, "Variable Capture": the type
-// comes from the type flag (`-i` → Int); width and base attributes do not
-// change it, so `-Z`/`-L`/`-R` parameters are Strings. Values are recorded
-// as `typeset -p` prints them: the decimal value for `-i16`, the assigned
-// text for `-Z5` (not the zero-filled `$z`).
+// The type comes from the type flag (`-i` → Int); width and base attributes
+// do not change it, so `-Z`/`-L`/`-R` parameters are Strings. Values are
+// recorded as `typeset -p` prints them: the decimal value for `-i16`, the
+// assigned text for `-Z5` (not the zero-filled `$z`).
 #[test]
 fn test_zsh_numeric_typeset_flags() {
     require_zsh!();
@@ -1067,10 +1070,9 @@ fn e2e_cross_shell_equivalence() {
     );
 }
 
-// Issue `2026-11-15-zsh-recorder-does-not-record-exported-variables`, spec
-// `CLI/recorders/shell.md` "Rules": both shells produce interchangeable
-// traces. The same script records the same variables in both, an exported
-// one included, and neither reports an inherited environment variable.
+// Both shells must produce interchangeable traces. The same script records
+// the same variables in both, an exported one included, and neither reports
+// an inherited environment variable.
 #[test]
 fn e2e_cross_shell_exported_variables() {
     require_zsh!();
@@ -1096,11 +1098,9 @@ fn e2e_cross_shell_exported_variables() {
     assert_no_inherited_vars(&zsh_vars, "zsh exported.zsh");
 }
 
-// Issue `2026-11-15-shell-recorders-record-string-values-in-declare-p-quoting-instead-of-the-value`,
-// spec `CLI/recorders/shell.md` "Rules": both shells produce interchangeable
-// traces, and `Recording-Backends/Shell-Recorder.md` "Variable Capture":
-// the recorded string is identical across shells. The same script records
-// the same variables with the same texts in both.
+// Both shells must produce interchangeable traces, so a recorded string is
+// identical across shells. The same script records the same variables with
+// the same texts in both.
 #[test]
 fn e2e_cross_shell_string_values() {
     require_zsh!();
@@ -1131,9 +1131,8 @@ fn e2e_cross_shell_string_values() {
 // Function return recording
 // ============================================================================
 //
-// Codetracer-pm issue
-// `2026-11-15-shell-recorders-never-close-a-function-called-in-command-substitution`.
-// The claims are shared with the other shell; see "Function return
+// Every recorded call gets its return, a call made in a command
+// substitution included. The claims are shared with the other shell; see "Function return
 // recording" in `common/mod.rs`.
 
 #[test]
@@ -1207,9 +1206,8 @@ fn test_zsh_and_list_calls_are_closed() {
 // Traps set by the recorded script
 // ============================================================================
 //
-// Codetracer-pm issue
-// `2026-11-15-shell-recorders-lose-events-when-the-script-sets-its-own-err-or-debug-trap`.
-// The claims shared with the other shell are in "Traps set by the recorded
+// The recorder must not lose events when the script sets its own error
+// (ZERR) or DEBUG trap. The claims shared with the other shell are in "Traps set by the recorded
 // script" in `common/mod.rs`.
 
 #[test]
@@ -1289,6 +1287,59 @@ fn test_zsh_script_function_exit_trap_is_chained() {
     common::assert_calls(&calls, "g", 2, &[3]);
 }
 
+/// A function's own `EXIT` trap that cleans up also runs when `exit`
+/// unwinds the function: zsh runs it, then exits. With `exit` pending, zsh
+/// ends the trap's list as soon as a shell function it calls returns, so
+/// the recorder's part of the trap must call none before the script's
+/// action. The fixture exits a subshell from two nested functions, returns
+/// 1 from a function whose last command could have run `exit`, then exits
+/// the shell from a function: every cleanup prints what it prints natively,
+/// the shell exits 3, the last step is the `exit` at line 28, and each
+/// frame is closed with its status (the subshell's exit status for the
+/// functions it unwound).
+#[test]
+fn test_zsh_script_function_exit_trap_runs_when_exit_unwinds_it() {
+    require_zsh!();
+    let shell = &common::ZSH;
+    let stem = "trap_fn_exit_unwound_by_exit";
+    common::check_exit_action_sets_exit_code(shell, stem, 3, 28);
+    let (out, _output) = common::run_launcher(shell, &shell.fixture(stem));
+    let calls = common::recorded_calls(out.path());
+    common::assert_calls(&calls, "outer", 2, &[4]);
+    common::assert_calls(&calls, "inner", 3, &[4]);
+    common::assert_calls(&calls, "may_exit", 2, &[1]);
+}
+
+/// The same when the `exit` runs in the try block of an `always` block:
+/// the always block's commands run on the way out, and the function's own
+/// `EXIT` trap still runs after them, as it does natively. The shell exits
+/// 3, and the last step is the always block's command at line 11.
+#[test]
+fn test_zsh_script_function_exit_trap_runs_when_exit_unwinds_an_always_block() {
+    require_zsh!();
+    common::check_exit_action_sets_exit_code(
+        &common::ZSH,
+        "trap_fn_exit_unwound_from_always",
+        3,
+        11,
+    );
+}
+
+/// The same when the `exit` is run through a parameter (`$leave 3`), so
+/// no command the function runs is spelled `exit`: the function's own
+/// `EXIT` trap still runs, as it does natively. The shell exits 3, and the
+/// last step is that command at line 9.
+#[test]
+fn test_zsh_script_function_exit_trap_runs_when_a_hidden_exit_unwinds_it() {
+    require_zsh!();
+    common::check_exit_action_sets_exit_code(
+        &common::ZSH,
+        "trap_fn_exit_unwound_by_hidden_exit",
+        3,
+        9,
+    );
+}
+
 /// `setopt localtraps` in a function: the `ZERR` trap it sets there is the
 /// script's until the function returns, then the outer one is back, and
 /// both failures (lines 8 and 11) are recorded.
@@ -1313,13 +1364,11 @@ fn test_zsh_script_local_traps_are_restored() {
     common::record_like_native(shell, "trap_local");
 }
 
-// codetracer-pm issue
-// `2026-11-24-zsh-recorder-makes-err-return-leave-the-caller-of-a-function-whose-last-command-failed`:
 // zsh runs the ZERR trap, and applies ERR_RETURN and ERR_EXIT, once per
 // failing command; the caller of a function whose last command failed and
 // ran the script's ZERR trap neither runs it again nor returns. The
-// recorder's per-function EXIT trap must leave that so (Shell-Recorder.md
-// "Signal Handler Conflicts").
+// recorder's per-function EXIT trap must leave that so: the recorder's own
+// traps must not change how the script's traps behave.
 
 /// Each caller shape of the fixture goes on after its call, as natively:
 /// a plain call, `return N`, a nested call, `eval`, a loop, `always`, a
@@ -1427,20 +1476,114 @@ fn test_zsh_err_return_still_leaves_the_caller_where_zsh_applies_it() {
     common::record_like_native(shell, "err_return_after_zerr_controls");
 }
 
+// A function that ERR_RETURN leaves through an `always` block, with no ZERR
+// trap of the script's, returns the try block's failure, and ERR_RETURN
+// applies in its caller too. With a DEBUG trap set, zsh 5.9 runs a
+// function's EXIT trap at the end of such an `always` block, inside the
+// function, and then clears it (Src/exec.c, `execlist`), so the recorder's
+// per-function EXIT trap, which clears the ZERR flag its own ZERR trap set
+// so that the script's traps behave as without the recorder, did not run
+// when the function returned, and the caller went on.
+
+/// Each caller shape of the fixture returns after its call, as natively:
+/// the try block's command fails, a function called in it fails, the
+/// `always` block calls a function and fails itself, the try/always list
+/// is the function's last command, it is in a loop, and two callers up.
+/// A function without ERR_RETURN goes on after its `always` block.
+#[test]
+fn test_zsh_err_return_leaves_the_caller_of_a_function_left_through_always() {
+    require_zsh!();
+    let shell = &common::ZSH;
+    let native = common::native_stdout(shell, "err_return_through_always");
+    assert!(
+        !native.contains("(wrong)")
+            && native.contains("k_cmd always\nafter m_cmd: 1\n")
+            && native.contains("k_call always\nafter m_call: 1\n")
+            && native.contains("g runs\nafter m_busy: 1\n")
+            && native.contains("after m_last: 1\n")
+            && native.contains("k_loop always 1\nafter m_loop: 1\n")
+            && native.contains("k_cmd always\nafter n_two: 1\n")
+            && native.ends_with("k_plain goes on\nm_plain goes on\nafter m_plain: 0\nend\n"),
+        "native output: {native:?}"
+    );
+    common::assert_stream_balanced(shell, "err_return_through_always");
+    common::record_like_native(shell, "err_return_through_always");
+}
+
+/// The plainest case, called at the top level of the script: ERR_RETURN
+/// ends the script with status 1 after the function returns, as natively.
+#[test]
+fn test_zsh_err_return_through_always_at_top_level_ends_the_script() {
+    require_zsh!();
+    common::check_exit_action_sets_exit_code(
+        &common::ZSH,
+        "err_return_through_always_top_level",
+        1,
+        7,
+    );
+}
+
+/// As above, with an EXIT trap of the script's in the function: zsh runs
+/// the trap, composed with the recorder's, with `$?` 0 at the end of the
+/// `always` block, and that early run must be noted like the one of the
+/// recorder's own trap, so that the caller still returns.
+#[test]
+fn test_zsh_err_return_leaves_the_caller_of_a_function_with_an_exit_trap() {
+    require_zsh!();
+    let shell = &common::ZSH;
+    let stem = "err_return_through_always_with_exit_trap";
+    let native = common::native_stdout(shell, stem);
+    assert!(
+        !native.contains("(wrong)")
+            && native.contains("after m_cmd: 1\n")
+            && native.contains("after n_two: 1\n"),
+        "native output: {native:?}"
+    );
+    common::assert_stream_balanced(shell, stem);
+    common::record_like_native(shell, stem);
+}
+
+/// The same at the top level of the script: ERR_RETURN ends it with
+/// status 1 after the function returns.
+#[test]
+fn test_zsh_err_return_through_always_with_exit_trap_at_top_level_ends_the_script() {
+    require_zsh!();
+    common::check_exit_action_sets_exit_code(
+        &common::ZSH,
+        "err_return_through_always_with_exit_trap_top_level",
+        1,
+        7,
+    );
+}
+
+/// An `exit` three functions deep in a command substitution and in a
+/// subshell closes every frame it unwinds: while the `exit` is pending,
+/// zsh ends the recorder's per-function EXIT trap as soon as a function it
+/// calls returns, so the trap must close the frame before any such call.
+#[test]
+fn test_zsh_exit_three_functions_deep_in_subshells_closes_every_frame() {
+    require_zsh!();
+    let shell = &common::ZSH;
+    let stem = "exit_unwinds_three_functions_in_subshells";
+    common::assert_stream_balanced(shell, stem);
+    let out = common::record_like_native(shell, stem);
+    let calls = common::recorded_calls(out.path());
+    common::assert_calls(&calls, "a", 2, &[5, 5]);
+    common::assert_calls(&calls, "b", 3, &[5, 5]);
+    common::assert_calls(&calls, "c", 4, &[5, 5]);
+}
+
 #[test]
 fn test_zsh_script_exit_trap_is_chained() {
     require_zsh!();
     common::check_script_exit_trap(&common::ZSH);
 }
 
-// codetracer-pm issue
-// `2026-11-24-zsh-recorder-exit-event-keeps-the-old-code-when-the-scripts-exit-trap-calls-exit`:
-// the `EXIT` event carries the status the process exits with (spec
-// `Recording-Backends/Shell-Recorder.md`, "Script Exit"), also when the
+// The `EXIT` event carries the status the process exits with, also when the
 // script's own `EXIT` action changes it. Each fixture's native status is
 // checked first, so that it shows what it claims to.
 
-/// The issue's reproduction: the script runs off its end with status 0 and
+/// The original failure: the script runs off its end with status 0 and
 /// its EXIT action calls `exit 7`, so the process exits 7 and the `EXIT`
 /// event must say 7.
 #[test]
@@ -1800,9 +1943,8 @@ fn test_zsh_script_closing_fd3_keeps_the_trace_channel() {
 // Paths and function names that need quoting on the wire
 // ============================================================================
 //
-// Codetracer-pm issue
-// `2026-11-15-shell-recorders-cannot-record-a-script-whose-path-contains-a-space`.
-// The claims are shared with the other shell; see "Paths and function names
+// A script or sourced file whose path contains a space, and a function
+// whose name needs quoting on the wire, must still be recorded. The claims are shared with the other shell; see "Paths and function names
 // that need quoting on the wire" in `common/mod.rs`.
 
 /// Control: the same recording from a directory with no special character.
@@ -1834,6 +1976,15 @@ fn test_zsh_records_script_path_containing_a_quote_and_a_backslash() {
     common::check_records_script_in_dir(&common::ZSH, "we\"ird\\dir");
 }
 
+/// A no-break space is not whitespace to the wire protocol, and the
+/// recorder writes the path bare: the writer must read it whole, or the
+/// `START` line is dropped and no trace is written.
+#[test]
+fn test_zsh_records_script_path_containing_a_no_break_space() {
+    require_zsh!();
+    common::check_records_script_in_dir(&common::ZSH, "no\u{00A0}break\u{202F}dir");
+}
+
 #[test]
 fn test_zsh_records_sourced_file_whose_path_contains_a_space() {
     require_zsh!();
@@ -1841,8 +1992,7 @@ fn test_zsh_records_sourced_file_whose_path_contains_a_space() {
 }
 
 /// A file sourced by `./name` after a `cd` is recorded by its absolute path
-/// and copied (codetracer-pm issue
-/// `2026-11-15-shell-recorders-record-a-relatively-sourced-file-by-its-relative-path-and-may-not-copy-it`).
+/// and copied.
 #[test]
 fn test_zsh_records_file_sourced_by_a_relative_path_after_cd() {
     require_zsh!();
@@ -1905,8 +2055,8 @@ fn test_zsh_foreground_calls_keep_their_frames_control() {
 
 // No wire event names the shell that wrote it, so the writer attaches one
 // background job's steps, locals and return to the frame another job opened
-// last (Shell-Recorder.md "Known Edge Cases": background jobs' output
-// "interleaves with the main script's trace").
+// last; this is a known limitation, as background jobs' output interleaves
+// with the main script's trace.
 #[test]
 #[should_panic(
     expected = "DEFECT STILL PRESENT: the events of two concurrent background jobs land in one another's frames"
@@ -1923,9 +2073,8 @@ fn test_zsh_exit_is_last_when_the_job_is_waited_for_control() {
 }
 
 // Every command inherits the trace descriptor, so a recorded background job
-// that outlives the script writes its events after the script's EXIT
-// (Shell-Recorder.md "Script Exit": EXIT is "the last event of the stream,
-// however the script ends").
+// that outlives the script writes its events after the script's EXIT,
+// which must be the last event of the stream however the script ends.
 #[test]
 #[should_panic(
     expected = "DEFECT STILL PRESENT: a background job that outlives the script writes events after EXIT"
@@ -2049,12 +2198,14 @@ fn test_zsh_non_ascii_names_are_recorded() {
     }
 }
 
-/// Pure stdout `echo`/`printf`/`print` commands emit `WRITE` *after* the
-/// `STEP` of the printing line with the expanded output text (not the raw
-/// command string), while piped or redirected output commands do not emit
-/// spurious stdout `WRITE` events.
+/// An `echo`/`printf`/`print` command that prints to standard output emits
+/// its `WRITE` *after* the `STEP` of the printing line, with the command's
+/// text as `ZSH_DEBUG_CMD` holds it (`print "hello $x"`, unexpanded): the
+/// recorder never runs the command again to capture what it prints (see
+/// `test_zsh_output_command_runs_once`). An output command whose output the
+/// text shows going elsewhere (`| cat >/dev/null`, `>&2`) emits no `WRITE`.
 #[test]
-fn test_zsh_write_event_is_expanded_and_emitted_after_step() {
+fn test_zsh_write_event_is_the_command_text_after_its_step() {
     require_zsh!();
     let dir = tempfile::TempDir::new().unwrap();
     let script = dir.path().join("write_order.zsh");
@@ -2075,8 +2226,13 @@ fn test_zsh_write_event_is_expanded_and_emitted_after_step() {
     let write_idx = run
         .events
         .iter()
-        .position(|e| e == "WRITE content=\"hello 42\"")
-        .unwrap_or_else(|| panic!("no expanded WRITE for line 2:\n{}", run.events.join("\n")));
+        .position(|e| e == r#"WRITE content="print \"hello $x\"""#)
+        .unwrap_or_else(|| {
+            panic!(
+                "no WRITE with the command's text for line 2:\n{}",
+                run.events.join("\n")
+            )
+        });
     assert_eq!(
         write_idx,
         step_idx + 1,
@@ -2094,4 +2250,23 @@ fn test_zsh_write_event_is_expanded_and_emitted_after_step() {
         "piped/redirected echo must not emit WRITE:\n{}",
         run.events.join("\n")
     );
+}
+
+/// A command whose text starts like an output command but does more than
+/// print to its own standard output runs once, as without the recorder:
+/// `print -u` to a copy of standard output the script opened, and a helper
+/// named `echo` that writes to that copy, print one line each. The recorder
+/// takes the WRITE event of such a command from its text and runs nothing
+/// of the script's itself. Running the command again in the DEBUG trap, to
+/// capture what it prints, printed each line twice.
+#[test]
+fn test_zsh_output_command_runs_once() {
+    require_zsh!();
+    let shell = &common::ZSH;
+    assert_eq!(
+        common::native_stdout(shell, "output_command_runs_once"),
+        "one\ntwo\n",
+        "without the recorder, each command prints one line"
+    );
+    common::record_like_native(shell, "output_command_runs_once");
 }

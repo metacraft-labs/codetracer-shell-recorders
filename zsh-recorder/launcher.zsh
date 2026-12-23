@@ -244,8 +244,7 @@ mkdir -p "$_ct_output_dir"
 # repository's tests, can run exactly that build: the lookup below prefers a
 # writer on PATH, then a release build to a debug one, so a test that rebuilt
 # only the debug profile would otherwise record with whatever release binary
-# an earlier `just build` left behind (codetracer-pm issue
-# 2026-11-15-shell-recorder-tests-run-a-leftover-release-writer-instead-of-the-one-they-just-built).
+# an earlier `just build` left behind.
 # A value that names no executable file is an error rather than a reason to
 # fall back to the lookup, which would bring that substitution back silently.
 #
@@ -309,15 +308,13 @@ trap 'rm -f "$_ct_events_file"' EXIT
 #
 # The recorder exits with the recorded script's status, and that status is
 # saved here to be returned by the launcher's last line, after the trace is
-# written: spec `Recorder-CLI-Conventions.md` §6 "Exit Codes" makes the
-# recorder's exit code a pass-through of the target's, and the trace must be
-# written however the script ends (`Recording-Backends/Shell-Recorder.md`,
-# "Invocation Flow" steps 10 and 11). The status is captured with `||`
-# rather than read from `$?` on the next line, because this launcher runs
-# under `set -eo pipefail`: a non-zero status from a plain command would end the
-# launcher right here, before the trace writer runs, and the `EXIT` trap
-# would delete the event file. A command on the left of `||` is exempt
-# from `errexit`.
+# written: the recorder's exit code is a pass-through of the target's, and
+# the trace must be written however the script ends. The status is captured
+# with `||` rather than read from `$?` on the next line, because this
+# launcher runs under `set -eo pipefail`: a non-zero status from a plain
+# command would end the launcher right here, before the trace writer runs,
+# and the `EXIT` trap would delete the event file. A command on the left of
+# `||` is exempt from `errexit`.
 _ct_exit_code=0
 "$_ct_zsh" "$_ct_script_dir/recorder.zsh" "$_ct_script" "${_ct_script_args[@]}" 3>"$_ct_events_file" || _ct_exit_code=$?
 
@@ -352,15 +349,15 @@ fi
 
 # A recording that wrote no trace fails here, before the launcher writes its
 # own sidecars and makes the directory look like a bundle: exiting 0 then
-# would be the silent-incompleteness pattern spec `CLI/ct/record.md`
-# ("Corner Cases") forbids. The writer's status is the authority: a
+# would report an incomplete recording as a success, which a recorder must
+# never do. The writer's status is the authority: a
 # `<script>.ct` that is present after a failed writer is one a previous run
 # left in the same directory, not this run's trace. The test for the file
 # remains as a second check, for a writer that exits 0 without one.
 #
-# The exit code is 1 whatever the script's status, as spec
-# `Recorder-CLI-Conventions.md` §6 "Exit Codes" asks of recorder errors; the
-# script's status is reported in the message instead of being lost.
+# The exit code is 1 whatever the script's status, the code every recorder
+# exits with on an error of its own; the script's status is reported in the
+# message instead of being lost.
 #
 # The writer names the container after the script: the basename of
 # `--program` (`_ct_script_native`) without its last extension, a leading

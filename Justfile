@@ -11,8 +11,11 @@ build:
 test: build-ct-print
     cargo test
     just test-bash-4-0
+    just test-bash-4-2
+    just test-bash-4-3
     just verify-cli-convention
     just verify-cross-repo-gate
+    just verify-bench
     just test-bash-cli
     just test-zsh-cli
     just verify-ci-reaches-every-test-recipe
@@ -39,11 +42,21 @@ verify-cli-convention:
 verify-cross-repo-gate:
     bash tests/verify-cross-repo-gate-rejects-skips.sh
 
-# The Bash recorder's cargo suite again, under Bash 4.0 (the spec's floor),
+# The Bash recorder's cargo suite again, under Bash 4.0 (the oldest supported),
 # named by CT_TEST_BASH_4_0 from the Linux dev shell. Fails on Linux when
 # that variable is unset, rather than skipping; see the script's header.
 test-bash-4-0 *ARGS:
-    bash tests/test_bash_suite_under_bash_4_0.sh {{ ARGS }}
+    bash tests/test_bash_suite_under_old_bash.sh 4.0 {{ ARGS }}
+
+# The same under Bash 4.2 (CT_TEST_BASH_4_2), whose trap actions share one
+# saved status and leave LINENO at a function's line.
+test-bash-4-2 *ARGS:
+    bash tests/test_bash_suite_under_old_bash.sh 4.2 {{ ARGS }}
+
+# The same under Bash 4.3.48 (CT_TEST_BASH_4_3), the first release that names
+# a failing subshell in BASH_COMMAND, with all of upstream's 4.3 patches.
+test-bash-4-3 *ARGS:
+    bash tests/test_bash_suite_under_old_bash.sh 4.3 {{ ARGS }}
 
 # Every test recipe is run by a workflow or carries a `# ci-test-audit:`
 # reason directly above it. See the script's header for the rule.
@@ -61,12 +74,19 @@ test-zsh-cli:
     bash tests/test_zsh_recorder_cli.sh
 
 # Benchmark what a recorded step costs in each recorder, over a direct run
-# of the same loop, and fail when it is more than the bound the spec's
-# "Performance Overhead" gives (CT_BENCH_MAX_MS_PER_STEP, default 4 ms).
+# of the same loop, and fail when it is more than the per-step overhead
+# bound (CT_BENCH_MAX_MS_PER_STEP, default 4 ms).
 # See the script's header. Not part of `test`: CI runs it as a step of its
 # own, so a slow runner is reported as what it is.
 bench: build
     bash tests/bench_recorder_step_cost.sh
+
+# Verify the benchmark above measures every recorder and fails only on its
+# cost bound: run on a short loop, it passes with a bound no step can reach
+# and fails on the bound when that is 0 ms. Unlike `bench`, it fails for no
+# machine's speed, so `test` runs it. See the script's header.
+verify-bench:
+    bash tests/verify-bench-fails-only-on-the-cost-bound.sh
 
 # Format Rust code
 format-rust:

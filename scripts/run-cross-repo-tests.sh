@@ -23,15 +23,15 @@
 #
 # Outcome:
 #   The script is a required gate, so a test that did not run never counts as
-#   a pass (codetracer-pm spec/Testing/Cross-Repo-CI-Integration.md,
-#   "Downstream Breakage Responsibility"). It runs cargo with
+#   a pass: a run with a skipped test or with no executed test must fail, so
+#   that a downstream breakage cannot slip through. It runs cargo with
 #   CODETRACER_ALLOW_GRACEFUL_TEST_SKIPPING=false, so codetracer's test
 #   harness fails a test whose prerequisite (the recorder launcher, zsh) is
 #   missing instead of returning early as a pass, and it rejects a log that
 #   still carries codetracer's "SKIPPED (NOT VERIFIED)" marker or that
 #   reports no executed test. Its last line is
 #     TEST-COUNTS: executed=N passed=N failed=N skipped=N
-#   summed over the selected test binaries (spec "Test Counter Line"); the
+#   summed over the selected test binaries, for CI to tally; the
 #   cargo output itself goes to target/cross-test-logs/ and is printed only
 #   on a failure.
 #
@@ -114,8 +114,7 @@ print_log_on_failure() {
 		# Print last 50 lines for quick diagnosis. cargo's own summary lines
 		# are rewritten so that the CI test audit, which adds up every
 		# "test result:" line and every TEST-COUNTS line in a job's log,
-		# counts this run once, from the TEST-COUNTS line (codetracer-pm
-		# spec/Testing/Cross-Repo-CI-Integration.md "Test Counter Line").
+		# counts this run once, from the TEST-COUNTS line.
 		_err "--- Last 50 lines ---"
 		tail -50 "${log_file}" | sed 's/^test result:/[log] test result:/' >&2
 		_err "--- End of log snippet ---"
@@ -214,9 +213,8 @@ judge_test_log() {
 	return 0
 }
 
-# The counter line of codetracer-pm spec/Testing/Cross-Repo-CI-Integration.md
-# "Test Counter Line": executed is passed + failed, and skips are not
-# executed. Printed as the last line on success and on failure alike.
+# The TEST-COUNTS counter line: executed is passed + failed, and skips are
+# not executed. Printed as the last line on success and on failure alike.
 print_test_counts() {
 	printf "TEST-COUNTS: executed=%d passed=%d failed=%d skipped=%d\n" \
 		"$((TOTAL_PASSED + TOTAL_FAILED))" "${TOTAL_PASSED}" "${TOTAL_FAILED}" "${TOTAL_SKIPPED}"
@@ -231,7 +229,8 @@ _die_prerequisite() {
 	exit 1
 }
 
-# A usage error: no check ran, so no counter line (spec "Test Counter Line").
+# A usage error: no check ran, so there is nothing to count and no counter
+# line is printed.
 _die_usage() {
 	_err "$@"
 	exit 2

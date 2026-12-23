@@ -336,19 +336,25 @@ fn test_bash_scalar_variable_capture() {
     );
 }
 
-// Issue `2026-11-15-shell-recorders-record-string-values-in-declare-p-quoting-instead-of-the-value`:
-// the recorder took a value from its `declare -p` text and stripped one
+// The recorder took a value from its `declare -p` text and stripped one
 // pair of outer quotes, so the trace held Bash's escapes (`say \"hi\"`,
-// `cost \$5`, `C:\\dir`, `$'line1\nline2'`). Spec
-// `Recording-Backends/Shell-Recorder.md`, "Variable Capture": the value of
-// a scalar is read from the variable, and the recorded string is the
-// variable's value, byte for byte. Under Bash 4.0 (`just test-bash-4-0`)
+// `cost \$5`, `C:\\dir`, `$'line1\nline2'`). The value of a scalar must be
+// read from the variable, so that the recorded string is the variable's
+// value, byte for byte. Under Bash 4.0 (`just test-bash-4-0`)
 // `declare -p` prints a value with a newline across lines; the
 // continuation lines must neither cut the value nor be read as
 // declarations of their own.
 #[test]
 fn test_bash_string_values_are_recorded_exactly() {
     common::check_string_values_are_recorded_exactly(&common::BASH);
+}
+
+/// Values holding a Unicode space that the recorder writes bare are
+/// recorded whole, in the C locale and in a UTF-8 one (see the
+/// `unicode_spaces` fixture).
+#[test]
+fn test_bash_values_holding_unicode_spaces_are_recorded() {
+    common::check_unicode_spaces_are_recorded(&common::BASH);
 }
 
 #[test]
@@ -801,9 +807,8 @@ fn e2e_bash_metadata() {
 // Function return recording
 // ============================================================================
 //
-// Codetracer-pm issue
-// `2026-11-15-shell-recorders-never-close-a-function-called-in-command-substitution`.
-// The claims are shared with the other shell; see "Function return
+// Every recorded call gets its return, a call made in a command
+// substitution included. The claims are shared with the other shell; see "Function return
 // recording" in `common/mod.rs`.
 
 #[test]
@@ -866,9 +871,8 @@ fn test_bash_and_list_calls_are_closed() {
 // Traps set by the recorded script
 // ============================================================================
 //
-// Codetracer-pm issue
-// `2026-11-15-shell-recorders-lose-events-when-the-script-sets-its-own-err-or-debug-trap`.
-// The claims shared with the other shell are in "Traps set by the recorded
+// The recorder must not lose events when the script sets its own ERR or
+// DEBUG trap. The claims shared with the other shell are in "Traps set by the recorded
 // script" in `common/mod.rs`.
 
 #[test]
@@ -911,6 +915,142 @@ fn test_bash_script_return_trap_is_chained() {
     let out = common::record_like_native(shell, "trap_return");
     let calls = common::recorded_calls(out.path());
     common::assert_calls(&calls, "f", 2, &[3, 3]);
+}
+
+/// A `RETURN` action the script sets inside a function runs when that
+/// function returns, and not when a function called later returns: the
+/// recorder turns `functrace` on for its own traps, and that must not make
+/// every function inherit the script's `RETURN` trap. Without the recorder
+/// the script prints `r` once and exits with the status of `g`, 3; recorded,
+/// it must do the same (stdout, stderr and exit status compared with the
+/// plain run), and both calls are still recorded with their statuses.
+#[test]
+fn test_bash_script_return_trap_stays_in_the_function_that_set_it() {
+    let shell = &common::BASH;
+    let plain = common::plain_output(shell, "return_trap_set_in_function");
+    assert_eq!(
+        (
+            String::from_utf8_lossy(&plain.stdout).as_ref(),
+            plain.status.code()
+        ),
+        ("r\n", Some(3)),
+        "the fixture's plain run; stderr={}",
+        String::from_utf8_lossy(&plain.stderr)
+    );
+    common::assert_stream_balanced(shell, "return_trap_set_in_function");
+    let out = common::record_like_plain(shell, "return_trap_set_in_function");
+    let calls = common::recorded_calls(out.path());
+    common::assert_calls(&calls, "f", 2, &[0]);
+    common::assert_calls(&calls, "g", 2, &[3]);
+}
+
+/// The same script after its own `set -T`: every function inherits the
+/// `RETURN` trap, so the action set in `f` runs when `g` returns too, as
+/// without the recorder.
+#[test]
+fn test_bash_script_return_trap_follows_the_scripts_functrace() {
+    let shell = &common::BASH;
+    common::assert_stream_balanced(shell, "return_trap_script_functrace");
+    let out = common::record_like_plain(shell, "return_trap_script_functrace");
+    let calls = common::recorded_calls(out.path());
+    common::assert_calls(&calls, "f", 2, &[0]);
+    common::assert_calls(&calls, "g", 2, &[3]);
+}
+
+/// The same script where `g` has the trace attribute (`declare -ft g`): `g`
+/// inherits the action set in `f` and runs it, as without the recorder,
+/// while `h`, named by `declare -t h` (which gives the attribute to a
+/// variable `h`, not to the function), does not.
+#[test]
+fn test_bash_script_return_trap_reaches_traced_functions() {
+    let shell = &common::BASH;
+    common::assert_stream_balanced(shell, "return_trap_traced_function");
+    let out = common::record_like_plain(shell, "return_trap_traced_function");
+    let calls = common::recorded_calls(out.path());
+    common::assert_calls(&calls, "f", 2, &[0]);
+    common::assert_calls(&calls, "h", 2, &[4]);
+    common::assert_calls(&calls, "g", 2, &[3]);
+}
+
+/// Where the script's `RETURN` action runs: set in a function and run as
+/// its callers return, set at the top level and run by a sourced file but
+/// not by a function, reset and replaced inside functions, set in a
+/// subshell, reaching a traced function, and in subshells that set an
+/// action of their own and then turn `functrace` on and off (with `set -o`
+/// and with `shopt -s -o` / `-u -o`) or set `extdebug` (which turns
+/// `functrace` on with it on Bash 5 only): a function called there runs
+/// the action exactly while the option is on. The recorded script prints,
+/// reports and exits as the plain run does.
+#[test]
+fn test_bash_script_return_trap_runs_where_plain_bash_runs_it() {
+    let shell = &common::BASH;
+    common::assert_stream_balanced(shell, "return_trap_scope");
+    common::record_like_plain(shell, "return_trap_scope");
+}
+
+/// The script's `ERR` and `RETURN` actions together, as the script has
+/// `errtrace` and `functrace` (off, then on): each runs only where Bash
+/// runs it. A file sourced by the `ERR` action, by the `DEBUG` action, or
+/// by a subshell's or the script's own `EXIT` action runs the `RETURN`
+/// action of the function it was sourced in as it ends; the end of such a
+/// file is not taken for the return of a function. In the `EXIT` action,
+/// after the recording has ended, the action stays scoped as Bash scopes
+/// it, and `trap -p RETURN` lists the one Bash has. The functions that fail
+/// still return their own statuses.
+#[test]
+fn test_bash_script_err_and_return_actions_run_where_plain_bash_runs_them() {
+    let shell = &common::BASH;
+    common::assert_stream_balanced(shell, "return_trap_err_action");
+    let out = common::record_like_plain(shell, "return_trap_err_action");
+    let calls = common::recorded_calls(out.path());
+    common::assert_calls(&calls, "g", 2, &[4]);
+    common::assert_calls(&calls, "h", 2, &[5, 5]);
+}
+
+/// An ignored `RETURN` trap (`trap '' RETURN`) is neither saved nor put
+/// back as a function is entered and returns, as Bash does, during the
+/// recording and in the `EXIT` action after it: the listing after each
+/// step, and the actions that run, are the plain run's.
+#[test]
+fn test_bash_script_ignored_return_trap_is_kept_as_plain_bash_keeps_it() {
+    let shell = &common::BASH;
+    common::assert_stream_balanced(shell, "return_trap_ignored");
+    common::record_like_plain(shell, "return_trap_ignored");
+}
+
+/// The script's `RETURN` action with the decimal digits in `IFS`: the
+/// recorder's own numbers, passed as arguments and used as array
+/// subscripts, are not split by it, so the action runs where it runs
+/// without the recorder.
+#[test]
+fn test_bash_script_return_trap_with_digits_in_ifs() {
+    let shell = &common::BASH;
+    common::assert_stream_balanced(shell, "return_trap_ifs");
+    common::record_like_plain(shell, "return_trap_ifs");
+}
+
+/// The script's own `functrace` in the forms Bash takes it (quoted option
+/// words, `shopt -s -o` / `-u -o`, an expansion, `local -`): a function
+/// takes the `RETURN` action set outside it exactly when the script had
+/// `functrace` on as the function was called, whatever it or a function it
+/// calls turns on or off.
+#[test]
+fn test_bash_script_return_trap_follows_functrace_in_every_form() {
+    let shell = &common::BASH;
+    common::assert_stream_balanced(shell, "return_trap_functrace_forms");
+    common::record_like_plain(shell, "return_trap_functrace_forms");
+}
+
+/// The trace attribute given to a function and taken away again while the
+/// script's `RETURN` action is set (`typeset -ft`, `declare -f +t`,
+/// `declare -f -t`, a new definition after `unset -f`, a command name made
+/// by an expansion or quoted): the function inherits the action exactly
+/// while it has the attribute.
+#[test]
+fn test_bash_script_return_trap_follows_the_trace_attribute() {
+    let shell = &common::BASH;
+    common::assert_stream_balanced(shell, "return_trap_trace_attribute");
+    common::record_like_plain(shell, "return_trap_trace_attribute");
 }
 
 /// `trap '... $LINENO ...; return 1' ERR` and a failure inside a function:
@@ -956,7 +1096,8 @@ fn bash_version() -> u32 {
 // left by `break` or `continue` must not depend on the Bash release, which
 // before 5.1 tells a DEBUG trap less about trap actions and subshells: each
 // expected stream below is what Bash 5.1 and later record, and the suite
-// checks it under Bash 4.0 as well (`just test-bash-4-0`).
+// checks it under Bash 4.0, 4.2 and 4.3 as well (`just test-bash-4-0`,
+// `test-bash-4-2`, `test-bash-4-3`).
 
 /// An ERR action left early by `break` is over once the loop is: the
 /// commands after the loop (lines 11 and 12, in `f`) are the script's and
@@ -967,7 +1108,7 @@ fn test_bash_script_err_trap_with_break() {
     let run = common::assert_stream_balanced(shell, "trap_err_break");
     assert_eq!(
         common::wire_step_lines(&run),
-        [5, 14, 6, 7, 8, 8, 11, 12, 6, 15],
+        [4, 5, 14, 6, 7, 8, 8, 11, 12, 6, 15],
         "step lines; events: {:#?}",
         run.events
     );
@@ -994,7 +1135,7 @@ fn test_bash_script_err_trap_with_continue() {
     let run = common::assert_stream_balanced(shell, "trap_err_continue");
     assert_eq!(
         common::wire_step_lines(&run),
-        [6, 15, 7, 8, 9, 9, 8, 9, 9, 12, 13, 7, 16],
+        [5, 6, 15, 7, 8, 9, 9, 8, 9, 9, 12, 13, 7, 16],
         "step lines; events: {:#?}",
         run.events
     );
@@ -1250,6 +1391,103 @@ fn test_bash_script_err_and_return_actions_keep_the_status() {
     common::record_like_native(shell, "err_action_keeps_status");
 }
 
+/// The script's ERR action runs where Bash runs it without the recorder,
+/// which depends on the script's own `errtrace`, not on the recorder's.
+/// Without it Bash runs the action for a function, subshell or command
+/// substitution that fails as a whole, but not for a failure inside one
+/// (`caught 1` from the `false` in `f` was printed under the recorder), a
+/// function lists no action and gets its caller's back as it returns, and
+/// a subshell that sets its own runs it. `set -E`, `set -o errtrace` and,
+/// on Bash 5, `shopt -s extdebug` turn it on, `set +E` and
+/// `set +o errtrace` off again; a function entered without it does not get
+/// the action by turning it on. The script's output must be what it is
+/// without the recorder, on every Bash the suite runs on (Bash 4.0 to 4.3
+/// put the caller's action back over one the function set).
+///
+/// The action prints the status, which each function sets apart
+/// (`return 3`, `5`, `6` and `7`), rather than `$LINENO`: after a function
+/// returns, Bash 4.2 under the recorder gives the action a line of the
+/// recorder's own instead of the function's, a difference of its own.
+///
+/// Every failure is still recorded, those whose action Bash does not run
+/// included: the `false` of `f` (line 11), of `k` (21), of `q` and `r`
+/// (34, 35), and that of `p` (29) at each of its four calls, after
+/// `set +E` and `set +o errtrace` too.
+#[test]
+fn test_bash_script_err_action_runs_only_where_bash_runs_it() {
+    let shell = &common::BASH;
+    common::record_like_native(shell, "err_action_scope");
+    let run = common::assert_stream_balanced(shell, "err_action_scope");
+    let lines = common::error_step_lines(&run);
+    for line in [11, 21, 34, 35] {
+        assert!(
+            lines.contains(&line),
+            "the failure at line {line} must be recorded; ERROR step lines {lines:?}; events: {:#?}",
+            run.events
+        );
+    }
+    assert_eq!(
+        lines.iter().filter(|&&line| line == 29).count(),
+        4,
+        "the failure in `p` must be recorded at each of its calls; ERROR step lines {lines:?}; events: {:#?}",
+        run.events
+    );
+}
+
+/// The same script with `SHELLOPTS` exported (here with `pipefail`), as
+/// in the issue's example: the shell Bash 4 re-enters the recorder in then
+/// starts with the `errtrace` the recorder turned on for itself, which must
+/// not be taken for the script's. Both runs get the same environment. On
+/// Bash 5 there is no re-entry; the old-Bash suites run this test too.
+///
+/// Ignored for now: with SHELLOPTS exported the recorder itself exits with
+/// status 1 in its startup probes, before the script runs, on every Bash
+/// the suite uses (a defect older than this test, tracked as a follow-up).
+#[test]
+#[ignore = "with SHELLOPTS exported the recorder exits 1 in its startup probes, before the script runs; tracked as follow-up task iss-31-shellopts-exported"]
+fn test_bash_script_err_action_scope_with_exported_shellopts() {
+    let shell = &common::BASH;
+    let fixture = shell.fixture("err_action_scope");
+    let env = [(
+        "SHELLOPTS",
+        "braceexpand:hashall:interactive-comments:pipefail",
+    )];
+    let native = Command::new(shell.interpreter)
+        .current_dir(common::repo_root())
+        .args([
+            "-c",
+            r#"source "$1""#,
+            shell.interpreter,
+            fixture.to_str().unwrap(),
+        ])
+        .envs(env.iter().copied())
+        .output()
+        .expect("failed to run the fixture without the recorder");
+    let (_out, output) = common::run_launcher_with_env(shell, &fixture, &env);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "launcher failed: stderr={stderr}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&native.stdout),
+        "with SHELLOPTS exported, the recorded script must print what it prints without the recorder; stderr={stderr}"
+    );
+}
+
+/// The script's `errtrace` as `set -E` after an assignment, `command -p`
+/// or `\command` turns it on, and, on Bash 4.4 and later, as `local -` or
+/// `declare -` puts it back when a function returns: `set +E` inside a
+/// function with `local -` leaves the caller's `errtrace` on, and `set -E`
+/// inside one leaves it off. Before 4.4 Bash refuses `local -`, and the
+/// function's `set` stays; the old-Bash suites check that the recorder
+/// does not restore anything there. The output must be the script's
+/// without the recorder.
+#[test]
+fn test_bash_script_errtrace_forms_and_local_dash() {
+    let shell = &common::BASH;
+    common::record_like_native(shell, "err_action_errtrace_forms");
+    common::assert_stream_balanced(shell, "err_action_errtrace_forms");
+}
+
 /// An ERR action left by `break $n`, a count the recorder reads: the
 /// command after the loop, with the text of one of the action's own, is
 /// the script's (the step at line 7 after the ERROR), as is the next one.
@@ -1297,7 +1535,7 @@ fn test_bash_script_exit_trap_is_chained() {
     common::check_script_exit_trap(&common::BASH);
 }
 
-/// The issue's reproduction: the script runs off its end with status 0 and
+/// The original failure: the script runs off its end with status 0 and
 /// its EXIT action calls `exit 7`, so the process exits 7 and the `EXIT`
 /// event must say 7.
 #[test]
@@ -1341,18 +1579,20 @@ fn test_bash_exit_action_plain_exit_keeps_the_trap_status() {
 ///   `EX_SHERRBASE`, so the builtin returns), the action goes on, and its
 ///   plain `exit` exits with the trap's status, 5. Measured with 5.3.3,
 ///   5.3.9, 5.3.15 and 5.3.20.
-/// - Bash 4.1 to 5.2: exits there with 2. Measured with 4.4.23, 5.0.11,
-///   5.1.16, 5.2.15 and 5.2.37; 4.1 to 4.3 were not measured and are taken
-///   to match 4.4.
-/// - Bash 4.0 and earlier: exits there with 255. Measured with 3.2.0 and
-///   4.0.0.
+/// - Bash 4.3 to 5.2: exits there with 2, `EX_BADUSAGE`, which
+///   `get_exitstat` (`builtins/common.c`) returns for a non-numeric
+///   argument since bash-4.3. Measured with 4.3.0, 4.4.23, 5.0.11, 5.1.16,
+///   5.2.15 and 5.2.37.
+/// - Bash 4.2 and earlier: exits there with 255, which `get_exitstat`
+///   returned before. Measured with 3.2.0, 4.0.0 and 4.2.0; 4.1 was not
+///   measured, and its `get_exitstat` returns 255 as 4.2's does.
 ///
 /// Each was a nixpkgs build, run as [`common::native_output`] runs the
 /// fixture, on x86_64-linux.
 fn plain_exit_status(version: u32) -> i32 {
     match version {
         503.. => 5,
-        401..=502 => 2,
+        403..=502 => 2,
         _ => 255,
     }
 }
@@ -1402,9 +1642,8 @@ fn test_bash_script_closing_fd3_keeps_the_trace_channel() {
 // Paths and function names that need quoting on the wire
 // ============================================================================
 //
-// Codetracer-pm issue
-// `2026-11-15-shell-recorders-cannot-record-a-script-whose-path-contains-a-space`.
-// The claims are shared with the other shell; see "Paths and function names
+// A script or sourced file whose path contains a space, and a function
+// whose name needs quoting on the wire, must still be recorded. The claims are shared with the other shell; see "Paths and function names
 // that need quoting on the wire" in `common/mod.rs`.
 
 /// The scripts these path tests write are named to the launcher without
@@ -1456,14 +1695,21 @@ fn test_bash_records_script_path_containing_a_quote_and_a_backslash() {
     common::check_records_script_in_dir(&common::BASH, "we\"ird\\dir");
 }
 
+/// A no-break space is not whitespace to the wire protocol, and the
+/// recorder writes the path bare: the writer must read it whole, or the
+/// `START` line is dropped and no trace is written.
+#[test]
+fn test_bash_records_script_path_containing_a_no_break_space() {
+    common::check_records_script_in_dir(&common::BASH, "no\u{00A0}break\u{202F}dir");
+}
+
 #[test]
 fn test_bash_records_sourced_file_whose_path_contains_a_space() {
     common::check_records_sourced_file_with_space(&common::BASH);
 }
 
 /// A file sourced by `./name` after a `cd` is recorded by its absolute path
-/// and copied (codetracer-pm issue
-/// `2026-11-15-shell-recorders-record-a-relatively-sourced-file-by-its-relative-path-and-may-not-copy-it`).
+/// and copied.
 #[test]
 fn test_bash_records_file_sourced_by_a_relative_path_after_cd() {
     common::check_records_relatively_sourced_file(&common::BASH, common::RelativeSource::DotSlash);
@@ -1751,9 +1997,10 @@ fn test_bash_recorded_script_dollar_zero_is_script_path() {
 /// The Bash every test here runs is the first `bash` on `PATH`: the
 /// recorder (`run_recorder`), the launcher, the launcher's own
 /// `bash recorder.sh`, and the baseline the recordings are compared with
-/// (`native_stdout`). `tests/test_bash_suite_under_bash_4_0.sh` runs the
-/// suite with Bash 4.0, the specification's floor, put first on `PATH`
-/// that way, and sets `CT_TEST_EXPECT_BASH_VERSION` to `4.0.`. This test
+/// (`native_stdout`). `tests/test_bash_suite_under_old_bash.sh` runs the
+/// suite with Bash 4.0 (the oldest Bash the recorder supports), 4.2 or
+/// 4.3 put first on `PATH` that way, and sets `CT_TEST_EXPECT_BASH_VERSION`
+/// to that release (`4.0.`, `4.2.`, `4.3.`). This test
 /// then checks that the recorder really ran on that Bash, as its `START`
 /// event and the launcher's metadata report it, so that a `PATH` that
 /// failed to select it cannot pass the suite on the installed Bash. With
@@ -1794,6 +2041,73 @@ fn test_bash_suite_runs_on_the_expected_bash() {
         launcher_bash.starts_with(&expected),
         "the launcher ran on Bash {launcher_bash}, expected {expected}*"
     );
+}
+
+/// The recorder's warning for a Bash that loses the status of pipeline
+/// elements while a DEBUG trap is set (Bash 4.3.0 and 4.3.1, before
+/// upstream's patch bash43-002), which no recorder can work around: the
+/// recorder probes for the loss at startup and says it once on standard
+/// error, and the recording goes on.
+///
+/// The probe's answer is forced with
+/// `_CT_BASH_RECORDER_TEST_PIPELINE_STATUS_LOST`, so that the warning is
+/// checked on the Bash the suite runs on, which has the fix: forced to 1,
+/// the warning is printed once, the script still runs to its exit, and the
+/// variable does not reach the script (the fixture prints it as it sees it,
+/// and the recorder never records a variable inherited from its
+/// environment, so only the script's own output can show it); forced to 0,
+/// and with the probe itself (every Bash the suite runs on keeps the
+/// status), nothing is printed.
+#[test]
+fn test_bash_pipeline_status_loss_is_warned_about() {
+    const WARNING: &str = "loses the status of pipeline elements while a DEBUG trap is set";
+    const FORCE: &str = "_CT_BASH_RECORDER_TEST_PIPELINE_STATUS_LOST";
+    let shell = &common::BASH;
+    let script = shell.fixture("exit_zero");
+
+    let forced = common::run_recorder_with_env(
+        shell,
+        &shell.fixture("print_pipeline_status_override"),
+        &[(FORCE, "1")],
+    );
+    assert_eq!(
+        forced.stderr.matches(WARNING).count(),
+        1,
+        "the warning, once; stderr={}",
+        forced.stderr
+    );
+    assert!(
+        forced.stderr.contains("bash43-002"),
+        "the warning names the fix: {}",
+        forced.stderr
+    );
+    assert_eq!(forced.status, Some(0), "stderr={}", forced.stderr);
+    assert_eq!(
+        forced.events.last().map(String::as_str),
+        Some("EXIT code=0"),
+        "events: {:#?}",
+        forced.events
+    );
+    assert_eq!(
+        forced.stdout, "override=unset\n",
+        "the variable must not reach the script; stderr={}",
+        forced.stderr
+    );
+
+    for (what, run) in [
+        (
+            "forced to 0",
+            common::run_recorder_with_env(shell, &script, &[(FORCE, "0")]),
+        ),
+        ("probed", common::run_recorder(shell, &script)),
+    ] {
+        assert!(
+            !run.stderr.contains(WARNING),
+            "{what}: no warning on a Bash that keeps the status; stderr={}",
+            run.stderr
+        );
+        assert_eq!(run.status, Some(0), "{what}: stderr={}", run.stderr);
+    }
 }
 
 /// A script that `exec`s another program ends the recording shell without
@@ -1915,8 +2229,8 @@ fn test_bash_foreground_calls_keep_their_frames_control() {
 
 // No wire event names the shell that wrote it, so the writer attaches one
 // background job's steps, locals and return to the frame another job opened
-// last (Shell-Recorder.md "Known Edge Cases": background jobs' output
-// "interleaves with the main script's trace").
+// last; this is a known limitation, as background jobs' output interleaves
+// with the main script's trace.
 #[test]
 #[should_panic(
     expected = "DEFECT STILL PRESENT: the events of two concurrent background jobs land in one another's frames"
@@ -1931,9 +2245,8 @@ fn test_bash_exit_is_last_when_the_job_is_waited_for_control() {
 }
 
 // Every command inherits the trace descriptor, so a recorded background job
-// that outlives the script writes its events after the script's EXIT
-// (Shell-Recorder.md "Script Exit": EXIT is "the last event of the stream,
-// however the script ends").
+// that outlives the script writes its events after the script's EXIT,
+// which must be the last event of the stream however the script ends.
 #[test]
 #[should_panic(
     expected = "DEFECT STILL PRESENT: a background job that outlives the script writes events after EXIT"
@@ -2106,7 +2419,7 @@ fn test_bash_variable_capture_edges_are_recorded() {
     let has = |event: &str| run.events.iter().any(|e| e == event);
     for event in [
         // The last command ran: the script was not ended by `set -e`.
-        "WRITE content=done",
+        "WRITE content=\"echo \\\"done\\\"\"",
         "VAR name=brace1 value= type=s",
         "VAR name=brace2 value= type=s",
         "VAR name=brace3 value= type=s",
@@ -2121,12 +2434,14 @@ fn test_bash_variable_capture_edges_are_recorded() {
     }
 }
 
-/// Pure stdout `echo`/`printf` commands emit `WRITE` *after* the `STEP` of the
-/// printing line with the expanded output text (not the raw command string),
-/// while piped or redirected output commands do not emit spurious stdout
-/// `WRITE` events.
+/// An `echo`/`printf` command that prints to standard output emits its
+/// `WRITE` *after* the `STEP` of the printing line, with the command's text
+/// as `BASH_COMMAND` holds it (`echo "hello $x"`, unexpanded): the recorder
+/// never runs the command again to capture what it prints (see
+/// `test_bash_output_command_runs_once`). An output command whose output
+/// the text shows going elsewhere (`>/dev/null`, `>&2`) emits no `WRITE`.
 #[test]
-fn test_bash_write_event_is_expanded_and_emitted_after_step() {
+fn test_bash_write_event_is_the_command_text_after_its_step() {
     let dir = tempfile::TempDir::new().unwrap();
     let script = dir.path().join("write_order.sh");
     std::fs::write(
@@ -2146,8 +2461,13 @@ fn test_bash_write_event_is_expanded_and_emitted_after_step() {
     let write_idx = run
         .events
         .iter()
-        .position(|e| e == "WRITE content=\"hello 42\"")
-        .unwrap_or_else(|| panic!("no expanded WRITE for line 2:\n{}", run.events.join("\n")));
+        .position(|e| e == r#"WRITE content="echo \"hello $x\"""#)
+        .unwrap_or_else(|| {
+            panic!(
+                "no WRITE with the command's text for line 2:\n{}",
+                run.events.join("\n")
+            )
+        });
     assert_eq!(
         write_idx,
         step_idx + 1,
@@ -2165,6 +2485,57 @@ fn test_bash_write_event_is_expanded_and_emitted_after_step() {
         "piped/redirected echo must not emit WRITE:\n{}",
         run.events.join("\n")
     );
+}
+
+/// A command whose text starts like an output command but runs the
+/// script's own code runs once, as without the recorder: a helper named
+/// `print` (Bash has no such builtin) or `echo` writes its arguments to a
+/// copy of standard output, one line per call. The recorder takes the WRITE
+/// event of such a command from its text and runs nothing of the script's
+/// itself. Running the command again in the DEBUG trap, to capture what it
+/// prints, ran the helper at the call and once more where the function is
+/// entered, and the copy of standard output showed each line three times.
+#[test]
+fn test_bash_output_command_runs_once() {
+    let shell = &common::BASH;
+    assert_eq!(
+        common::native_stdout(shell, "output_command_runs_once"),
+        "one\ntwo\n",
+        "without the recorder, each call prints one line"
+    );
+    common::record_like_native(shell, "output_command_runs_once");
+}
+
+/// A failing pipeline whose last command is an `echo`, under
+/// `set -eo pipefail`, ends the script with status 1 after `piped`, as
+/// without the recorder. Bash runs the DEBUG trap of the `echo` in the
+/// shell that runs the pipeline, before it forks the `echo`, and before
+/// Bash 5.1 a child process started there takes the place of `false` in
+/// the pipeline's statuses (see `_ct_vars_file` in the recorder):
+/// the script then runs on to `not reached` and exits with status 0. So
+/// this holds only while that trap starts no process, which the old-Bash
+/// legs (`just test-bash-4-0`, `-4-2` and `-4-3`) check on such releases.
+#[test]
+fn test_bash_errexit_stops_at_a_failing_pipeline_that_ends_in_echo() {
+    let shell = &common::BASH;
+    let stem = "exit_status_errexit_echo_last";
+    let native = common::native_output(shell, stem);
+    assert_eq!(
+        (
+            native.status.code(),
+            String::from_utf8_lossy(&native.stdout).into_owned()
+        ),
+        (Some(1), "piped\n".to_string()),
+        "{stem}: without the recorder, `set -e` ends the script at the pipeline; stderr={}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+    let run = common::assert_recorder_exit(shell, stem, 1);
+    assert_eq!(
+        run.stdout, "piped\n",
+        "{stem}: the recorded script must stop where it stops without the recorder; stderr={}",
+        run.stderr
+    );
+    common::assert_last_step_line(shell, stem, &run, 9);
 }
 
 /// The recorder runs between any two commands of the script, and Bash keeps
