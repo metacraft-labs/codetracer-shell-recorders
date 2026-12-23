@@ -248,10 +248,24 @@ typeset -a _ct_frame_depths _ct_frame_kinds
 # made inside a function is left pending while the functions return, while
 # one made at the top level of the script or of a sourced file ends the
 # shell at once (see `_ct_hooks_first_only`).
+#
+# The DEBUG trap runs once for a whole list, so `f && exit 4` at the top
+# level is seen before `f` runs, and the `exit` after `f` returns is not
+# seen again: what the trap saw last is the last command of `f`. When that
+# command is not an `exit` alone (`[[ -z $x ]] || exit 3` may not run its
+# `exit`) and a command still running outside every function names `exit`
+# too, the `exit` may have been made there, and `_ct_exit_suspect_fn` is 0:
+# the hooks then run as after any other `exit`, as they did before this
+# was told apart. `_ct_exit_mentions` holds, for each level of open frames
+# from the top level down, 1 when the command the trap saw last at that
+# level names `exit`, else 0; `_ct_exit_first_fn` is a scratch variable of
+# the trap.
 typeset -a _ct_held_returns
 _ct_exit_suspect=0
 _ct_exit_suspect_size=0
 _ct_exit_suspect_fn=0
+typeset -a _ct_exit_mentions
+_ct_exit_first_fn=0
 
 # While `exit` is pending, zsh ends the list of a function's EXIT trap as
 # soon as a shell function the list calls returns: it sets `retflag` there,
@@ -290,6 +304,14 @@ _ct_mentions_exit() {
     _ct_text="${_ct_text//\'[^\']#\'/}"
     _ct_text="${_ct_text//\"[^\"]#\"/}"
     [[ "$_ct_text" =~ $_ct_exit_re ]]
+}
+
+# Whether the command $1, as ZSH_DEBUG_CMD holds it, is an `exit` alone
+# (`exit`, `exit 3`), which runs its `exit` once it runs: not a list, a
+# pipeline or a background job, whose `;`, `&` or `|` may end it before its
+# `exit`. Returns 0 when it is.
+_ct_is_plain_exit() {
+    [[ "$1" == exit || "$1" == "exit "* ]] && [[ "$1" != *[\;\&\|]* ]]
 }
 
 # Whether the command $1, as ZSH_DEBUG_CMD holds it, is an output command
@@ -2938,10 +2960,30 @@ _ct_debug_action='
             # shell exits. Counted after the CALL above, so that a function
             # whose first command is the `exit` (`f() { exit 3 }`) is among
             # the frames it unwinds.
+            # The levels deeper than this command are gone (see
+            # `_ct_exit_mentions`); this command is the one at its level.
+            # Cleared only when longer: clearing a slice past the end of an
+            # array pads it.
+            if (( ${#_ct_exit_mentions} > ${#_ct_frame_depths} )); then
+                _ct_exit_mentions[${#_ct_frame_depths}+1,-1]=()
+            fi
             if _ct_mentions_exit "$_ct_cmd"; then
                 _ct_exit_suspect=1
                 _ct_exit_suspect_size=${#_ct_frame_depths}
                 _ct_exit_suspect_fn=${_ct_frame_kinds[(Ie)f]}
+                # The `exit` may have been made outside every function, by
+                # a command still running at a level above the first
+                # function frame. The levels hold 0 or 1, so the joined
+                # slice names a 1 when one of them does.
+                if (( _ct_exit_suspect_fn )) && ! _ct_is_plain_exit "$_ct_cmd"; then
+                    _ct_exit_first_fn=${_ct_frame_kinds[(ie)f]}
+                    if [[ "${_ct_exit_mentions[1,_ct_exit_first_fn]}" == *1* ]]; then
+                        _ct_exit_suspect_fn=0
+                    fi
+                fi
+                _ct_exit_mentions[${#_ct_frame_depths}+1]=1
+            else
+                _ct_exit_mentions[${#_ct_frame_depths}+1]=0
             fi
 
             _ct_prev_depth=$_ct_depth

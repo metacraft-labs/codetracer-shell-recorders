@@ -2054,6 +2054,58 @@ fn test_zsh_exit_action_hooks_after_an_exit_not_run_in_a_function_all_run() {
     );
 }
 
+/// `f && exit 4` at the top level, where the last command of `f` names
+/// `exit` without running it: the `exit` is made at the top level, so every
+/// hook runs, though the last command the recorder saw was inside `f`.
+#[test]
+fn test_zsh_hooks_after_an_exit_after_a_function_all_run() {
+    require_zsh!();
+    common::check_exit_action_sets_exit_code(
+        &common::ZSH,
+        "zshexit_hooks_after_exit_after_function",
+        4,
+        9,
+    );
+}
+
+/// As above, with an EXIT action: every hook runs after the action.
+#[test]
+fn test_zsh_exit_action_hooks_after_an_exit_after_a_function_all_run() {
+    require_zsh!();
+    common::check_exit_action_sets_exit_code(
+        &common::ZSH,
+        "trap_exit_hooks_after_exit_after_function",
+        4,
+        9,
+    );
+}
+
+/// The same list run inside a function: its `exit` is made inside that
+/// function, so only the first hook runs.
+#[test]
+fn test_zsh_hooks_after_an_exit_after_a_function_in_a_function_run_only_the_first() {
+    require_zsh!();
+    common::check_exit_action_sets_exit_code(
+        &common::ZSH,
+        "zshexit_hooks_after_exit_after_function_in_function",
+        4,
+        8,
+    );
+}
+
+/// `g && exit 4`, where `g` runs an `exit` alone: the `exit` is made inside
+/// `g`, so only the first hook runs, though the list names `exit` as well.
+#[test]
+fn test_zsh_hooks_after_an_exit_in_a_function_of_a_list_run_only_the_first() {
+    require_zsh!();
+    common::check_exit_action_sets_exit_code(
+        &common::ZSH,
+        "zshexit_hooks_after_exit_in_function_in_list",
+        2,
+        8,
+    );
+}
+
 /// An `exit` in an `always` block of the EXIT action ends that block.
 #[test]
 fn test_zsh_exit_action_exit_in_an_always_block_ends_it() {
