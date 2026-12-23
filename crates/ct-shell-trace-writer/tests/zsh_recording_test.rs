@@ -1996,6 +1996,74 @@ fn test_zsh_hooks_after_an_exit_not_run_in_a_function_all_run() {
     );
 }
 
+/// With an EXIT action, after an `exit` made inside a function, zsh runs
+/// the first hook of `zshexit_functions` that names a function, and no
+/// other: the recorder runs that one too, after the action.
+#[test]
+fn test_zsh_exit_action_hooks_after_exit_in_a_function_run_only_the_first() {
+    require_zsh!();
+    common::check_exit_action_sets_exit_code(
+        &common::ZSH,
+        "trap_exit_hooks_after_exit_in_function",
+        2,
+        9,
+    );
+}
+
+/// As above, with an `exit` in that first hook: the process exits with its
+/// status, and the EXIT event says it.
+#[test]
+fn test_zsh_exit_action_hooks_after_exit_in_a_function_when_the_first_exits() {
+    require_zsh!();
+    common::check_exit_action_sets_exit_code(
+        &common::ZSH,
+        "trap_exit_hooks_after_exit_in_function_first_exits",
+        6,
+        9,
+    );
+}
+
+/// With an EXIT action and a `zshexit` function, after an `exit` made
+/// inside a function, `zshexit` is the first exit hook: no hook of
+/// `zshexit_functions` runs after it.
+#[test]
+fn test_zsh_exit_action_zshexit_after_exit_in_a_function_runs_alone() {
+    require_zsh!();
+    common::check_exit_action_sets_exit_code(
+        &common::ZSH,
+        "trap_exit_zshexit_after_exit_in_function",
+        2,
+        9,
+    );
+}
+
+/// With an EXIT action, an `exit` at the top level of a sourced file is not
+/// made inside a function: every hook runs after the action.
+#[test]
+fn test_zsh_exit_action_hooks_after_exit_in_a_sourced_file_all_run() {
+    require_zsh!();
+    common::check_exit_action_sets_exit_code(
+        &common::ZSH,
+        "trap_exit_hooks_after_exit_in_sourced_file",
+        2,
+        6,
+    );
+}
+
+/// With an EXIT action, a function whose last command names `exit` without
+/// running it makes no `exit`: when the script then runs off its end, every
+/// hook runs after the action.
+#[test]
+fn test_zsh_exit_action_hooks_after_an_exit_not_run_in_a_function_all_run() {
+    require_zsh!();
+    common::check_exit_action_sets_exit_code(
+        &common::ZSH,
+        "trap_exit_hooks_after_exit_not_run_in_function",
+        0,
+        9,
+    );
+}
+
 /// An `exit` in an `always` block of the EXIT action ends that block.
 #[test]
 fn test_zsh_exit_action_exit_in_an_always_block_ends_it() {

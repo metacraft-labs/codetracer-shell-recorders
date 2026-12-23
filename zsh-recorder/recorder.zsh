@@ -1008,18 +1008,21 @@ _ct_zshexit_first() {
     fi
     # zsh no longer lists the EXIT trap it has run.
     _ct_exit_action_traps=()
+    # After an `exit` made inside a function, zsh runs only the first of the
+    # exit hooks (`_ct_hooks_first_only`): `zshexit`, if there is one, and
+    # then no hook of `zshexit_functions`; else the first of those. Not after
+    # an ERR_EXIT exit (see above), nor after the script ran off its end, as
+    # in `_ct_exit_through_hooks`.
+    _ct_hooks_first_only=$(( ! _ct_exit_via_errexit && _ct_exit_suspect && _ct_exit_suspect_fn && ! _ct_ran_off_end ))
     if (( ${+functions[zshexit]} )); then
         _ct_exit_action_stop_depth=-1
         _ct_restore_script_options $_ct_hooks_status && :
         zshexit "$@"
-    fi
-    # After an `exit` in a function (`_ct_exit_suspect_size` is the number
-    # of frames that `exit` unwound), zsh ends every function as `zshexit`
-    # returns and so runs no hook of `zshexit_functions`.
-    if (( ! _ct_exit_via_errexit && _ct_exit_suspect && _ct_exit_suspect_size > 0 )); then
-        _ct_exit_finish
-        _ct_suppress_script_hooks
-        return 0
+        if (( _ct_hooks_first_only )); then
+            _ct_exit_finish
+            _ct_suppress_script_hooks
+            return 0
+        fi
     fi
     _ct_restore_script_options $_ct_hooks_status && :
     _ct_run_script_hooks "${zshexit_functions[@]}"
