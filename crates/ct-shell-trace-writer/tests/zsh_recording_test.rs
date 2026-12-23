@@ -1887,6 +1887,62 @@ fn test_zsh_trap_in_a_hook_after_exit_in_a_function_runs() {
     );
 }
 
+/// `${name?message}` on an unset name in a zshexit hook ends the shell with
+/// status 1 and runs no hook after it; the EXIT event is still written,
+/// last, and says 1.
+#[test]
+fn test_zsh_hook_unset_parameter_error_writes_the_exit_event() {
+    require_zsh!();
+    common::check_exit_action_sets_exit_code(
+        &common::ZSH,
+        "zshexit_hook_unset_parameter_error",
+        1,
+        8,
+    );
+}
+
+/// A NO_UNSET error in a zshexit hook ends that hook and runs no hook
+/// after it; the shell exits with the status it was exiting with, and the
+/// EXIT event is still written, last, with that status.
+#[test]
+fn test_zsh_hook_nounset_error_writes_the_exit_event() {
+    require_zsh!();
+    common::check_exit_action_sets_exit_code(&common::ZSH, "zshexit_hook_nounset_error", 2, 9);
+}
+
+/// As above, for an assignment to a read-only parameter.
+#[test]
+fn test_zsh_hook_readonly_error_writes_the_exit_event() {
+    require_zsh!();
+    common::check_exit_action_sets_exit_code(&common::ZSH, "zshexit_hook_readonly_error", 2, 9);
+}
+
+/// With an EXIT action, `${name?message}` on an unset name in a later hook
+/// still ends the shell with status 1, and the EXIT event says 1.
+#[test]
+fn test_zsh_exit_action_hook_unset_parameter_error_writes_the_exit_event() {
+    require_zsh!();
+    common::check_exit_action_sets_exit_code(
+        &common::ZSH,
+        "trap_exit_hook_unset_parameter_error",
+        1,
+        9,
+    );
+}
+
+/// With an EXIT action, an error in a later hook ends the hooks, and the
+/// EXIT event says the status the shell was exiting with.
+#[test]
+fn test_zsh_exit_action_hook_readonly_error_writes_the_exit_event() {
+    require_zsh!();
+    common::check_exit_action_sets_exit_code(
+        &common::ZSH,
+        "trap_exit_hook_readonly_error",
+        2,
+        10,
+    );
+}
+
 /// An `exit` in an `always` block of the EXIT action ends that block.
 #[test]
 fn test_zsh_exit_action_exit_in_an_always_block_ends_it() {

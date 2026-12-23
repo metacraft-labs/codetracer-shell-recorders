@@ -827,6 +827,10 @@ _ct_hook_status=0
 # The `$?` the script's hooks get, and whether `_ct_zshexit_first` runs
 # those of `zshexit_functions` itself.
 _ct_hooks_status=0
+# Whether the hook `_ct_run_script_hooks` runs was ended by an error, and
+# whether that error was the one of `${name?message}` (see there).
+_ct_hook_failed=0
+_ct_hook_hard=0
 # Set while `_ct_zshexit_first` calls the hook, and once the hook has run the
 # action there and left the rest to `_ct_zshexit_first` (`_ct_exit_finish`).
 _ct_in_wrapper=0
@@ -1022,6 +1026,24 @@ _ct_exit_finish() {
 # and then keep zsh from running any hook of `zshexit_functions` again (see
 # `_ct_zshexit_first`): they are removed, at the exit. In the script's
 # options.
+#
+# An error in a hook (an unset parameter under NO_UNSET, an assignment to a
+# read-only one, a bad substitution) ends that hook, and zsh, whose error
+# flag stays set, runs no hook after it; the shell exits with the status it
+# was exiting with. The error of `${name?message}` on an unset `name` also
+# sets that status to 1, as `exit 1` would. Either error would also end the
+# recorder's code here before the EXIT event is written, so each hook runs
+# from an `eval` whose list notes that the hook returned (`_ct_hook_failed`
+# stays 1 otherwise): zsh clears an ordinary error as the `eval` returns,
+# and the loop stops at it. The error of `${name?message}` is not cleared
+# there (see `_ct_exit_action_list`), so it also ends the command after the
+# `eval` (`_ct_hook_hard` stays 1); after an `always` block zsh keeps only
+# an ordinary error, which the `eval` has cleared, so the block around the
+# two ends it. No function is called between the hook and these checks:
+# while an `exit` made inside a function is pending, zsh ends a list as
+# soon as a function it calls returns.
+# See: https://zsh.sourceforge.io/Doc/Release/Shell-Grammar.html#Complex-Commands
+#      https://zsh.sourceforge.io/Doc/Release/Expansion.html#Parameter-Expansion
 _ct_run_script_hooks() {
     local _ct_h
     for _ct_h in "$@"; do
@@ -1029,8 +1051,20 @@ _ct_run_script_hooks() {
         if (( ${+functions[$_ct_h]} )); then
             # An `exit` in an earlier hook ended that hook only.
             _ct_exit_action_stop_depth=-1
-            _ct_set_status $_ct_hooks_status && :
-            "$_ct_h"
+            _ct_hook_failed=1
+            _ct_hook_hard=1
+            {
+                _ct_set_status $_ct_hooks_status && :
+                eval '"$_ct_h"; _ct_hook_failed=0'
+                _ct_hook_hard=0
+            } always {
+                if (( _ct_hook_hard )); then
+                    _ct_exit_action_status=1
+                fi
+            }
+            if (( _ct_hook_failed )); then
+                break
+            fi
         fi
     done
     # Also those run here that a hook took out of the array: zsh may hold a
