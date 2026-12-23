@@ -1814,6 +1814,79 @@ fn test_zsh_hook_rewriting_the_hooks_without_exit_action_runs_each_once() {
     common::check_exit_action_sets_exit_code(&common::ZSH, "zshexit_hook_rewrites_hooks", 6, 8);
 }
 
+/// A function that a zshexit hook calls keeps its own EXIT trap: zsh runs
+/// it when the function returns, inside the hook, also while the recorder
+/// runs the script's hooks itself.
+#[test]
+fn test_zsh_hook_calling_a_function_with_an_exit_trap_runs_that_trap() {
+    require_zsh!();
+    common::check_exit_action_sets_exit_code(
+        &common::ZSH,
+        "zshexit_hook_function_exit_trap",
+        0,
+        8,
+    );
+}
+
+/// As above, after the script's own `exit 4`: the function's EXIT trap
+/// runs, and the process still exits 4.
+#[test]
+fn test_zsh_hook_calling_a_function_with_an_exit_trap_after_exit_runs_that_trap() {
+    require_zsh!();
+    common::check_exit_action_sets_exit_code(
+        &common::ZSH,
+        "zshexit_hook_function_exit_trap_after_exit",
+        4,
+        9,
+    );
+}
+
+/// A zshexit hook that sets an EXIT trap of its own and calls `exit` runs
+/// that trap as the `exit` ends it, and the next hook still runs.
+#[test]
+fn test_zsh_hook_with_its_own_exit_trap_runs_it_when_it_exits() {
+    require_zsh!();
+    common::check_exit_action_sets_exit_code(
+        &common::ZSH,
+        "zshexit_hook_own_exit_trap_and_exit",
+        3,
+        8,
+    );
+}
+
+/// An EXIT trap set in a zshexit hook is the hook's own, and runs when the
+/// hook returns.
+#[test]
+fn test_zsh_exit_trap_set_in_a_hook_runs() {
+    require_zsh!();
+    common::check_exit_action_sets_exit_code(&common::ZSH, "zshexit_hook_sets_exit_trap", 0, 6);
+}
+
+/// As above, under LOCAL_TRAPS.
+#[test]
+fn test_zsh_exit_trap_set_in_a_hook_under_localtraps_runs() {
+    require_zsh!();
+    common::check_exit_action_sets_exit_code(
+        &common::ZSH,
+        "zshexit_hook_sets_exit_trap_localtraps",
+        0,
+        8,
+    );
+}
+
+/// After an `exit` made inside a function, a function that a zshexit hook
+/// calls runs whole through its `trap` command, and its EXIT trap runs.
+#[test]
+fn test_zsh_trap_in_a_hook_after_exit_in_a_function_runs() {
+    require_zsh!();
+    common::check_exit_action_sets_exit_code(
+        &common::ZSH,
+        "zshexit_hook_trap_after_exit_in_function",
+        5,
+        9,
+    );
+}
+
 /// An `exit` in an `always` block of the EXIT action ends that block.
 #[test]
 fn test_zsh_exit_action_exit_in_an_always_block_ends_it() {

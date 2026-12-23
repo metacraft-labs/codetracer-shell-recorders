@@ -1972,6 +1972,42 @@ _ct_capture_declarations() {
 _ct_reply=""
 
 # The `trap` shim, beside this file, and the alias text that runs it.
+#
+# recorder.zsh defines `alias trap="source <the shim> --ct-trap"` before it
+# sources the recorded script, so every `trap ...` of the script runs the
+# shim with `--ct-trap` and the `trap` arguments as its positional
+# parameters. (The marker keeps a bare `trap`, which passes no arguments,
+# from seeing the caller's positional parameters instead.) See "Traps set
+# by the script".
+#
+# The shim is sourced, not called, so its `builtin trap` commands run in
+# the scope of the command that called `trap`: an EXIT trap set in a
+# function is that function's, and LOCAL_TRAPS behaves natively. The work
+# that needs no particular scope is done by this file's functions; only
+# the `builtin trap` calls themselves are made there, at the shim's top
+# level. Its variables are globals the recorder declared, so that nothing
+# there creates a variable in the script's scope.
+#
+# Its commands are not recorded: the recorder's DEBUG and ZERR traps leave
+# the shim out (`_ct_is_recorder_file`). Its status is the `trap` status.
+#
+# The shim holds no blank or comment-only line and does not end with
+# `return`: after an `exit` made inside a function, zsh (5.9) ends a file
+# sourced from a zshexit hook at its first such line or at a `return`, and
+# the function that sourced it with it. Its comments are kept here instead:
+# - `_ct_shim_b` is the first subscript of an array in the script's
+#   options: KSH_ARRAYS makes it 0. The recorder's functions run in their
+#   own options; the shim runs in the script's.
+# - `_ct_shim_caller` is where the script called `trap` ("<function or
+#   file>:<line>"), for the builtin's error messages
+#   (`_ct_trap_report_error`).
+# - For `list`, the listing must be written by this shell, at the script's
+#   scope (it includes a function's own EXIT trap); without a temporary
+#   file for it, zsh's listing is shown as it is.
+# - For `apply`, each operation is its argument count followed by its
+#   arguments.
+# See: https://zsh.sourceforge.io/Doc/Release/Shell-Builtin-Commands.html#index-trap
+#      https://zsh.sourceforge.io/Doc/Release/Options.html#index-KSHARRAYS
 _ct_shim_path="${_ct_recorder_path:h}/trap-shim.zsh"
 _ct_trap_alias_text="source ${(q)_ct_shim_path} --ct-trap"
 
@@ -2506,6 +2542,10 @@ _ct_trap_plan() {
     local -a _ct_t_others _ct_t_mine _ct_t_inaction
     for _ct_t_spec in "${_ct_t_specs[@]}"; do
         if ! _ct_trap_condition "$_ct_t_spec"; then
+            _ct_t_others+=("$_ct_t_spec")
+        elif (( _ct_exit_action_running )) && [[ "$_ct_reply" == EXIT ]] &&
+             (( ! ${funcstack[(Ie)_ct_exit_action_list]} )); then
+            # A function's EXIT trap in a zshexit hook: native.
             _ct_t_others+=("$_ct_t_spec")
         elif (( _ct_exit_action_running )); then
             # Inside the script's EXIT action, run by the zshexit hook: a
