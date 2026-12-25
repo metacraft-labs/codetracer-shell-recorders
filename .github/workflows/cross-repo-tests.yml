@@ -69,14 +69,6 @@ jobs:
     if: ${{ github.event_name == 'repository_dispatch' || github.repository == 'metacraft-labs/codetracer-shell-recorders' }}
 
     steps:
-      - name: Generate CI token
-        id: app-token
-        uses: actions/create-github-app-token@v2
-        with:
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
-          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
-          owner: metacraft-labs
-
       # 1. Checkout this repository (codetracer-shell-recorders)
       - name: Checkout codetracer-shell-recorders
         uses: actions/checkout@v4
@@ -115,11 +107,16 @@ jobs:
       # `codetracer!=<sha>` to acknowledge that it replaces the locked revision;
       # `on-lock-override: error` fails the job on any unacknowledged one.
       - name: Setup dev env
-        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@021577a76ba4b2beb7fbffd6916f7d11e903c3be
         with:
+          # A read-only token for exactly the private repository this action
+          # clones, for its own steps; later steps that fetch run inside
+          # refresh-build-auth.
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          app-private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          repositories: codetracer-native-recorder
           env-flavor: nix
           on-lock-override: error
-          gh-token: ${{ steps.app-token.outputs.token }}
           substituters: ${{ vars.SUBSTITUTERS }}
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           attic-token: ${{ secrets.ATTIC_TOKEN }}
@@ -150,16 +147,32 @@ jobs:
       # 5. Generate tree-sitter-nim parser (gitignored generated file)
       #
       # Use the actual lock-pinned codetracer flake environment for parser tools.
+      # codetracer's .envrc loads its flake through nix-direnv, which fetches
+      # every input in its lock, the private ones included.
       - name: Generate tree-sitter-nim parser
-        run: |
-          cd "${GITHUB_WORKSPACE}/../codetracer/libs/tree-sitter-nim"
-          direnv allow "${GITHUB_WORKSPACE}/../codetracer"
-          direnv exec "${GITHUB_WORKSPACE}/../codetracer" tree-sitter generate
-          ls -la src/parser.c
+        uses: metacraft-labs/metacraft-github-actions/refresh-build-auth@021577a76ba4b2beb7fbffd6916f7d11e903c3be
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          repositories: codetracer-native-backend codetracer-native-recorder codetracer-visual-replay
+          run: |
+            cd "${GITHUB_WORKSPACE}/../codetracer/libs/tree-sitter-nim"
+            direnv allow "${GITHUB_WORKSPACE}/../codetracer"
+            direnv exec "${GITHUB_WORKSPACE}/../codetracer" tree-sitter generate
+            ls -la src/parser.c
 
       # 6. Run cross-repo integration tests
       - name: Run cross-repo integration tests
-        run: dev-exec bash scripts/run-cross-repo-tests.sh all
+        # It enters codetracer's dev shell, and db-backend's build.rs enters
+        # codetracer-native-recorder's (`repro exec`), whose dev shell
+        # includes codetracer-rr.
+        uses: metacraft-labs/metacraft-github-actions/refresh-build-auth@021577a76ba4b2beb7fbffd6916f7d11e903c3be
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          repositories: codetracer-native-backend codetracer-native-recorder codetracer-visual-replay codetracer-rr
+          run: |
+            dev-exec bash scripts/run-cross-repo-tests.sh all
 
       # 7. Upload test logs on failure
       - name: Upload cross-repo test logs
