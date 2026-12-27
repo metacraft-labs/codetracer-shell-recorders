@@ -17,7 +17,7 @@
     # with the flags the library requires (--threads:off, one process heap),
     # so this revision must carry that build script.
     codetracer-trace-format = {
-      url = "github:metacraft-labs/codetracer-trace-format/096e3f5cb73f125390dc394957b3faaa958a3e93";
+      url = "github:metacraft-labs/codetracer-trace-format/2f01e602e70f69a04675293f3fa0d5bad9f196a1";
       flake = false;
     };
 
