@@ -12,6 +12,13 @@
 # `ct-print --full` upgrade — exact decoded values for every step
 # var, call arg, and return value, plus a strict ValueRecord variant
 # invariant so any future format additions surface loudly.
+# T14 checks that `trace_db_metadata.json` is valid JSON for every path
+# and argument, and T15 that a missing, unreadable or folder script is
+# refused with the status and message of a direct `zsh` call and no
+# bundle. The unreadable-file case is skipped by name when read
+# permission does not bind this user. T16 checks that `--out-dir` keeps
+# the original bytes of a name that is not UTF-8, and T17 that a script
+# whose own name is not UTF-8 is recorded under that name.
 #
 # Usage: bash tests/test_zsh_recorder_cli.sh
 #
@@ -834,6 +841,224 @@ elif [[ "$(uname -s)" == Linux ]]; then
   fail "T13 failed START write: /dev/full is missing on Linux"
 else
   echo "skipped: T13 failed START write — no /dev/full on $(uname -s)"
+fi
+
+# ---------------------------------------------------------------------------
+# T14. trace_db_metadata.json is valid JSON for every path and argument.
+# See T15 in tests/test_bash_recorder_cli.sh for the behaviour it checks.
+# ---------------------------------------------------------------------------
+
+# lossy_utf8_of <string> -- prints $1 with every invalid UTF-8 sequence
+# replaced by U+FFFD, matching String::from_utf8_lossy.
+lossy_utf8_of() {
+  python3 -c '
+import sys
+s = sys.argv[1]
+b = s.encode("utf-8", "surrogateescape")
+sys.stdout.write(b.decode("utf-8", "replace"))
+' "$1"
+}
+
+# native_recorded_path <path> -- the form the launcher writes for a path.
+native_recorded_path() {
+  case "${OSTYPE}" in
+    msys* | cygwin*) cygpath -m -l -- "$1" ;;
+    *) printf '%s\n' "$1" ;;
+  esac
+}
+
+# expect_metadata_json <label> <out-dir> <program> <workdir> [args...]
+expect_metadata_json() {
+  local label="$1" out_dir="$2" program="$3" workdir="$4"
+  shift 4
+  local meta="${out_dir}/trace_db_metadata.json"
+  local want_program want_workdir want_args got
+  [[ -f "${meta}" ]] || fail "${label}: ${meta} was not written"
+  jq -e . "${meta}" >/dev/null \
+    || fail "${label}: ${meta} is not valid JSON: $(cat -A "${meta}" 2>&1)"
+  want_program="$(lossy_utf8_of "$(native_recorded_path "${program}")")"
+  want_workdir="$(lossy_utf8_of "$(native_recorded_path "${workdir}")")"
+  want_args="$(
+    python3 -c '
+import json, sys
+args = []
+for s in sys.argv[1:]:
+    b = s.encode("utf-8", "surrogateescape")
+    args.append(b.decode("utf-8", "replace"))
+json.dump(args, sys.stdout, ensure_ascii=False)
+' "$@"
+  )"
+  got="$(jq -c '{program, workdir, args}' "${meta}")"
+  jq -e --arg program "${want_program}" --arg workdir "${want_workdir}" \
+    --argjson args "${want_args}" \
+    '.program == $program and .workdir == $workdir and .args == $args' \
+    "${meta}" >/dev/null \
+    || fail "${label}: decoded metadata ${got} does not match program=${want_program} workdir=${want_workdir} args=${want_args}"
+  pass "${label}: jq parsed metadata, program/workdir/args match the originals"
+}
+
+JSON_SCRIPT_BODY='echo json-marker'
+JSON_PLAIN="${WORK_DIR}/json-plain.zsh"
+printf '%s\n' "${JSON_SCRIPT_BODY}" > "${JSON_PLAIN}"
+
+JSON_QUOTE_DIR="${WORK_DIR}/we\"ird"
+mkdir -p "${JSON_QUOTE_DIR}"
+JSON_QUOTE_SCRIPT="${JSON_QUOTE_DIR}/quoted.zsh"
+printf '%s\n' "${JSON_SCRIPT_BODY}" > "${JSON_QUOTE_SCRIPT}"
+
+JSON_TAB_DIR="${WORK_DIR}/tab"$'\t'"dir"
+mkdir -p "${JSON_TAB_DIR}"
+JSON_TAB_SCRIPT="${JSON_TAB_DIR}/tabbed.zsh"
+printf '%s\n' "${JSON_SCRIPT_BODY}" > "${JSON_TAB_SCRIPT}"
+
+JSON_BSLASH_DIR="${WORK_DIR}/back\\slash"
+mkdir -p "${JSON_BSLASH_DIR}"
+JSON_BSLASH_SCRIPT="${JSON_BSLASH_DIR}/slashed.zsh"
+printf '%s\n' "${JSON_SCRIPT_BODY}" > "${JSON_BSLASH_SCRIPT}"
+
+OUT_DIR_T14="${WORK_DIR}/t14-quote-dir"
+mkdir -p "${OUT_DIR_T14}"
+pushd "${JSON_QUOTE_DIR}" >/dev/null
+run_launcher "${OUT_DIR_T14}" "${JSON_QUOTE_SCRIPT}" 'arg"quote' $'tab\targ' $'nl\narg' 'back\\slash'
+popd >/dev/null
+[[ "${RUN_RC}" == "0" ]] \
+  || fail "T14 quote dir: launcher exited ${RUN_RC}; stderr: ${RUN_STDERR}"
+expect_metadata_json "T14 quote in path, workdir and arguments" \
+  "${OUT_DIR_T14}" "${JSON_QUOTE_SCRIPT}" "${JSON_QUOTE_DIR}" \
+  'arg"quote' $'tab\targ' $'nl\narg' 'back\\slash'
+
+OUT_DIR_T14B="${WORK_DIR}/t14-tab-path"
+mkdir -p "${OUT_DIR_T14B}"
+run_launcher "${OUT_DIR_T14B}" "${JSON_TAB_SCRIPT}" $'a\tb'
+[[ "${RUN_RC}" == "0" ]] \
+  || fail "T14 tab path: launcher exited ${RUN_RC}; stderr: ${RUN_STDERR}"
+expect_metadata_json "T14 tab in path and argument" \
+  "${OUT_DIR_T14B}" "${JSON_TAB_SCRIPT}" "$(pwd)" $'a\tb'
+
+OUT_DIR_T14C="${WORK_DIR}/t14-backslash-path"
+mkdir -p "${OUT_DIR_T14C}"
+run_launcher "${OUT_DIR_T14C}" "${JSON_BSLASH_SCRIPT}" $'\x01\x1f'
+[[ "${RUN_RC}" == "0" ]] \
+  || fail "T14 backslash path: launcher exited ${RUN_RC}; stderr: ${RUN_STDERR}"
+expect_metadata_json "T14 backslash in path, controls in argument" \
+  "${OUT_DIR_T14C}" "${JSON_BSLASH_SCRIPT}" "$(pwd)" $'\x01\x1f'
+
+JSON_BAD_ARG=$'pre\x80\xffpost'
+OUT_DIR_T14D="${WORK_DIR}/t14-bad-utf8-arg"
+mkdir -p "${OUT_DIR_T14D}"
+run_launcher "${OUT_DIR_T14D}" "${JSON_PLAIN}" "${JSON_BAD_ARG}"
+[[ "${RUN_RC}" == "0" ]] \
+  || fail "T14 invalid UTF-8 argument: launcher exited ${RUN_RC}; stderr: ${RUN_STDERR}"
+expect_metadata_json "T14 invalid UTF-8 in argument" \
+  "${OUT_DIR_T14D}" "${JSON_PLAIN}" "$(pwd)" "${JSON_BAD_ARG}"
+
+JSON_BAD_DIR="${WORK_DIR}/bad"$'\x80'"utf8"
+if mkdir -p "${JSON_BAD_DIR}" 2>/dev/null && [[ -d "${JSON_BAD_DIR}" ]]; then
+  JSON_BAD_SCRIPT="${JSON_BAD_DIR}/bad.zsh"
+  printf '%s\n' "${JSON_SCRIPT_BODY}" > "${JSON_BAD_SCRIPT}"
+  OUT_DIR_T14E="${WORK_DIR}/t14-bad-utf8-path"
+  mkdir -p "${OUT_DIR_T14E}"
+  pushd "${JSON_BAD_DIR}" >/dev/null
+  run_launcher "${OUT_DIR_T14E}" "${JSON_BAD_SCRIPT}"
+  popd >/dev/null
+  [[ "${RUN_RC}" == "0" ]] \
+    || fail "T14 invalid UTF-8 path: launcher exited ${RUN_RC}; stderr: ${RUN_STDERR}"
+  expect_metadata_json "T14 invalid UTF-8 in path and workdir" \
+    "${OUT_DIR_T14E}" "${JSON_BAD_SCRIPT}" "${JSON_BAD_DIR}"
+elif [[ "$(uname -s)" == Linux ]]; then
+  fail "T14: could not create a directory whose name is not UTF-8 on Linux"
+else
+  echo "skipped: T14 invalid UTF-8 path — this filesystem rejects such names"
+fi
+
+# ---------------------------------------------------------------------------
+# T15. A missing script, an unreadable script and a folder get the status
+# and, as far as possible, the message of a direct `zsh` call, and leave
+# no bundle. Direct `zsh` exits 127 with `can't open input file` for all
+# three. The unreadable-file case is skipped by name when read permission
+# does not bind this user, so it cannot pass by accident as root.
+# ---------------------------------------------------------------------------
+
+# expect_script_open_failure <label> <script-path> <out-dir>
+expect_script_open_failure() {
+  local label="$1" script="$2" out_dir="$3"
+  local native_rc=0 native_err
+  native_err="$(zsh "${script}" 2>&1 >/dev/null)" || native_rc=$?
+  run_launcher "${out_dir}" "${script}"
+  [[ "${RUN_RC}" == "${native_rc}" ]] \
+    || fail "${label}: launcher exited ${RUN_RC}, direct zsh exited ${native_rc}; stderr: ${RUN_STDERR}"
+  [[ "${RUN_STDERR}" == "${native_err}" ]] \
+    || fail "${label}: launcher stderr must match direct zsh; launcher: ${RUN_STDERR}; zsh: ${native_err}"
+  [[ ! -e "${out_dir}" ]] \
+    || fail "${label}: a refused script must leave no bundle, found: $(ls -A "${out_dir}" 2>/dev/null)"
+  pass "${label}: exit ${RUN_RC}, message matches zsh, no bundle"
+}
+
+T15_MISSING="${WORK_DIR}/t15-missing.zsh"
+expect_script_open_failure "T15 missing script" "${T15_MISSING}" "${WORK_DIR}/t15-missing-out"
+
+T15_UNREADABLE="${WORK_DIR}/t15-unreadable.zsh"
+printf '%s\n' 'echo unreadable-marker' > "${T15_UNREADABLE}"
+chmod 000 "${T15_UNREADABLE}"
+if [[ -r "${T15_UNREADABLE}" ]]; then
+  echo "skipped: T15 unreadable script — read permission does not bind this user"
+else
+  expect_script_open_failure "T15 unreadable script" "${T15_UNREADABLE}" "${WORK_DIR}/t15-unreadable-out"
+fi
+chmod 644 "${T15_UNREADABLE}"
+
+T15_FOLDER="${WORK_DIR}/t15-folder"
+mkdir -p "${T15_FOLDER}"
+expect_script_open_failure "T15 folder as script" "${T15_FOLDER}" "${WORK_DIR}/t15-folder-out"
+
+# ---------------------------------------------------------------------------
+# T16. `--out-dir` keeps the original bytes of a name that is not UTF-8.
+# See T18 in tests/test_bash_recorder_cli.sh for the behaviour it checks.
+# ---------------------------------------------------------------------------
+
+T16_BAD_OUT="${WORK_DIR}/t16-out"$'\x80'
+T16_LOSSY_OUT="${WORK_DIR}/t16-out"$'\xef\xbf\xbd'
+if mkdir -p "${T16_BAD_OUT}" 2>/dev/null && [[ -d "${T16_BAD_OUT}" ]]; then
+  mkdir -p "${T16_LOSSY_OUT}"
+  printf 'stale-recording\n' > "${T16_LOSSY_OUT}/stale.txt"
+  run_launcher "${T16_BAD_OUT}" "${FIXTURE}"
+  [[ "${RUN_RC}" == "0" ]] \
+    || fail "T16 invalid UTF-8 out-dir: launcher exited ${RUN_RC}; stderr: ${RUN_STDERR}"
+  [[ -f "${T16_BAD_OUT}/fixture.ct" ]] \
+    || fail "T16 invalid UTF-8 out-dir: recording was not written to the requested folder"
+  [[ "$(cat "${T16_LOSSY_OUT}/stale.txt")" == "stale-recording" ]] \
+    || fail "T16 invalid UTF-8 out-dir: the lossy-named folder was written; stale marker: $(cat "${T16_LOSSY_OUT}/stale.txt" 2>/dev/null)"
+  [[ ! -e "${T16_LOSSY_OUT}/fixture.ct" ]] \
+    || fail "T16 invalid UTF-8 out-dir: fixture.ct appeared in the lossy-named folder"
+  pass "T16 --out-dir with invalid UTF-8 writes to that folder and leaves the lossy name alone"
+elif [[ "$(uname -s)" == Linux ]]; then
+  fail "T16: could not create an --out-dir whose name is not UTF-8 on Linux"
+else
+  echo "skipped: T16 invalid UTF-8 --out-dir — this filesystem rejects such names"
+fi
+
+# ---------------------------------------------------------------------------
+# T17. A script whose own name is not UTF-8 is recorded, and the launcher
+# finds the `.ct` the writer produced. See T19 in
+# tests/test_bash_recorder_cli.sh.
+# ---------------------------------------------------------------------------
+
+T17_BAD_SCRIPT="${WORK_DIR}/bad"$'\x80'".zsh"
+if printf '%s\n' 'echo bad-name-marker' > "${T17_BAD_SCRIPT}" 2>/dev/null && [[ -f "${T17_BAD_SCRIPT}" ]]; then
+  OUT_DIR_T17="${WORK_DIR}/t17-bad-name-out"
+  mkdir -p "${OUT_DIR_T17}"
+  run_launcher "${OUT_DIR_T17}" "${T17_BAD_SCRIPT}"
+  [[ "${RUN_RC}" == "0" ]] \
+    || fail "T17 invalid UTF-8 script name: launcher exited ${RUN_RC}; stderr: ${RUN_STDERR}"
+  grep -qF "bad-name-marker" <<< "${RUN_STDOUT}" \
+    || fail "T17 invalid UTF-8 script name: script did not run; stdout: ${RUN_STDOUT}"
+  [[ -f "${OUT_DIR_T17}/bad"$'\x80'".ct" ]] \
+    || fail "T17 invalid UTF-8 script name: the original-stem .ct was not written; found: $(ls -A "${OUT_DIR_T17}")"
+  pass "T17 script whose name is not UTF-8 is recorded under the original stem"
+elif [[ "$(uname -s)" == Linux ]]; then
+  fail "T17: could not create a script whose name is not UTF-8 on Linux"
+else
+  echo "skipped: T17 invalid UTF-8 script name — this filesystem rejects such names"
 fi
 
 echo ""
