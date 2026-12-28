@@ -331,8 +331,8 @@ _ct_scratch_dir=$(mktemp -d "${TMPDIR:-/tmp}/ct-bash-recorder.XXXXXX")
 trap 'rm -f "$_ct_events_file"; rm -rf "$_ct_scratch_dir"' EXIT
 
 # Run the recorder with FD 3 connected to the event file. The recorder moves
-# the stream to a free descriptor of 10 or above and closes FD 3 before it
-# sources the script, so a script that uses FD 3 itself does not touch it.
+# the stream to a free descriptor of 10 or above and closes FD 3 before the
+# script runs, so a script that uses FD 3 itself does not touch it.
 #
 # The recorder exits with the recorded script's status, and that status is
 # saved here to be returned by the launcher's last line, after the trace is

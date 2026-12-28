@@ -17,17 +17,21 @@ canonical CodeTracer CTFS `.ct` container.
   Emits the line-oriented wire protocol consumed by
   `crates/ct-shell-trace-writer/`.
 
-The recorder sources the script into its own shell, so that its traps
-apply to it. The script still sees its own path as `$0`: the script's
-absolute path, equal to `${BASH_SOURCE[0]}` at its top level, so the usual
-`[[ "${BASH_SOURCE[0]}" == "$0" ]] && main "$@"` guard holds and
-`$(dirname "$0")` names the script's directory. One difference from a
-direct run remains: a script given by a relative path (`./x.sh`) sees `$0`
-as an absolute path. Bash 5.0 and later set `$0` through `BASH_ARGV0`; on
-Bash 4 the recorder re-enters itself once as a file sourced by
-`bash -c '...' <script-path>`, the only way to choose `$0` there. That
-`-c` shell shows in two more ways on Bash 4 only: `$-` contains `c`, and
-a file named by `BASH_ENV` is read once more before the script starts.
+The recorder loads itself from `BASH_ENV` and then runs the script as this
+shell's main script, so its traps apply and the script behaves as in a
+direct run: a top-level `return` is an error and the script goes on,
+`${BASH_SOURCE[1]}` is unset and `caller 0` fails at the top level, and
+`[[ "${BASH_SOURCE[0]}" == "$0" ]] && main "$@"` holds. `$0` is the
+script's absolute path, equal to `${BASH_SOURCE[0]}` at its top level, so
+`$(dirname "$0")` names the script's directory. Two differences from a
+direct run remain. A script given by a relative path (`./x.sh`) sees `$0`
+as an absolute path. `extdebug`, `errtrace` (`set -E`) and `functrace`
+(`set -T`) are on for the recorder's traps, so `shopt -q extdebug`
+succeeds and `$-` contains `E` and `T`; hiding them would need a wrapper
+around `shopt` and `$-`, which a script can bypass. The script's own
+`ERR` and `RETURN` actions still run only where they do without those
+options (see `recorder.sh`). A `BASH_ENV` the caller had set is read
+first, as in a direct run, and stays in the environment.
 
 ## Requirements
 

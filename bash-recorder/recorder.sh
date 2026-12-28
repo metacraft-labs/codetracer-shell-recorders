@@ -3,17 +3,51 @@
 # FD 3 must be open and connected to ct-shell-trace-writer's stdin. The
 # recorder moves that channel to a free descriptor of 10 or above before the
 # script runs (see `_ct_events_fd` below).
+#
+# The target is run as a script file, not sourced: a sourced script sees
+# `return` at the top level, `${BASH_SOURCE[1]}` and `caller` as a sourced
+# file does, and whole scripts that guard on those would take the wrong
+# path. Bash reads `BASH_ENV` before a non-interactive script, in the same
+# shell, so the recorder is loaded from there and then returns; the script
+# that follows is the shell's main script, as in a direct run.
+# See: https://www.gnu.org/software/bash/manual/html_node/Bash-Startup-Files.html
+
+# Invoked as `recorder.sh <script> [args...]`: re-enter as that script, with
+# this file as `BASH_ENV`. FD 3, the scratch directory and the rest of the
+# environment are inherited. The recording itself happens in the re-entered
+# shell, when this file is sourced.
+if [[ -z "${_CT_BASH_RECORDER_AS_SCRIPT:-}" ]]; then
+    if [[ -z "${1:-}" ]]; then
+        echo "Usage: recorder.sh <script.sh> [args...]" >&2
+        exit 1
+    fi
+    _ct_target_script="$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"
+    shift
+    _ct_recorder_file=${BASH_SOURCE[0]}
+    [[ "$_ct_recorder_file" == /* ]] || _ct_recorder_file="$PWD/$_ct_recorder_file"
+    export _CT_BASH_RECORDER_AS_SCRIPT=1
+    export _CT_BASH_RECORDER_TARGET=$_ct_target_script
+    export _CT_BASH_RECORDER_ORIG_BASH_ENV="${BASH_ENV-}"
+    export BASH_ENV=$_ct_recorder_file
+    exec "$BASH" "$_ct_target_script" "$@"
+fi
+
+# Loaded as `BASH_ENV`: a direct run of the script would have read the
+# caller's `BASH_ENV` first, so do that before the recorder changes any
+# option. Restore the caller's value afterwards; the script can read it.
+if [[ -n "${_CT_BASH_RECORDER_ORIG_BASH_ENV:-}" &&
+      -r "${_CT_BASH_RECORDER_ORIG_BASH_ENV}" &&
+      "${_CT_BASH_RECORDER_ORIG_BASH_ENV}" != "${BASH_ENV-}" ]]; then
+    # shellcheck disable=SC1090 # the caller's own startup file
+    source "${_CT_BASH_RECORDER_ORIG_BASH_ENV}"
+fi
 
 # Whether the script has `errtrace` (`set -E`) and `functrace` (`set -T`)
 # of its own: as this shell was started (an exported SHELLOPTS can turn
 # them on, as for a direct run), before the recorder turns them on for its
-# own traps below. The script's ERR and RETURN actions run only where they
+# own traps. The script's ERR and RETURN actions run only where they
 # do without the recorder (see "The script's own `errtrace`" and "Where the
-# script's RETURN action runs"). In the shell Bash 4 re-enters the recorder
-# in (see "Give the script its own `$0`"), `$-` cannot tell: when SHELLOPTS
-# is exported, that shell starts with the options the first one turned on
-# below for the recorder. The first shell's answers are passed on instead
-# (`_ct_reentered_errtrace` and `_ct_reentered_functrace`, 0 or 1 each).
+# script's RETURN action runs").
 _ct_script_errtrace=0
 _ct_script_functrace=0
 if [[ -n "${_ct_reentered_with_argv0:-}" &&
@@ -31,67 +65,32 @@ else
     esac
 fi
 
-set -o functrace    # DEBUG trap inherited by functions
-set -o errtrace     # the recorder's ERR trap inherited by functions
-shopt -s extdebug   # Required for DEBUG trap in functions + RETURN trap
+# These three are required for the DEBUG trap in functions and for the
+# RETURN trap. They are turned on in the DEBUG trap, not here: Bash treats
+# `extdebug` set while `BASH_ENV` is read as debugger mode, and a patched
+# Bash then prints a warning a direct run does not.
+# See: https://www.gnu.org/software/bash/manual/html_node/The-Shopt-Builtin.html (extdebug)
 
 # The path of this file, by which the traps tell the recorder's own commands
-# from the script's. `$0` cannot serve: it is set to the script's path below.
+# from the script's. `$0` cannot serve: it is the script's path.
 _ct_recorder_file=${BASH_SOURCE[0]}
 
-_ct_target_script="$1"
-shift  # remaining args are the script's arguments
-
+_ct_target_script="${_CT_BASH_RECORDER_TARGET:-}"
 if [[ -z "$_ct_target_script" ]]; then
     echo "Usage: recorder.sh <script.sh> [args...]" >&2
     exit 1
 fi
 
-# Resolve absolute path (already done when Bash 4 re-entered the recorder
-# below, and done again it could come out different, e.g. under CDPATH).
-if [[ -z "${_ct_reentered_with_argv0:-}" ]]; then
-    _ct_target_script="$(cd "$(dirname "$_ct_target_script")" && pwd)/$(basename "$_ct_target_script")"
-fi
-
-# Give the script its own `$0`.
-#
-# The script is sourced into this shell, where `$0` is this file. A script
-# that runs its entry point only when executed
-# (`[[ "${BASH_SOURCE[0]}" == "$0" ]] && main "$@"`) would then do nothing,
-# and one that finds files beside itself (`$(dirname "$0")`) would look
-# beside the recorder. Under the recorder the script must behave as it
-# does when run directly, so it must see its own path as `$0`.
-# `$0` is set to the absolute path the script is sourced by, so that it
-# equals `${BASH_SOURCE[0]}` in the script's top level, as in a direct run
-# (`bash ./x.sh` gives both as `./x.sh`; here both are absolute).
-#
-# Bash 5.0 and later set `$0` by assignment to `BASH_ARGV0`, done just
-# before the script is sourced (at the end of this file). Bash 4 has no
-# such variable, and the only way to choose `$0` there is the name argument
-# of `bash -c <string> <name>`, so the recorder re-enters itself once, as a
-# file sourced by `bash -c` with the script's path as that name, before it
-# does anything else (FD 3 is inherited unchanged). The script sees the
-# same stack depth either way: the recorder's bottom frame is then `source`
-# instead of `main`, and the traps count frames, not names. The marker
-# variable is a shell variable, not exported, and exists before the
-# variable baseline is taken, so it is never recorded as the script's.
-# `BASH_EXECUTION_STRING`, which only a `-c` shell has, is removed, as a
-# direct run has none.
+# `$0` is the path this shell was started with, the absolute path the
+# executed-mode re-entry used, so it equals `${BASH_SOURCE[0]}` at the
+# script's top level. One difference from a direct run remains: a script
+# given by a relative path (`./x.sh`) sees `$0` as an absolute path.
 # See: https://www.gnu.org/software/bash/manual/html_node/Bash-Variables.html#index-BASH_005fARGV0
-# See: https://www.gnu.org/software/bash/manual/html_node/Invoking-Bash.html (-c)
-#
-# `_ct_reentry_command` is the text of that shell's `source` command, as
-# BASH_COMMAND gives it: the DEBUG trap recognises it as the recorder's own
-# (see `_ct_load_command`).
-# shellcheck disable=SC2016 # expanded by the re-entered shell
-_ct_reentry_command='source "$1" "$0" "${@:2}"'
-if (( BASH_VERSINFO[0] < 5 )); then
-    if [[ -z "${_ct_reentered_with_argv0:-}" ]]; then
-        exec "$BASH" -c "_ct_reentered_with_argv0=1; _ct_reentered_errtrace=$_ct_script_errtrace; _ct_reentered_functrace=$_ct_script_functrace; $_ct_reentry_command" \
-            "$_ct_target_script" "$_ct_recorder_file" "$@"
-    fi
-    unset BASH_EXECUTION_STRING
-fi
+_ct_reentry_command=""
+
+# Bash resets `functrace`, `errtrace` and `extdebug` after `BASH_ENV` is
+# read, so the DEBUG trap turns them back on before the script's first
+# command (see `_ct_debug_trap`).
 
 # Whether Bash keeps the status of each element of a pipeline when a DEBUG
 # trap runs between them. Bash 4.3.0 and 4.3.1 do not: Bash runs the DEBUG
@@ -474,6 +473,14 @@ declare -A _ct_registered_funcs
 # DEBUG trap deeper than this is the first command of a new frame: a CALL.
 _ct_prev_depth=1
 
+# Set once the DEBUG trap has turned `functrace`, `errtrace` and `extdebug`
+# back on after Bash reset them at the end of `BASH_ENV`.
+_ct_opts_restored_after_bash_env=0
+
+# Set after the DEBUG trap before an ERR action repeated the last step, so
+# the later DEBUG trap before the EXIT action can be told from it.
+_ct_exit_dup_armed=0
+
 # Flag: set to 1 inside the RETURN trap so the DEBUG trap skips processing
 _ct_in_return_trap=0
 
@@ -690,10 +697,13 @@ unset _ct_probe
 # is the failing one, and `_ct_return_trap` ends a recorder function's
 # return with one whose status is the one it was entered with. The probe
 # below shows the loss with an ERR action that calls a function of two
-# commands and a RETURN action, in a command substitution, with the
-# recorder's `functrace` and `errtrace` already on.
+# commands and a RETURN action, in a command substitution. `functrace`,
+# `errtrace` and `extdebug` are turned on inside the probe: they are not
+# on in this shell while `BASH_ENV` is read.
 # shellcheck disable=SC2016 # expanded by the probe
 _ct_probe=$(
+    set -o functrace -o errtrace
+    shopt -s extdebug
     _ct_probe_e() { :; return 0; }
     _ct_probe_r() { :; }
     builtin trap '_ct_probe_e' ERR
@@ -789,6 +799,12 @@ _ct_probe_pid=$BASHPID
 _ct_probe_c=""
 _ct_probe_l=""
 _ct_probe_line=""
+# `errtrace` so the function's failing subshell runs the ERR action. It is
+# turned off again unless the script already had it: it must not stay on
+# through the end of `BASH_ENV`.
+_ct_probe_errtrace=0
+[[ $- == *E* ]] && _ct_probe_errtrace=1
+set -o errtrace
 # shellcheck disable=SC2016 # expanded by the probe's ERR action
 builtin trap '_ct_probe_x=$BASH_COMMAND _ct_probe_y=$LINENO; if [[ $BASHPID == "$_ct_probe_pid" && -z "$_ct_probe_c" ]]; then _ct_probe_c=$_ct_probe_x _ct_probe_l=$_ct_probe_y; fi' ERR
 builtin trap ':' DEBUG
@@ -799,6 +815,8 @@ _ct_probe_f() {
 }
 _ct_probe_f
 builtin trap - DEBUG ERR
+(( _ct_probe_errtrace )) || set +o errtrace
+unset _ct_probe_errtrace
 unset -f _ct_probe_f
 _ct_subshell_text_known=0
 _ct_subshell_line_known=0
@@ -2992,6 +3010,16 @@ _ct_debug_trap() {
     # part of a trap action.
     [[ "$_ct_file" == "$_ct_recorder_file" ]] && return 0
 
+    # Bash resets the options `BASH_ENV` set; turn them back on before the
+    # script's first command. Later the script may turn them off itself,
+    # and the tracker below keeps that (see "The script's own `errtrace`").
+    if (( ! _ct_opts_restored_after_bash_env )); then
+        set -o functrace
+        set -o errtrace
+        shopt -s extdebug
+        _ct_opts_restored_after_bash_env=1
+    fi
+
     # A command that may make a variable without a value or a nameref,
     # which no name listing shows: the next step checks the names it
     # mentions (see "Variable capture"). That is a declaration builtin,
@@ -3307,26 +3335,19 @@ _ct_debug_trap() {
 
         # Structural frames that are always present in FUNCNAME but are NOT
         # user-visible function calls:
-        #   FUNCNAME[N-1] = main   — the recorder's own top-level frame
-        #   FUNCNAME[N-2] = source — the recorder's synthetic script-load
-        #                            wrapper (`source "$_ct_target_script"`)
+        #   FUNCNAME[N-1] = main   — the script's own top-level frame
         #   FUNCNAME[0]   = _ct_debug_trap — this DEBUG-trap frame itself
         # A genuine user-visible function entry therefore only exists once
         # FUNCNAME contains at least one frame *between* the trap frame and
-        # the script-load `source` frame, i.e. _ct_depth >= 4.
+        # `main`, i.e. _ct_depth >= 3.
         #
-        # This mirrors the zsh recorder's guard (`_ct_depth >= 2`), which
-        # excludes the script-load transition (zsh depth 0 -> 1) so that
-        # only real user-frame entries (zsh depth >= 2) are counted. In bash
-        # the same three non-user frames (main, script-load source, trap)
-        # shift the equivalent threshold to 4. We deliberately use this
-        # stack-depth invariant rather than a `!= "source"` name check: a
-        # user is free to define a function literally named `source`, and
-        # such a call would (correctly) appear at _ct_depth >= 4 and be
-        # counted, while the synthetic script-load wrapper at _ct_depth == 3
-        # is suppressed regardless of its name.
+        # This mirrors the zsh recorder's guard, which counts only real
+        # user-frame entries. We deliberately use this stack-depth invariant
+        # rather than a `!= "source"` name check: a user is free to define a
+        # function literally named `source`, and such a call would
+        # (correctly) appear at _ct_depth >= 3 and be counted.
         local _ct_is_user_call=0
-        if (( _ct_depth >= 4 )); then
+        if (( _ct_depth >= 3 )); then
             _ct_is_user_call=1
         fi
 
@@ -3340,14 +3361,9 @@ _ct_debug_trap() {
             printf 'FUNC name=%s file=%s line=%d\n' "$_ct_qv" "$_ct_file_q" "$_ct_line" >&"$_ct_events_fd"
         fi
 
-        # The synthetic script-load `source` wrapper (_ct_depth == 3) is
-        # registered in the function table above but must NOT surface as a
-        # counted CALL — nor stage its ARG events (the wrapper carries the
-        # script's own $1..$N, which would otherwise be misattributed to a
-        # phantom call).  Only emit ARG + CALL for genuine user-visible
-        # function entries.  This matches the zsh recorder, whose
-        # `_ct_depth >= 2` guard likewise suppresses the script-load call
-        # while keeping later user-function calls.
+        # Only emit ARG + CALL for genuine user-visible function entries.
+        # This matches the zsh recorder, whose depth guard likewise keeps
+        # later user-function calls.
         if (( _ct_is_user_call )); then
             # A frame still open at this depth or deeper is gone: its
             # RETURN trap never ran. Closed before the ARG events, which
@@ -3437,6 +3453,23 @@ _ct_debug_trap() {
             _ct_subshell_traps_dropped && _ct_restore_dropped_traps ""
         fi
     else
+        # Bash runs the DEBUG trap once more before the EXIT action, with
+        # BASH_COMMAND still the script's last command and the trap line 1.
+        # That is not a second step of that command. On Bash 4 the DEBUG
+        # trap before an ERR action also reports line 1, but with the
+        # failing status, and it is the first such repeat; the EXIT one
+        # comes after it, or alone when the last command succeeded.
+        if (( BASHPID == _ct_recorder_pid && _ct_step_count > 0 )) &&
+           (( _ct_trap_line_DEBUG == 1 )) &&
+           (( ${_ct_depth_step_line[_ct_depth]:-0} != 1 )) &&
+           [[ "$_ct_command" == "${_ct_depth_step_cmd[_ct_depth]-}" ]] &&
+           [[ "$_ct_file" == "${_ct_depth_step_file[_ct_depth]-}" ]]; then
+            if (( _ct_status == 0 || _ct_exit_dup_armed )); then
+                return 0
+            fi
+            _ct_exit_dup_armed=1
+        fi
+        _ct_exit_dup_armed=0
         _ct_emit_step "$_ct_file_q" "$_ct_line" "$_ct_command" "$_ct_depth" "$_ct_file"
     fi
 
@@ -5672,42 +5705,29 @@ _ct_report_replaced_traps() {
     printf 'ERROR cmd=%s status=0\n' "$_ct_qv" >&"$_ct_events_fd"
 }
 
-# The script's `$0` (see "Give the script its own `$0`" at the top). Set
-# before the traps, so the assignment is not a step of the recording.
-if (( BASH_VERSINFO[0] >= 5 )); then
-    BASH_ARGV0=$_ct_target_script
-fi
-
 _ct_install_trap DEBUG
 _ct_install_trap RETURN
 _ct_install_trap ERR
 _ct_install_trap EXIT
 
-# Execute the target script by sourcing it so traps apply
-# Set positional parameters for the script
-set -- "$@"
-# `_ct_load_command` must be the exact text of the `source` command below:
-# the DEBUG trap compares BASH_COMMAND against it to recognise trap actions.
+# The last command of `BASH_ENV`. On Bash 4.0 the DEBUG trap of the
+# script's first command, and the ERR trap of a failing `( ... )` that is
+# that first command, still name this command. The DEBUG trap recognises
+# it as the recorder's own (see `_ct_load_command`).
 # shellcheck disable=SC2016 # the unexpanded command text is the point
-_ct_load_command='source "$_ct_target_script"'
-source "$_ct_target_script"
-_ct_exit_code=$?
+_ct_load_command=': _ct_recorder_ready'
 
-# The script ran off its end. The recorder's EXIT trap, run by the `exit`
-# below, writes the EXIT event, after the script's EXIT action if it has
-# one (see `_ct_emit_exit`). A script that replaced that trap where the
-# shadow `trap` cannot see it gets its event here instead.
-#
-# Recording stops first, as the EXIT trap would stop it: the `exit` below
-# is the recorder's, not a command of the script, and Bash 4.4 would run
-# the DEBUG trap for the EXIT trap's action with a call stack in which,
-# under the script's `set -u`, the trap fails on an unset `BASH_SOURCE`
-# element and ends the shell before the event is written.
-#
-# These lines are read after the script ran, so with its aliases: each
-# command word is quoted, as in the trap actions (see
-# `_ct_compose_trap_action`), so that no alias of the script's runs here.
-\_ct_trap_is_recorders EXIT || \_ct_emit_exit "$_ct_exit_code"
-\_ct_stop_recording
+# The loader variables must not reach the script. The caller's `BASH_ENV`
+# is put back: a direct run still has it in the environment after reading
+# the file.
+if [[ -n "${_CT_BASH_RECORDER_ORIG_BASH_ENV:-}" ]]; then
+    BASH_ENV=$_CT_BASH_RECORDER_ORIG_BASH_ENV
+else
+    unset BASH_ENV
+fi
+unset _CT_BASH_RECORDER_AS_SCRIPT _CT_BASH_RECORDER_TARGET _CT_BASH_RECORDER_ORIG_BASH_ENV
 
-\exit "$_ct_exit_code"
+# Fall off the end of `BASH_ENV`. Bash then runs the target as this
+# shell's main script. The EXIT trap writes the EXIT event when the
+# script ends.
+: _ct_recorder_ready
