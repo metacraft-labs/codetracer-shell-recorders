@@ -2574,3 +2574,51 @@ fn test_bash_script_bash_rematch_is_kept() {
         "BASH_REMATCH seen by the recorded script differs from a plain run; stderr={stderr}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Recorded script behaves as a direct run, not as a sourced file
+// ---------------------------------------------------------------------------
+//
+// The recorder used to `source` the target, so a script that asked whether
+// it was sourced took the sourced path. Each fixture is run as a file and
+// recorded; stdout, stderr and the exit status must match.
+
+/// Top-level `return` is an error in a direct run: the diagnostic is
+/// printed and the script goes on. `return` in a function and in a file
+/// the script sources still returns from that function or file, including
+/// under `set -e`.
+#[test]
+fn test_bash_recorded_top_level_return_matches_direct_run() {
+    common::record_like_plain(&common::BASH, "direct_run_return");
+}
+
+/// `${BASH_SOURCE[1]}` is unset and `caller 0` fails at the top level of a
+/// direct run. A file the script sources still sees the script as its
+/// caller.
+#[test]
+fn test_bash_recorded_caller_matches_direct_run() {
+    common::record_like_plain(&common::BASH, "direct_run_caller");
+}
+
+/// `extdebug`, `errtrace` and `functrace` stay on while the script runs:
+/// the recorder's traps need them, and they cannot be hidden from `$-` or
+/// `shopt` without a wrapper around those. A direct run has them off
+/// unless the caller turned them on. Status still matches.
+#[test]
+fn test_bash_recorded_shell_options_stay_visible() {
+    let fixture = common::BASH.fixture("direct_run_opts");
+    let plain = common::plain_output(&common::BASH, "direct_run_opts");
+    let (dir, recorded) = common::run_launcher(&common::BASH, &fixture);
+    let _ = dir;
+    assert_eq!(
+        String::from_utf8_lossy(&plain.stdout),
+        "extdebug_off\nerrtrace_off\nfunctrace_off\n",
+        "a direct run has the recorder's options off"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&recorded.stdout),
+        "extdebug_on\nerrtrace_on\nfunctrace_on\n",
+        "the recorded script sees the options the traps need"
+    );
+    assert_eq!(recorded.status.code(), plain.status.code());
+}
