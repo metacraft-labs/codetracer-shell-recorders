@@ -16,7 +16,9 @@
 # and argument, and T15 that a missing, unreadable or folder script is
 # refused with the status and message of a direct `zsh` call and no
 # bundle. The unreadable-file case is skipped by name when read
-# permission does not bind this user.
+# permission does not bind this user. T16 checks that `--out-dir` keeps
+# the original bytes of a name that is not UTF-8, and T17 that a script
+# whose own name is not UTF-8 is recorded under that name.
 #
 # Usage: bash tests/test_zsh_recorder_cli.sh
 #
@@ -1008,6 +1010,56 @@ chmod 644 "${T15_UNREADABLE}"
 T15_FOLDER="${WORK_DIR}/t15-folder"
 mkdir -p "${T15_FOLDER}"
 expect_script_open_failure "T15 folder as script" "${T15_FOLDER}" "${WORK_DIR}/t15-folder-out"
+
+# ---------------------------------------------------------------------------
+# T16. `--out-dir` keeps the original bytes of a name that is not UTF-8.
+# See T18 in tests/test_bash_recorder_cli.sh for the behaviour it checks.
+# ---------------------------------------------------------------------------
+
+T16_BAD_OUT="${WORK_DIR}/t16-out"$'\x80'
+T16_LOSSY_OUT="${WORK_DIR}/t16-out"$'\xef\xbf\xbd'
+if mkdir -p "${T16_BAD_OUT}" 2>/dev/null && [[ -d "${T16_BAD_OUT}" ]]; then
+  mkdir -p "${T16_LOSSY_OUT}"
+  printf 'stale-recording\n' > "${T16_LOSSY_OUT}/stale.txt"
+  run_launcher "${T16_BAD_OUT}" "${FIXTURE}"
+  [[ "${RUN_RC}" == "0" ]] \
+    || fail "T16 invalid UTF-8 out-dir: launcher exited ${RUN_RC}; stderr: ${RUN_STDERR}"
+  [[ -f "${T16_BAD_OUT}/fixture.ct" ]] \
+    || fail "T16 invalid UTF-8 out-dir: recording was not written to the requested folder"
+  [[ "$(cat "${T16_LOSSY_OUT}/stale.txt")" == "stale-recording" ]] \
+    || fail "T16 invalid UTF-8 out-dir: the lossy-named folder was written; stale marker: $(cat "${T16_LOSSY_OUT}/stale.txt" 2>/dev/null)"
+  [[ ! -e "${T16_LOSSY_OUT}/fixture.ct" ]] \
+    || fail "T16 invalid UTF-8 out-dir: fixture.ct appeared in the lossy-named folder"
+  pass "T16 --out-dir with invalid UTF-8 writes to that folder and leaves the lossy name alone"
+elif [[ "$(uname -s)" == Linux ]]; then
+  fail "T16: could not create an --out-dir whose name is not UTF-8 on Linux"
+else
+  echo "skipped: T16 invalid UTF-8 --out-dir — this filesystem rejects such names"
+fi
+
+# ---------------------------------------------------------------------------
+# T17. A script whose own name is not UTF-8 is recorded, and the launcher
+# finds the `.ct` the writer produced. See T19 in
+# tests/test_bash_recorder_cli.sh.
+# ---------------------------------------------------------------------------
+
+T17_BAD_SCRIPT="${WORK_DIR}/bad"$'\x80'".zsh"
+if printf '%s\n' 'echo bad-name-marker' > "${T17_BAD_SCRIPT}" 2>/dev/null && [[ -f "${T17_BAD_SCRIPT}" ]]; then
+  OUT_DIR_T17="${WORK_DIR}/t17-bad-name-out"
+  mkdir -p "${OUT_DIR_T17}"
+  run_launcher "${OUT_DIR_T17}" "${T17_BAD_SCRIPT}"
+  [[ "${RUN_RC}" == "0" ]] \
+    || fail "T17 invalid UTF-8 script name: launcher exited ${RUN_RC}; stderr: ${RUN_STDERR}"
+  grep -qF "bad-name-marker" <<< "${RUN_STDOUT}" \
+    || fail "T17 invalid UTF-8 script name: script did not run; stdout: ${RUN_STDOUT}"
+  [[ -f "${OUT_DIR_T17}/bad"$'\x80'".ct" ]] \
+    || fail "T17 invalid UTF-8 script name: the original-stem .ct was not written; found: $(ls -A "${OUT_DIR_T17}")"
+  pass "T17 script whose name is not UTF-8 is recorded under the original stem"
+elif [[ "$(uname -s)" == Linux ]]; then
+  fail "T17: could not create a script whose name is not UTF-8 on Linux"
+else
+  echo "skipped: T17 invalid UTF-8 script name — this filesystem rejects such names"
+fi
 
 echo ""
 echo "test_zsh_recorder_cli: ${PASS_COUNT} assertions passed"

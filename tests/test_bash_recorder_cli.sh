@@ -35,6 +35,10 @@
 #     the status and message of a direct `bash` call, and leave no bundle.
 #     The unreadable-file case is skipped by name when read permission does
 #     not bind this user, so it cannot pass by accident as root.
+#   * The open check never runs a script: a bare name that is not in the
+#     current folder is not looked up on PATH, and a readable script is
+#     not executed by the check. `--out-dir` and the `.ct` name keep the
+#     original bytes of a path that is not UTF-8.
 #
 # Usage: bash tests/test_bash_recorder_cli.sh
 #
@@ -1304,6 +1308,116 @@ chmod 644 "${T16_UNREADABLE}"
 T16_FOLDER="${WORK_DIR}/t16-folder"
 mkdir -p "${T16_FOLDER}"
 expect_script_open_failure "T16 folder as script" "${T16_FOLDER}" "${WORK_DIR}/t16-folder-out"
+
+# ---------------------------------------------------------------------------
+# T17. The open check never runs a script.
+#
+# `bash -- output.sh` looks `output.sh` up on PATH when that name is not a
+# file in the current folder. With `tests/fixtures/bash` on PATH the check
+# then ran the fixture `output.sh`, printed its output, exited 0 and wrote
+# no recording. The check must refuse a missing name without executing
+# anything, and a readable script in the current folder must run once,
+# under the recorder, with its arguments.
+# ---------------------------------------------------------------------------
+
+T17_EMPTY="${WORK_DIR}/t17-empty"
+mkdir -p "${T17_EMPTY}"
+T17_PATH_OUT="${WORK_DIR}/t17-path-out"
+T17_FIXTURE_DIR="${REPO_ROOT}/tests/fixtures/bash"
+pushd "${T17_EMPTY}" >/dev/null
+run_entry "${T17_FIXTURE_DIR}" "${T17_PATH_OUT}" -- output.sh from-check
+popd >/dev/null
+if grep -qF "hello" <<< "${RUN_STDOUT}" || grep -qF "world" <<< "${RUN_STDOUT}"; then
+  fail "T17 PATH lookup: the open check ran tests/fixtures/bash/output.sh; stdout: ${RUN_STDOUT}"
+fi
+[[ "${RUN_RC}" != "0" ]] \
+  || fail "T17 PATH lookup: launcher exited 0 without recording; stdout: ${RUN_STDOUT}; stderr: ${RUN_STDERR}"
+[[ ! -e "${T17_PATH_OUT}" ]] \
+  || fail "T17 PATH lookup: a refused script must leave no bundle, found: $(ls -A "${T17_PATH_OUT}" 2>/dev/null)"
+pass "T17 bare name missing from cwd is not looked up on PATH and is not run"
+
+# A readable script in the current folder must be recorded, not executed
+# by the check. The script appends one line each time it runs, so a check
+# that executed it would leave two lines.
+T17_ONCE_DIR="${WORK_DIR}/t17-once"
+mkdir -p "${T17_ONCE_DIR}"
+T17_ONCE_SCRIPT="${T17_ONCE_DIR}/once.sh"
+T17_ONCE_COUNT="${T17_ONCE_DIR}/ran"
+cat > "${T17_ONCE_SCRIPT}" <<'EOF'
+printf 'ran %s\n' "$1" >> "$(dirname "$0")/ran"
+echo "once-marker $1"
+EOF
+OUT_DIR_T17="${WORK_DIR}/t17-once-out"
+mkdir -p "${OUT_DIR_T17}"
+run_entry "${T17_FIXTURE_DIR}" "${OUT_DIR_T17}" -- "${T17_ONCE_SCRIPT}" kept-arg
+[[ "${RUN_RC}" == "0" ]] \
+  || fail "T17 run once: launcher exited ${RUN_RC}; stderr: ${RUN_STDERR}"
+grep -qF "once-marker kept-arg" <<< "${RUN_STDOUT}" \
+  || fail "T17 run once: script output missing; stdout: ${RUN_STDOUT}"
+[[ -f "${OUT_DIR_T17}/once.ct" ]] \
+  || fail "T17 run once: ${OUT_DIR_T17}/once.ct was not written"
+[[ "$(wc -l < "${T17_ONCE_COUNT}")" == "1" ]] \
+  || fail "T17 run once: script ran $(wc -l < "${T17_ONCE_COUNT}") times, want 1; count file: $(cat "${T17_ONCE_COUNT}")"
+pass "T17 readable script runs once with its arguments and is recorded"
+
+# ---------------------------------------------------------------------------
+# T18. `--out-dir` keeps the original bytes of a name that is not UTF-8.
+#
+# The writer used to decode every argument with a lossy UTF-8 conversion,
+# including `--out-dir`. On Linux the folder `out\x80` then became
+# `out`+U+FFFD, where an older recording may be overwritten. Paths used on
+# the filesystem keep their original bytes.
+# ---------------------------------------------------------------------------
+
+T18_BAD_OUT="${WORK_DIR}/t18-out"$'\x80'
+T18_LOSSY_OUT="${WORK_DIR}/t18-out"$'\xef\xbf\xbd'
+if mkdir -p "${T18_BAD_OUT}" 2>/dev/null && [[ -d "${T18_BAD_OUT}" ]]; then
+  mkdir -p "${T18_LOSSY_OUT}"
+  printf 'stale-recording\n' > "${T18_LOSSY_OUT}/stale.txt"
+  run_entry "" "${T18_BAD_OUT}" -- "${FIXTURE}"
+  [[ "${RUN_RC}" == "0" ]] \
+    || fail "T18 invalid UTF-8 out-dir: launcher exited ${RUN_RC}; stderr: ${RUN_STDERR}"
+  [[ -f "${T18_BAD_OUT}/fixture.ct" ]] \
+    || fail "T18 invalid UTF-8 out-dir: recording was not written to the requested folder"
+  [[ "$(cat "${T18_LOSSY_OUT}/stale.txt")" == "stale-recording" ]] \
+    || fail "T18 invalid UTF-8 out-dir: the lossy-named folder was written; stale marker: $(cat "${T18_LOSSY_OUT}/stale.txt" 2>/dev/null)"
+  [[ ! -e "${T18_LOSSY_OUT}/fixture.ct" ]] \
+    || fail "T18 invalid UTF-8 out-dir: fixture.ct appeared in the lossy-named folder"
+  pass "T18 --out-dir with invalid UTF-8 writes to that folder and leaves the lossy name alone"
+elif [[ "$(uname -s)" == Linux ]]; then
+  fail "T18: could not create an --out-dir whose name is not UTF-8 on Linux"
+else
+  echo "skipped: T18 invalid UTF-8 --out-dir — this filesystem rejects such names"
+fi
+
+# ---------------------------------------------------------------------------
+# T19. A script whose own name is not UTF-8 is recorded, and the launcher
+# finds the `.ct` the writer produced.
+#
+# The writer names the container after `--program`. After a lossy decode
+# that name is `bad`+U+FFFD+`.ct`, while the launcher looked for the
+# original bytes `bad\x80.ct` and reported that the writer finished
+# without writing the trace. The writer restores the original stem after
+# it writes, so the file keeps the script's own bytes.
+# ---------------------------------------------------------------------------
+
+T19_BAD_SCRIPT="${WORK_DIR}/bad"$'\x80'".sh"
+if printf '%s\n' 'echo bad-name-marker' > "${T19_BAD_SCRIPT}" 2>/dev/null && [[ -f "${T19_BAD_SCRIPT}" ]]; then
+  OUT_DIR_T19="${WORK_DIR}/t19-bad-name-out"
+  mkdir -p "${OUT_DIR_T19}"
+  run_entry "" "${OUT_DIR_T19}" -- "${T19_BAD_SCRIPT}"
+  [[ "${RUN_RC}" == "0" ]] \
+    || fail "T19 invalid UTF-8 script name: launcher exited ${RUN_RC}; stderr: ${RUN_STDERR}"
+  grep -qF "bad-name-marker" <<< "${RUN_STDOUT}" \
+    || fail "T19 invalid UTF-8 script name: script did not run; stdout: ${RUN_STDOUT}"
+  [[ -f "${OUT_DIR_T19}/bad"$'\x80'".ct" ]] \
+    || fail "T19 invalid UTF-8 script name: the original-stem .ct was not written; found: $(ls -A "${OUT_DIR_T19}")"
+  pass "T19 script whose name is not UTF-8 is recorded under the original stem"
+elif [[ "$(uname -s)" == Linux ]]; then
+  fail "T19: could not create a script whose name is not UTF-8 on Linux"
+else
+  echo "skipped: T19 invalid UTF-8 script name — this filesystem rejects such names"
+fi
 
 echo ""
 echo "test_bash_recorder_cli: ${PASS_COUNT} assertions passed"

@@ -740,3 +740,234 @@ fn test_cli_exits_nonzero_without_start_even_over_a_stale_trace() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// Filesystem paths keep their original bytes.
+//
+// `--out-dir` is a directory this process creates and writes into. Decoding
+// it as UTF-8 with replacement would send the recording to a different
+// folder. `--program` names the `.ct` file; the format stores the program
+// as UTF-8, so the writer first writes the lossy stem and then restores
+// the original bytes.
+// ---------------------------------------------------------------------------
+
+/// Run the writer with arguments that may hold bytes that are not UTF-8.
+fn run_writer_os(args: &[&std::ffi::OsStr], stdin: &str) -> std::process::Output {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let bin = locate_trace_writer_binary();
+    let mut child = Command::new(&bin)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|e| panic!("failed to execute {bin:?}: {e}"));
+    let _ = child
+        .stdin
+        .take()
+        .expect("piped stdin")
+        .write_all(stdin.as_bytes());
+    child
+        .wait_with_output()
+        .unwrap_or_else(|e| panic!("failed to wait for {bin:?}: {e}"))
+}
+
+/// A directory name that is not UTF-8, or `None` when this filesystem
+/// refuses such names (APFS on macOS does).
+fn non_utf8_dir(parent: &std::path::Path, prefix: &str) -> Option<std::path::PathBuf> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        let mut name = prefix.as_bytes().to_vec();
+        name.push(0x80);
+        let path = parent.join(std::ffi::OsString::from_vec(name));
+        match fs::create_dir(&path) {
+            Ok(()) => Some(path),
+            Err(_) => None,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (parent, prefix);
+        None
+    }
+}
+
+#[test]
+fn test_cli_out_dir_keeps_bytes_that_are_not_utf8() {
+    let tmp_dir = tempfile::tempdir().expect("failed to create temp dir");
+    let Some(bad_out) = non_utf8_dir(tmp_dir.path(), "out") else {
+        eprintln!(
+            "skipped: --out-dir with bytes that are not UTF-8 — this filesystem rejects such names"
+        );
+        return;
+    };
+    let lossy_out = tmp_dir.path().join("out\u{FFFD}");
+    fs::create_dir(&lossy_out).expect("create the lossy-named sibling");
+    fs::write(lossy_out.join("stale.txt"), b"stale-recording\n").expect("write stale marker");
+
+    let output = run_writer_os(
+        &[
+            std::ffi::OsStr::new("--out-dir"),
+            bad_out.as_os_str(),
+            std::ffi::OsStr::new("--program"),
+            std::ffi::OsStr::new("/tmp/args.sh"),
+        ],
+        ARGS_SCRIPT_EVENTS,
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "writer must exit 0 for a non-UTF-8 --out-dir; status {:?}, stderr={stderr}",
+        output.status
+    );
+    assert!(
+        bad_out.join("args.ct").is_file(),
+        "the recording must be written to the requested --out-dir; stderr={stderr}"
+    );
+    assert_eq!(
+        fs::read(lossy_out.join("stale.txt")).expect("read stale marker"),
+        b"stale-recording\n",
+        "the lossy-named folder must be left as it was"
+    );
+    assert!(
+        !lossy_out.join("args.ct").exists(),
+        "args.ct must not appear in the lossy-named folder"
+    );
+}
+
+#[test]
+fn test_cli_program_name_keeps_bytes_that_are_not_utf8() {
+    #[cfg(not(unix))]
+    {
+        eprintln!(
+            "skipped: --program with bytes that are not UTF-8 — this platform's paths are not Unix bytes"
+        );
+        return;
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+
+        let tmp_dir = tempfile::tempdir().expect("failed to create temp dir");
+        let mut name = b"/tmp/bad".to_vec();
+        name.push(0x80);
+        name.extend_from_slice(b".sh");
+        let program = std::ffi::OsString::from_vec(name);
+
+        // Probe whether this filesystem can hold the original stem at all, by
+        // creating the `.ct` name the launcher will look for.
+        let mut stem = b"bad".to_vec();
+        stem.push(0x80);
+        stem.extend_from_slice(b".ct");
+        let original_ct = tmp_dir.path().join(std::ffi::OsString::from_vec(stem));
+        if fs::write(&original_ct, b"").is_err() {
+            eprintln!(
+                "skipped: --program with bytes that are not UTF-8 — this filesystem rejects such names"
+            );
+            return;
+        }
+        fs::remove_file(&original_ct).expect("remove the probe file");
+
+        let out_dir = tmp_dir.path().to_str().expect("utf-8 temp dir");
+        let events = "START program=/tmp/bad.sh shell=bash shell_version=5.2.0\n\
+                      PATH file=/tmp/bad.sh\n\
+                      STEP file=/tmp/bad.sh line=1\n\
+                      EXIT code=0\n";
+        let output = run_writer_os(
+            &[
+                std::ffi::OsStr::new("--out-dir"),
+                std::ffi::OsStr::new(out_dir),
+                std::ffi::OsStr::new("--program"),
+                program.as_os_str(),
+            ],
+            events,
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "writer must exit 0 for a non-UTF-8 --program; status {:?}, stderr={stderr}",
+            output.status
+        );
+        assert!(
+            original_ct.is_file(),
+            "the container must keep the original stem of --program; files: {:?}; stderr={stderr}",
+            fs::read_dir(tmp_dir.path())
+                .map(|rd| rd
+                    .filter_map(|e| e.ok().map(|e| e.file_name()))
+                    .collect::<Vec<_>>())
+                .unwrap_or_default()
+        );
+    }
+}
+
+/// `--out-dir` and `--program` can both hold bytes that are not UTF-8.
+/// The CTFS writer opens the lossy form of both; the finished container
+/// must still land under the original directory and the original stem.
+#[test]
+fn test_cli_out_dir_and_program_keep_bytes_that_are_not_utf8() {
+    #[cfg(not(unix))]
+    {
+        eprintln!(
+            "skipped: non-UTF-8 --out-dir and --program — this platform's paths are not Unix bytes"
+        );
+        return;
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+
+        let tmp_dir = tempfile::tempdir().expect("failed to create temp dir");
+        let Some(bad_out) = non_utf8_dir(tmp_dir.path(), "out") else {
+            eprintln!(
+                "skipped: non-UTF-8 --out-dir and --program — this filesystem rejects such names"
+            );
+            return;
+        };
+
+        let mut program_bytes = b"/tmp/both".to_vec();
+        program_bytes.push(0x80);
+        program_bytes.extend_from_slice(b".sh");
+        let program = std::ffi::OsString::from_vec(program_bytes);
+
+        let mut stem = b"both".to_vec();
+        stem.push(0x80);
+        stem.extend_from_slice(b".ct");
+        let original_ct = bad_out.join(std::ffi::OsString::from_vec(stem));
+        if fs::write(&original_ct, b"").is_err() {
+            eprintln!(
+                "skipped: non-UTF-8 --out-dir and --program — this filesystem rejects such names"
+            );
+            return;
+        }
+        fs::remove_file(&original_ct).expect("remove the probe file");
+
+        let events = "START program=/tmp/both.sh shell=bash shell_version=5.2.0\n\
+                      PATH file=/tmp/both.sh\n\
+                      STEP file=/tmp/both.sh line=1\n\
+                      EXIT code=0\n";
+        let output = run_writer_os(
+            &[
+                std::ffi::OsStr::new("--out-dir"),
+                bad_out.as_os_str(),
+                std::ffi::OsStr::new("--program"),
+                program.as_os_str(),
+            ],
+            events,
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "writer must exit 0 when --out-dir and --program are not UTF-8; status {:?}, stderr={stderr}",
+            output.status
+        );
+        assert!(
+            original_ct.is_file(),
+            "the container must land in the original --out-dir under the original stem; stderr={stderr}"
+        );
+    }
+}
