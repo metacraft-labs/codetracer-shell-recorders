@@ -221,6 +221,22 @@ if [[ -z "$_ct_output_dir" ]]; then
     exit 2
 fi
 
+# Look at the script before resolving it or creating the output directory.
+# A direct `bash <script>` exits 127 when the file is missing and 126 when
+# it is unreadable, a folder, or reached through a parent that cannot be
+# searched; it prints its own diagnostic for each. The launcher used to
+# continue, exit 1, and leave a bundle behind. Asking this same `bash` to
+# open the operand (`bash -- <script>`) yields that status and message
+# without running a readable regular file: that case is the one we go on
+# to record. `--` keeps a script whose name starts with `-` from being
+# taken as a Bash option.
+# https://www.gnu.org/software/bash/manual/html_node/Invoking-Bash.html
+if [[ -d "$_ct_script" || ! -r "$_ct_script" ]]; then
+    _ct_open_status=0
+    bash -- "$_ct_script" || _ct_open_status=$?
+    exit "$_ct_open_status"
+fi
+
 # Resolve the script to an absolute path
 _ct_script="$(cd "$(dirname "$_ct_script")" && pwd)/$(basename "$_ct_script")"
 
@@ -434,20 +450,145 @@ fi
 # from the CTFS container, so the launcher no longer reads any paths sidecar
 # or copies source files.
 
+# Encode $1 as a JSON string, including the surrounding quotes.
+#
+# Every string written to trace_db_metadata.json goes through this one
+# function: `"`, `\`, and every character U+0000 through U+001F are
+# escaped (RFC 8259 §7). A folder named `we"ird`, a tab in a path or a
+# newline in an argument used to produce a file no JSON parser would
+# accept. The walk is byte-wise under LC_ALL=C so it does not depend on
+# the locale, and it stays within Bash 3.2 so this file still parses on
+# the Bash macOS ships (the recorder itself requires 4.0, but the
+# version check at the top of this file must be reachable).
+#
+# Bytes that are not UTF-8 are replaced by U+FFFD, the same replacement
+# `String::from_utf8_lossy` applies in the trace writer (`read_event_line`
+# in crates/ct-shell-trace-writer/src/wire_protocol.rs): each maximal
+# invalid subsequence becomes one U+FFFD, so a lone 0x80 or a truncated
+# sequence cannot break the file. Bash cannot hold a NUL byte in a
+# variable, and neither a path nor an argument can contain one.
+# https://www.rfc-editor.org/rfc/rfc8259#section-7
+# https://doc.rust-lang.org/std/string/struct.String.html#method.from_utf8_lossy
+_ct_json_escape() {
+    local LC_ALL=C
+    local _ct_s="$1"
+    local _ct_n=${#_ct_s}
+    local _ct_i=0
+    local _ct_out='"'
+    local _ct_b _ct_b2 _ct_b3 _ct_b4
+    local _ct_need _ct_lo2 _ct_hi2 _ct_got _ct_u
+    local _ct_fffd=$'\xef\xbf\xbd'
+
+    while (( _ct_i < _ct_n )); do
+        printf -v _ct_b '%d' "'${_ct_s:_ct_i:1}"
+        if (( _ct_b < 128 )); then
+            case ${_ct_b} in
+                34) _ct_out+='\"' ;;
+                92) _ct_out+="\\\\" ;;
+                8) _ct_out+='\b' ;;
+                9) _ct_out+='\t' ;;
+                10) _ct_out+='\n' ;;
+                12) _ct_out+='\f' ;;
+                13) _ct_out+='\r' ;;
+                *)
+                    if (( _ct_b < 32 )); then
+                        printf -v _ct_u '\\u%04x' "${_ct_b}"
+                        _ct_out+="${_ct_u}"
+                    else
+                        _ct_out+="${_ct_s:_ct_i:1}"
+                    fi
+                    ;;
+            esac
+            _ct_i=$((_ct_i + 1))
+            continue
+        fi
+
+        # Expected length and the legal range of the second byte, from the
+        # UTF-8 well-formed subsequences in Unicode Table 3-7. Lead bytes
+        # outside that table (continuations, C0/C1, F5–FF) are one U+FFFD.
+        _ct_need=0
+        _ct_lo2=128
+        _ct_hi2=191
+        if (( _ct_b >= 194 && _ct_b <= 223 )); then
+            _ct_need=2
+        elif (( _ct_b == 224 )); then
+            _ct_need=3
+            _ct_lo2=160
+        elif (( _ct_b >= 225 && _ct_b <= 236 )); then
+            _ct_need=3
+        elif (( _ct_b == 237 )); then
+            _ct_need=3
+            _ct_hi2=159
+        elif (( _ct_b >= 238 && _ct_b <= 239 )); then
+            _ct_need=3
+        elif (( _ct_b == 240 )); then
+            _ct_need=4
+            _ct_lo2=144
+        elif (( _ct_b >= 241 && _ct_b <= 243 )); then
+            _ct_need=4
+        elif (( _ct_b == 244 )); then
+            _ct_need=4
+            _ct_hi2=143
+        fi
+
+        if (( _ct_need == 0 )); then
+            _ct_out+="${_ct_fffd}"
+            _ct_i=$((_ct_i + 1))
+            continue
+        fi
+
+        # Consume the longest valid prefix of this sequence. A truncated
+        # or otherwise ill-formed prefix is one U+FFFD; the first byte
+        # that does not belong is left for the next iteration.
+        _ct_got=1
+        if (( _ct_i + 1 < _ct_n )); then
+            printf -v _ct_b2 '%d' "'${_ct_s:_ct_i+1:1}"
+            if (( _ct_b2 >= _ct_lo2 && _ct_b2 <= _ct_hi2 )); then
+                _ct_got=2
+                if (( _ct_need >= 3 )); then
+                    if (( _ct_i + 2 < _ct_n )); then
+                        printf -v _ct_b3 '%d' "'${_ct_s:_ct_i+2:1}"
+                        if (( _ct_b3 >= 128 && _ct_b3 <= 191 )); then
+                            _ct_got=3
+                            if (( _ct_need == 4 )); then
+                                if (( _ct_i + 3 < _ct_n )); then
+                                    printf -v _ct_b4 '%d' "'${_ct_s:_ct_i+3:1}"
+                                    if (( _ct_b4 >= 128 && _ct_b4 <= 191 )); then
+                                        _ct_got=4
+                                    fi
+                                fi
+                            fi
+                        fi
+                    fi
+                fi
+            fi
+        fi
+
+        if (( _ct_got == _ct_need )); then
+            _ct_out+="${_ct_s:_ct_i:_ct_need}"
+            _ct_i=$((_ct_i + _ct_need))
+        else
+            _ct_out+="${_ct_fffd}"
+            _ct_i=$((_ct_i + _ct_got))
+        fi
+    done
+    _ct_out+='"'
+    printf '%s' "${_ct_out}"
+}
+
 # Write enhanced metadata with language-specific fields
 _ct_write_enhanced_metadata() {
     local _ct_args_json="["
     local _ct_first=true
+    local _ct_escaped
     for _ct_arg in ${_ct_script_args[@]+"${_ct_script_args[@]}"}; do
         if [[ "$_ct_first" == true ]]; then
             _ct_first=false
         else
             _ct_args_json+=","
         fi
-        # Simple JSON string escaping
-        _ct_arg="${_ct_arg//\\/\\\\}"
-        _ct_arg="${_ct_arg//\"/\\\"}"
-        _ct_args_json+="\"$_ct_arg\""
+        _ct_escaped="$(_ct_json_escape "$_ct_arg")"
+        _ct_args_json+="${_ct_escaped}"
     done
     _ct_args_json+="]"
 
@@ -463,12 +604,12 @@ _ct_write_enhanced_metadata() {
 
     cat > "$_ct_output_dir/trace_db_metadata.json" <<METADATA
 {
-  "language": "bash",
-  "program": "$_ct_script_native",
+  "language": $(_ct_json_escape "bash"),
+  "program": $(_ct_json_escape "$_ct_script_native"),
   "args": $_ct_args_json,
-  "workdir": "$(_ct_native_path "$(pwd)")",
-  "recorder": "codetracer-bash-recorder",
-  "bash_version": "$_ct_bash_version"
+  "workdir": $(_ct_json_escape "$(_ct_native_path "$(pwd)")"),
+  "recorder": $(_ct_json_escape "codetracer-bash-recorder"),
+  "bash_version": $(_ct_json_escape "$_ct_bash_version")
 }
 METADATA
 }

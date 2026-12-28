@@ -110,7 +110,17 @@ fn parse_cli_args(argv: &[String]) -> Result<CliCommand, String> {
 }
 
 fn main() {
-    let argv: Vec<String> = std::env::args().skip(1).collect();
+    // `std::env::args` panics when an argument is not UTF-8. A program path
+    // or a script argument can hold such bytes (`$'\x80'`), and the rest of
+    // this writer already turns those bytes into U+FFFD (`read_event_line`
+    // in wire_protocol.rs). Decode argv the same way so a recording with a
+    // non-UTF-8 path or argument still writes its trace, and the launcher
+    // can write `trace_db_metadata.json` with the same replacement.
+    // https://doc.rust-lang.org/std/ffi/struct.OsStr.html#method.to_string_lossy
+    let argv: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
     let cli = match parse_cli_args(&argv) {
         Ok(CliCommand::Run(c)) => c,
         Ok(CliCommand::Version) => {

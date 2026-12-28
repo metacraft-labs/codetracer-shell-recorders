@@ -27,6 +27,14 @@
 #     `BASH_SOURCE[0] == $0` entry-point guard holds, on both Bashes.
 #   * The EXIT event carries the status the process exits with when the
 #     script's EXIT action changes it, on both Bashes.
+#   * `trace_db_metadata.json` is valid JSON for every program path, working
+#     directory and argument, including `"`, `\`, control characters and
+#     bytes that are not UTF-8; a JSON parser recovers the original values
+#     (invalid UTF-8 as U+FFFD, the form the trace writer uses).
+#   * A missing script, an unreadable script and a folder are refused with
+#     the status and message of a direct `bash` call, and leave no bundle.
+#     The unreadable-file case is skipped by name when read permission does
+#     not bind this user, so it cannot pass by accident as root.
 #
 # Usage: bash tests/test_bash_recorder_cli.sh
 #
@@ -1097,6 +1105,205 @@ elif [[ "$(uname -s)" == Linux ]]; then
 else
   echo "skipped: T14 under Bash 4.0 — CT_TEST_BASH_4_0 is unset (Linux dev shell only)"
 fi
+
+# ---------------------------------------------------------------------------
+# T15. trace_db_metadata.json is valid JSON for every path and argument.
+#
+# The launcher used to escape only `\` and `"` in arguments, and to write
+# the program path and working directory with no escaping at all. A folder
+# named `we"ird`, a tab in a path or a newline in an argument then produced
+# a file `jq` rejects, while the recording still exited 0. Every string in
+# the file must be escaped as JSON (RFC 8259): `"`, `\`, and U+0000–U+001F.
+# Bytes that are not UTF-8 must not break the file either: the trace writer
+# replaces each invalid sequence with U+FFFD (`read_event_line` in
+# crates/ct-shell-trace-writer/src/wire_protocol.rs), and the metadata must
+# do the same so a JSON parser can read it.
+#
+# The file is parsed with jq, a real JSON parser, and the decoded program,
+# workdir and args are compared with the originals (after the same U+FFFD
+# replacement for bytes that are not UTF-8).
+# ---------------------------------------------------------------------------
+
+# lossy_utf8_of <string> -- prints $1 with every invalid UTF-8 sequence
+# replaced by U+FFFD, matching String::from_utf8_lossy.
+lossy_utf8_of() {
+  python3 -c '
+import sys
+s = sys.argv[1]
+b = s.encode("utf-8", "surrogateescape")
+sys.stdout.write(b.decode("utf-8", "replace"))
+' "$1"
+}
+
+# native_recorded_path <path> -- the form the launcher writes for a path.
+native_recorded_path() {
+  case "${OSTYPE}" in
+    msys* | cygwin*) cygpath -m -l -- "$1" ;;
+    *) printf '%s\n' "$1" ;;
+  esac
+}
+
+# expect_metadata_json <label> <out-dir> <program> <workdir> [args...]
+# Parses trace_db_metadata.json and checks the decoded values.
+expect_metadata_json() {
+  local label="$1" out_dir="$2" program="$3" workdir="$4"
+  shift 4
+  local meta="${out_dir}/trace_db_metadata.json"
+  local want_program want_workdir want_args got
+  [[ -f "${meta}" ]] || fail "${label}: ${meta} was not written"
+  jq -e . "${meta}" >/dev/null \
+    || fail "${label}: ${meta} is not valid JSON: $(cat -A "${meta}" 2>&1)"
+  want_program="$(lossy_utf8_of "$(native_recorded_path "${program}")")"
+  want_workdir="$(lossy_utf8_of "$(native_recorded_path "${workdir}")")"
+  want_args="$(
+    python3 -c '
+import json, sys
+args = []
+for s in sys.argv[1:]:
+    b = s.encode("utf-8", "surrogateescape")
+    args.append(b.decode("utf-8", "replace"))
+json.dump(args, sys.stdout, ensure_ascii=False)
+' "$@"
+  )"
+  got="$(jq -c '{program, workdir, args}' "${meta}")"
+  jq -e --arg program "${want_program}" --arg workdir "${want_workdir}" \
+    --argjson args "${want_args}" \
+    '.program == $program and .workdir == $workdir and .args == $args' \
+    "${meta}" >/dev/null \
+    || fail "${label}: decoded metadata ${got} does not match program=${want_program} workdir=${want_workdir} args=${want_args}"
+  pass "${label}: jq parsed metadata, program/workdir/args match the originals"
+}
+
+JSON_SCRIPT_BODY='echo json-marker'
+JSON_PLAIN="${WORK_DIR}/json-plain.sh"
+printf '%s\n' "${JSON_SCRIPT_BODY}" > "${JSON_PLAIN}"
+
+# Quote in a directory name, used both as the script's folder and as the
+# working directory.
+JSON_QUOTE_DIR="${WORK_DIR}/we\"ird"
+mkdir -p "${JSON_QUOTE_DIR}"
+JSON_QUOTE_SCRIPT="${JSON_QUOTE_DIR}/quoted.sh"
+printf '%s\n' "${JSON_SCRIPT_BODY}" > "${JSON_QUOTE_SCRIPT}"
+
+# Tab in a directory name.
+JSON_TAB_DIR="${WORK_DIR}/tab"$'\t'"dir"
+mkdir -p "${JSON_TAB_DIR}"
+JSON_TAB_SCRIPT="${JSON_TAB_DIR}/tabbed.sh"
+printf '%s\n' "${JSON_SCRIPT_BODY}" > "${JSON_TAB_SCRIPT}"
+
+# Backslash in a directory name.
+JSON_BSLASH_DIR="${WORK_DIR}/back\\slash"
+mkdir -p "${JSON_BSLASH_DIR}"
+JSON_BSLASH_SCRIPT="${JSON_BSLASH_DIR}/slashed.sh"
+printf '%s\n' "${JSON_SCRIPT_BODY}" > "${JSON_BSLASH_SCRIPT}"
+
+OUT_DIR_T15="${WORK_DIR}/t15-quote-dir"
+mkdir -p "${OUT_DIR_T15}"
+pushd "${JSON_QUOTE_DIR}" >/dev/null
+run_entry "" "${OUT_DIR_T15}" -- "${JSON_QUOTE_SCRIPT}" 'arg"quote' $'tab\targ' $'nl\narg' 'back\\slash'
+popd >/dev/null
+[[ "${RUN_RC}" == "0" ]] \
+  || fail "T15 quote dir: launcher exited ${RUN_RC}; stderr: ${RUN_STDERR}"
+expect_metadata_json "T15 quote in path, workdir and arguments" \
+  "${OUT_DIR_T15}" "${JSON_QUOTE_SCRIPT}" "${JSON_QUOTE_DIR}" \
+  'arg"quote' $'tab\targ' $'nl\narg' 'back\\slash'
+
+OUT_DIR_T15B="${WORK_DIR}/t15-tab-path"
+mkdir -p "${OUT_DIR_T15B}"
+run_entry "" "${OUT_DIR_T15B}" -- "${JSON_TAB_SCRIPT}" $'a\tb'
+[[ "${RUN_RC}" == "0" ]] \
+  || fail "T15 tab path: launcher exited ${RUN_RC}; stderr: ${RUN_STDERR}"
+expect_metadata_json "T15 tab in path and argument" \
+  "${OUT_DIR_T15B}" "${JSON_TAB_SCRIPT}" "$(pwd)" $'a\tb'
+
+OUT_DIR_T15C="${WORK_DIR}/t15-backslash-path"
+mkdir -p "${OUT_DIR_T15C}"
+run_entry "" "${OUT_DIR_T15C}" -- "${JSON_BSLASH_SCRIPT}" $'\x01\x1f'
+[[ "${RUN_RC}" == "0" ]] \
+  || fail "T15 backslash path: launcher exited ${RUN_RC}; stderr: ${RUN_STDERR}"
+expect_metadata_json "T15 backslash in path, controls in argument" \
+  "${OUT_DIR_T15C}" "${JSON_BSLASH_SCRIPT}" "$(pwd)" $'\x01\x1f'
+
+# Bytes that are not UTF-8, in an argument and, where the filesystem
+# allows such a name, in a directory. Linux filesystems accept them;
+# macOS APFS requires UTF-8, so the path case is skipped there by name.
+JSON_BAD_ARG=$'pre\x80\xffpost'
+OUT_DIR_T15D="${WORK_DIR}/t15-bad-utf8-arg"
+mkdir -p "${OUT_DIR_T15D}"
+run_entry "" "${OUT_DIR_T15D}" -- "${JSON_PLAIN}" "${JSON_BAD_ARG}"
+[[ "${RUN_RC}" == "0" ]] \
+  || fail "T15 invalid UTF-8 argument: launcher exited ${RUN_RC}; stderr: ${RUN_STDERR}"
+expect_metadata_json "T15 invalid UTF-8 in argument" \
+  "${OUT_DIR_T15D}" "${JSON_PLAIN}" "$(pwd)" "${JSON_BAD_ARG}"
+
+JSON_BAD_DIR="${WORK_DIR}/bad"$'\x80'"utf8"
+if mkdir -p "${JSON_BAD_DIR}" 2>/dev/null && [[ -d "${JSON_BAD_DIR}" ]]; then
+  JSON_BAD_SCRIPT="${JSON_BAD_DIR}/bad.sh"
+  printf '%s\n' "${JSON_SCRIPT_BODY}" > "${JSON_BAD_SCRIPT}"
+  OUT_DIR_T15E="${WORK_DIR}/t15-bad-utf8-path"
+  mkdir -p "${OUT_DIR_T15E}"
+  pushd "${JSON_BAD_DIR}" >/dev/null
+  run_entry "" "${OUT_DIR_T15E}" -- "${JSON_BAD_SCRIPT}"
+  popd >/dev/null
+  [[ "${RUN_RC}" == "0" ]] \
+    || fail "T15 invalid UTF-8 path: launcher exited ${RUN_RC}; stderr: ${RUN_STDERR}"
+  expect_metadata_json "T15 invalid UTF-8 in path and workdir" \
+    "${OUT_DIR_T15E}" "${JSON_BAD_SCRIPT}" "${JSON_BAD_DIR}"
+elif [[ "$(uname -s)" == Linux ]]; then
+  fail "T15: could not create a directory whose name is not UTF-8 on Linux"
+else
+  echo "skipped: T15 invalid UTF-8 path — this filesystem rejects such names"
+fi
+
+# ---------------------------------------------------------------------------
+# T16. A missing script, an unreadable script and a folder get the status
+# and, as far as possible, the message of a direct `bash` call, and leave
+# no bundle.
+#
+# The launcher used to resolve the path and start recording without looking
+# at the script first: `bash` exits 127 for a missing file and 126 for an
+# unreadable file or a folder, while the launcher exited 1 and left a
+# bundle behind. The check must happen before the output directory is
+# created.
+#
+# An unreadable-file test that only `chmod 000`s the file would pass as
+# root, where the file stays readable. The case therefore first checks
+# that the file is actually unreadable, and is skipped by name otherwise.
+# ---------------------------------------------------------------------------
+
+# expect_script_open_failure <label> <script-path> <out-dir>
+# Runs `bash <script>` and the launcher on the same path and requires the
+# same status, the same diagnostic, and no bundle.
+expect_script_open_failure() {
+  local label="$1" script="$2" out_dir="$3"
+  local native_rc=0 native_err
+  native_err="$(bash "${script}" 2>&1 >/dev/null)" || native_rc=$?
+  run_entry "" "${out_dir}" -- "${script}"
+  [[ "${RUN_RC}" == "${native_rc}" ]] \
+    || fail "${label}: launcher exited ${RUN_RC}, direct bash exited ${native_rc}; stderr: ${RUN_STDERR}"
+  [[ "${RUN_STDERR}" == "${native_err}" ]] \
+    || fail "${label}: launcher stderr must match direct bash; launcher: ${RUN_STDERR}; bash: ${native_err}"
+  [[ ! -e "${out_dir}" ]] \
+    || fail "${label}: a refused script must leave no bundle, found: $(ls -A "${out_dir}" 2>/dev/null)"
+  pass "${label}: exit ${RUN_RC}, message matches bash, no bundle"
+}
+
+T16_MISSING="${WORK_DIR}/t16-missing.sh"
+expect_script_open_failure "T16 missing script" "${T16_MISSING}" "${WORK_DIR}/t16-missing-out"
+
+T16_UNREADABLE="${WORK_DIR}/t16-unreadable.sh"
+printf '%s\n' 'echo unreadable-marker' > "${T16_UNREADABLE}"
+chmod 000 "${T16_UNREADABLE}"
+if [[ -r "${T16_UNREADABLE}" ]]; then
+  echo "skipped: T16 unreadable script — read permission does not bind this user"
+else
+  expect_script_open_failure "T16 unreadable script" "${T16_UNREADABLE}" "${WORK_DIR}/t16-unreadable-out"
+fi
+chmod 644 "${T16_UNREADABLE}"
+
+T16_FOLDER="${WORK_DIR}/t16-folder"
+mkdir -p "${T16_FOLDER}"
+expect_script_open_failure "T16 folder as script" "${T16_FOLDER}" "${WORK_DIR}/t16-folder-out"
 
 echo ""
 echo "test_bash_recorder_cli: ${PASS_COUNT} assertions passed"
