@@ -62,10 +62,12 @@ concurrency:
 
 jobs:
   cross-repo-tests:
+    permissions:
+      contents: read
     runs-on: [self-hosted, nixos]
-    # Cross-repo tests need access to private submodules (tree-sitter-nim)
-    # in the codetracer repo, which requires the CI_TOKEN_PROVIDER_APP_ID
-    # secret. Skip gracefully on forks or when the secret is not configured.
+    # Cross-repo tests read private repositories (codetracer-native-recorder
+    # and codetracer's private flake inputs), which requires the
+    # CI_TOKEN_PROVIDER_APP_ID secret. Skip gracefully on forks or when the secret is not configured.
     if: ${{ (github.event_name == 'repository_dispatch' || github.repository == 'metacraft-labs/codetracer-shell-recorders') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
 
     steps:
@@ -119,7 +121,7 @@ jobs:
           on-lock-override: error
           substituters: ${{ vars.SUBSTITUTERS }}
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
-          attic-token: ${{ secrets.ATTIC_TOKEN }}
+          attic-token: ${{ github.event_name != 'pull_request' && (secrets.ATTIC_PULL_TOKEN || secrets.ATTIC_TOKEN) || secrets.ATTIC_PULL_TOKEN }}
           attic-cache: ${{ vars.ATTIC_CACHE }}
           attic-endpoint: ${{ vars.ATTIC_ENDPOINT }}
           siblings: |
@@ -194,5 +196,5 @@ jobs:
           endpoint: ${{ vars.MCL_S3_ARTIFACTS_ENDPOINT }}
           bucket: ${{ vars.MCL_S3_ARTIFACTS_BUCKET }}
           region: ${{ vars.MCL_S3_ARTIFACTS_REGION }}
-          access-key-id: ${{ secrets.MCL_S3_ARTIFACTS_ACCESS_KEY_ID }}
-          secret-access-key: ${{ secrets.MCL_S3_ARTIFACTS_SECRET_ACCESS_KEY }}
+          access-key-id: ${{ github.event_name != 'pull_request' && secrets.MCL_S3_ARTIFACTS_ACCESS_KEY_ID || '' }}
+          secret-access-key: ${{ github.event_name != 'pull_request' && secrets.MCL_S3_ARTIFACTS_SECRET_ACCESS_KEY || '' }}
