@@ -378,6 +378,9 @@ fi
 # dot not counting as one
 # (Rust's `Path::file_stem`, applied in `trace_writer_begin_events`,
 # codetracer-trace-format `codetracer_trace_writer_ffi/src/writer.rs`).
+# The format stores the program as UTF-8, so the writer first writes the
+# lossy stem and then restores the original bytes of `--program`; the
+# name below is those original bytes.
 # https://doc.rust-lang.org/std/path/struct.Path.html#method.file_stem
 # `-f` rather than `-e`: a directory of that name is not a trace.
 #

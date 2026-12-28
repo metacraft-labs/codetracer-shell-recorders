@@ -226,14 +226,28 @@ fi
 # it is unreadable, a folder, or reached through a parent that cannot be
 # searched; it prints its own diagnostic for each. The launcher used to
 # continue, exit 1, and leave a bundle behind. Asking this same `bash` to
-# open the operand (`bash -- <script>`) yields that status and message
-# without running a readable regular file: that case is the one we go on
-# to record. `--` keeps a script whose name starts with `-` from being
-# taken as a Bash option.
+# open the operand yields that status and message without running a
+# readable regular file: that case is the one we go on to record.
+#
+# The check must never run a script. `bash name` looks `name` up on PATH
+# when the operand contains no slash, so a missing `output.sh` with
+# `tests/fixtures/bash` on PATH would run that fixture, print its output
+# and exit 0, and no recording would be written. A name with no slash is
+# a file in the current directory here, as the rest of this launcher
+# already treats it, so the check asks bash about `./name`. `--` keeps a
+# script whose name starts with `-` from being taken as a Bash option.
+# The script's arguments are not passed: this invocation must not execute
+# the script at all, and a later recording run is the one that receives
+# them.
 # https://www.gnu.org/software/bash/manual/html_node/Invoking-Bash.html
-if [[ -d "$_ct_script" || ! -r "$_ct_script" ]]; then
+_ct_open_path="$_ct_script"
+case "$_ct_script" in
+    */* | *\\*) ;;
+    *) _ct_open_path="./$_ct_script" ;;
+esac
+if [[ -d "$_ct_open_path" || ! -r "$_ct_open_path" ]]; then
     _ct_open_status=0
-    bash -- "$_ct_script" || _ct_open_status=$?
+    bash -- "$_ct_open_path" || _ct_open_status=$?
     exit "$_ct_open_status"
 fi
 
@@ -411,6 +425,9 @@ fi
 # dot not counting as one
 # (Rust's `Path::file_stem`, applied in `trace_writer_begin_events`,
 # codetracer-trace-format `codetracer_trace_writer_ffi/src/writer.rs`).
+# The format stores the program as UTF-8, so the writer first writes the
+# lossy stem and then restores the original bytes of `--program`; the
+# name below is those original bytes.
 # https://doc.rust-lang.org/std/path/struct.Path.html#method.file_stem
 # `-f` rather than `-e`: a directory of that name is not a trace.
 _ct_trace_base="${_ct_script_native##*/}"
