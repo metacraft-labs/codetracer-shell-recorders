@@ -931,12 +931,9 @@ fi
 # T12. The recorded script sees its own path as `$0`, on the installed Bash
 # and on Bash 4.0.
 #
-# The recorder sources the script, where `$0` would be `recorder.sh`; since
-# the script must behave as when run directly, the recorder makes `$0`
+# The recorder runs the script as this shell's main script, so `$0` is
 # the script's absolute path, equal to `${BASH_SOURCE[0]}` at its top
-# level. Bash 5.0 and later get it from `BASH_ARGV0`; Bash 4 has no such
-# variable, and the recorder re-enters itself under `bash -c` instead, which
-# only the Bash 4.0 leg exercises (CT_TEST_BASH_4_0, checked by T8 above).
+# level, on Bash 4 and Bash 5 alike.
 #   * `main_guard.sh` runs `main` only when `${BASH_SOURCE[0]} == $0`: its
 #     output must be the direct run's, and the trace must call `main`.
 #   * `print_dollar0.sh` prints `$0`: the absolute path, also when the

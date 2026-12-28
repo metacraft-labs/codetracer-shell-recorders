@@ -3,6 +3,40 @@
 # FD 3 must be open and connected to ct-shell-trace-writer's stdin. The
 # recorder moves that channel to a free descriptor of 10 or above before the
 # script runs (see `_ct_events_fd` below).
+#
+# The target is run as a script file, not sourced: a sourced script sees
+# `$ZSH_EVAL_CONTEXT` ending in `:file` and `$#funcstack` = 1, and a script
+# that returns when it is sourced would skip itself. Zsh reads `.zshenv`
+# before a script, in the same shell, so the recorder is loaded from a
+# private `ZDOTDIR` and then returns; the script that follows is the
+# shell's main script, as in a direct run.
+# See: https://zsh.sourceforge.io/Doc/Release/Files.html#Startup-Files
+
+# Invoked as `recorder.zsh <script> [args...]`: re-enter as that script,
+# with this file sourced from `.zshenv`. FD 3 and the rest of the
+# environment are inherited. The recording itself happens in the
+# re-entered shell.
+if [[ -z "${_CT_ZSH_RECORDER_AS_SCRIPT:-}" ]]; then
+    if [[ -z "${1:-}" ]]; then
+        print -u2 -r -- "Usage: recorder.zsh <script.zsh> [args...]"
+        exit 1
+    fi
+    _ct_target_script="$1"
+    shift
+    [[ "$_ct_target_script" == /* ]] || _ct_target_script="$PWD/$_ct_target_script"
+    _ct_target_script="${_ct_target_script:a}"
+    _ct_recorder_file="${${(%):-%x}:A}"
+    _ct_zdot=$(mktemp -d "${TMPDIR:-/tmp}/ct-zsh-recorder.XXXXXX") || exit 1
+    print -r -- "[[ -n \"\${_CT_ZSH_RECORDER_ORIG_ZDOTDIR:-}\" && -r \"\${_CT_ZSH_RECORDER_ORIG_ZDOTDIR}/.zshenv\" ]] && source \"\${_CT_ZSH_RECORDER_ORIG_ZDOTDIR}/.zshenv\"
+[[ -z \"\${_CT_ZSH_RECORDER_ORIG_ZDOTDIR:-}\" && -r \"\$HOME/.zshenv\" ]] && source \"\$HOME/.zshenv\"
+source \"${_ct_recorder_file}\"" > "$_ct_zdot/.zshenv"
+    export _CT_ZSH_RECORDER_AS_SCRIPT=1
+    export _CT_ZSH_RECORDER_TARGET=$_ct_target_script
+    export _CT_ZSH_RECORDER_ZDOTDIR=$_ct_zdot
+    export _CT_ZSH_RECORDER_ORIG_ZDOTDIR="${ZDOTDIR:-}"
+    export ZDOTDIR=$_ct_zdot
+    exec zsh "$_ct_target_script" "$@"
+fi
 
 setopt DEBUG_BEFORE_CMD    # DEBUG trap fires BEFORE each command
 
@@ -16,21 +50,12 @@ zmodload -F zsh/files b:zf_rm 2>/dev/null
 # so that it is not reported as a variable of the script.
 : ${+functions}
 
-_ct_target_script="$1"
-shift  # remaining args are the script's arguments
+_ct_target_script="${_CT_ZSH_RECORDER_TARGET:-}"
 
 if [[ -z "$_ct_target_script" ]]; then
-    echo "Usage: recorder.zsh <script.zsh> [args...]" >&2
+    print -u2 -r -- "Usage: recorder.zsh <script.zsh> [args...]"
     exit 1
 fi
-
-# Resolve to an absolute path without resolving symlinks: join a relative
-# path to the logical $PWD (`:a` alone would use the physical working
-# directory), then let `:a` fold `.`/`..`. This must match launcher.zsh,
-# which passes the same path to the trace writer as `--program`; keeping
-# symlinks matches the bash recorder's logical `cd && pwd` as well.
-[[ "$_ct_target_script" == /* ]] || _ct_target_script="$PWD/$_ct_target_script"
-_ct_target_script="${_ct_target_script:a}"
 
 # Move the event channel off FD 3 before the script runs.
 #
@@ -613,11 +638,13 @@ _ct_flush_held_returns_before_exit() {
     _ct_held_returns=()
 }
 
-# Store the recorder script path so we can filter it out. funcsourcetrace
-# names this file by the path it was run as, which is relative when the
-# recorder is run by a relative path, so both spellings are kept.
-_ct_recorder_path="${0:A}"
-_ct_recorder_path_as_run="$0"
+# Store the recorder script path so we can filter it out. `$0` is the
+# target script once `.zshenv` has returned, so the recorder names itself
+# by the file being sourced (`%x`). Both the absolute path and the path as
+# sourced are kept.
+_ct_recorder_path="${${(%):-%x}:A}"
+_ct_recorder_path_as_run="${(%):-%x}"
+_ct_zshenv_path="${_CT_ZSH_RECORDER_ZDOTDIR:+$_CT_ZSH_RECORDER_ZDOTDIR/.zshenv}"
 
 # Store the last command seen in the DEBUG trap, for use in the ZERR trap
 _ct_last_cmd=""
@@ -1938,15 +1965,21 @@ _ct_script_trap_next=0
 # The number zsh passes a function-form trap as `$1`, by condition. For
 # ZERR and DEBUG it is zsh's own numbering past the real signals, not their
 # position in $signals (zsh 5.9 on Linux passes 32 and 33), so it is
-# measured here, by two trap functions run once before the recorder installs
-# its own traps: no subshell, and no trap runs inside another.
+# measured here, before the recorder installs its own traps. `.zshenv`
+# runs no trap, so the measurement is a script (`zsh -c`), where a trap
+# does run; the two traps do not run inside each other.
 typeset -A _ct_trap_signal_numbers
 _ct_trap_signal_numbers[EXIT]=0
-TRAPZERR() { _ct_trap_signal_numbers[ZERR]=$1; }
-false
-unfunction TRAPZERR
-TRAPDEBUG() { _ct_trap_signal_numbers[DEBUG]=$1; unfunction TRAPDEBUG; }
-:
+# The recording shell's `ZDOTDIR` would load this recorder into the
+# probe, and FD 3 is already the event stream: neither is the probe's.
+_ct_trap_probe=$(
+    env -u ZDOTDIR -u _CT_ZSH_RECORDER_AS_SCRIPT -u _CT_ZSH_RECORDER_TARGET \
+        zsh -c 'TRAPZERR() { print -r -- $1; }; false; TRAPDEBUG() { print -r -- $1; unfunction TRAPDEBUG; }; :' \
+        3>&-
+)
+_ct_trap_signal_numbers[ZERR]="${_ct_trap_probe%%$'\n'*}"
+_ct_trap_signal_numbers[DEBUG]="${_ct_trap_probe##*$'\n'}"
+unset _ct_trap_probe
 
 # Set by the recorder's part of each trap: whether the script's action runs
 # this time (1) or not (0), and the `$?` it runs with.
@@ -2061,7 +2094,8 @@ fi'
 # command there is a script command.
 _ct_is_recorder_file() {
     [[ -z "$1" || "$1" == "$_ct_recorder_path" ||
-       "$1" == "$_ct_recorder_path_as_run" || "$1" == "$_ct_shim_path" ]]
+       "$1" == "$_ct_recorder_path_as_run" || "$1" == "$_ct_shim_path" ||
+       "$1" == "$_ct_zshenv_path" ]]
 }
 
 # Set `$?` to $1 for the next command. Called as `_ct_set_status N && :`:
@@ -2641,28 +2675,28 @@ _ct_debug_action='
         _ct_file=""
         _ct_func_def_line=0
         if (( _ct_depth == 0 )); then
-            # Top-level: this is in the recorder itself, skip
-            _ct_in_trap=0
+            # Top-level of the script run as a file: `$LINENO` is the file
+            # line, and `funcsourcetrace` is empty.
+            _ct_file="$_ct_target_script"
         else
-            # depth >= 1: inside sourced script or function within it
+            # depth >= 1: a function of the script, or a file it sources.
             # funcsourcetrace[1] = "file:line" where the innermost entry was defined
             _ct_fsrc="${funcsourcetrace[1]}"
             _ct_file="${_ct_fsrc%%:*}"
             _ct_func_def_line="${_ct_fsrc##*:}"
 
-            # When inside a function (depth >= 2), $LINENO is relative to
-            # the function definition. Actual file line = def_line + LINENO.
-            # When at top-level of sourced script (depth == 1), $LINENO
-            # is the actual file line number.
-            if (( _ct_depth >= 2 )); then
+            # When inside a function, $LINENO is relative to the function
+            # definition. Actual file line = def_line + LINENO. A sourced
+            # file has def_line 0, so the same addition leaves `$LINENO`.
+            if (( _ct_func_def_line > 0 )); then
                 _ct_line=$(( _ct_func_def_line + _ct_line ))
             fi
+        fi
 
-            # Skip events from the recorder itself, and from the `trap`
-            # shim, which runs as a sourced file
-            if _ct_is_recorder_file "$_ct_file"; then
-                _ct_in_trap=0
-            fi
+        # Skip events from the recorder itself, and from the `trap`
+        # shim, which runs as a sourced file
+        if _ct_is_recorder_file "$_ct_file"; then
+            _ct_in_trap=0
         fi
 
         if (( _ct_in_trap )); then
@@ -2737,7 +2771,7 @@ _ct_debug_action='
 
             # Detect function call: depth increased compared to previous trap invocation
             # At depth >= 2, funcstack[1] is a function name
-            if (( _ct_depth > _ct_prev_depth && _ct_depth >= 2 )); then
+            if (( _ct_depth > _ct_prev_depth && _ct_depth >= 1 )); then
                 _ct_func_name="${funcstack[1]}"
 
                 # A frame still open at this depth or deeper is gone: its
@@ -2800,7 +2834,7 @@ _ct_debug_action='
 
             # Emit step event first so WRITE attaches to this step
             printf '\''STEP file=%s line=%d\n'\'' "$_ct_file_q" "$_ct_line" >&$_ct_events_fd
-            (( _ct_depth == 1 )) && _ct_last_top_line=$_ct_line
+            (( _ct_depth == 0 )) && _ct_last_top_line=$_ct_line
 
             # An output command: its WRITE event is its text, which is
             # never run to see what it prints (see _ct_prints_to_stdout).
@@ -2921,10 +2955,11 @@ _ct_zerr_action='
         _ct_in_trap=1
         _ct_zerr_depth=${#funcstack}
 
-        # Skip errors at depth 0 (recorder level), and from the recorder'\''s
-        # functions and the `trap` shim at any depth
-        if (( _ct_zerr_depth >= 1 )) &&
-           ! _ct_is_recorder_file "${funcsourcetrace[1]%%:*}"; then
+        # Skip errors from the recorder'\''s functions and the `trap` shim.
+        # Depth 0 is the script'\''s own top level, run as a file.
+        _ct_zerr_file="${funcsourcetrace[1]%%:*}"
+        (( _ct_zerr_depth == 0 )) && _ct_zerr_file="$_ct_target_script"
+        if ! _ct_is_recorder_file "$_ct_zerr_file"; then
             # The shell went on, so nothing held for a pending `exit` exits.
             if (( ${#_ct_held_returns} > 0 || ${#_ct_deferred_fn_returns} > 0 || _ct_exit_suspect )); then
                 _ct_flush_held_returns
@@ -2946,7 +2981,7 @@ _ct_zerr_action='
             # It is written by `_ct_zerr_finish`, the last command of the
             # action, after the script'\''s own ZERR action: that action may
             # `exit` with another status, which the zshexit hook then writes.
-            if [[ -o errexit ]]; then
+            if [[ -o errexit ]] || { [[ -o errreturn ]] && (( _ct_zerr_depth == 0 )); }; then
                 _ct_zerr_exits=1
             fi
         fi
@@ -3006,24 +3041,19 @@ builtin trap -- "$_ct_reply" ZERR
 # See: https://zsh.sourceforge.io/Doc/Release/Shell-Grammar.html#Aliasing
 alias trap="$_ct_trap_alias_text"
 
-# Execute the target script by sourcing it so traps apply
-source "$_ct_target_script" "$@"
-_ct_exit_code=$?
-
-# The script ran off its end. The `exit` below runs the script's EXIT
-# action, if it set one, and then the zshexit hook, which writes the EXIT
-# event with the status the action leaves (see `_ct_emit_exit`). Written
-# here only when the script took the hook out of `zshexit_functions`. This
-# code runs in the script's options, so the test is a function of its own
-# (KSH_ARRAYS would make the hook's index 0).
-_ct_hook_registered() {
-    emulate -L zsh
-    (( ${zshexit_functions[(Ie)_ct_zshexit_hook]} ))
-}
-if ! _ct_hook_registered; then
-    _ct_emit_exit "$_ct_exit_code"
+# The loader variables and the private `ZDOTDIR` must not reach the
+# script. The caller's `ZDOTDIR` is put back: a direct run still has it.
+if [[ -n "${_CT_ZSH_RECORDER_ORIG_ZDOTDIR:-}" ]]; then
+    ZDOTDIR=$_CT_ZSH_RECORDER_ORIG_ZDOTDIR
+else
+    unset ZDOTDIR
 fi
+if [[ -n "${_CT_ZSH_RECORDER_ZDOTDIR:-}" ]]; then
+    rm -rf -- "$_CT_ZSH_RECORDER_ZDOTDIR"
+fi
+unset _CT_ZSH_RECORDER_AS_SCRIPT _CT_ZSH_RECORDER_TARGET
+unset _CT_ZSH_RECORDER_ZDOTDIR _CT_ZSH_RECORDER_ORIG_ZDOTDIR
 
-# `builtin`: a function of the script's named `exit` is not this exit.
-_ct_ran_off_end=1
-builtin exit "$_ct_exit_code"
+# Return from `.zshenv`. Zsh then runs the target as this shell's main
+# script. The zshexit hook writes the EXIT event when the script ends.
+return 0

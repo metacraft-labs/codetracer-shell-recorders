@@ -2252,3 +2252,16 @@ fn test_zsh_output_command_runs_once() {
     );
     common::record_like_native(shell, "output_command_runs_once");
 }
+
+// ---------------------------------------------------------------------------
+// Recorded script behaves as a direct run, not as a sourced file
+// ---------------------------------------------------------------------------
+
+/// `$ZSH_EVAL_CONTEXT` is `toplevel` and `$#funcstack` is 0 in a direct
+/// run, so `[[ $ZSH_EVAL_CONTEXT =~ :file$ ]] && return` does not skip the
+/// script. Nested `source` and functions still see `:file` / `:shfunc`.
+#[test]
+fn test_zsh_recorded_eval_context_matches_direct_run() {
+    require_zsh!();
+    common::record_like_plain(&common::ZSH, "direct_run_eval_context");
+}

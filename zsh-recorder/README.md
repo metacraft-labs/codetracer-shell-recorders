@@ -7,6 +7,14 @@ protocol and pipe layout — only the trap-handler implementation differs
 (zsh's DEBUG/ZERR/RETURN traps + `funcstack`/`funcsourcetrace` instead
 of bash's `BASH_LINENO[0]` + `FUNCNAME`).
 
+The recorder loads itself from `.zshenv` (a private `ZDOTDIR`) and then
+runs the script as this shell's main script, so `$ZSH_EVAL_CONTEXT` is
+`toplevel` and `$#funcstack` is 0, as in a direct run. A script that
+returns when it is sourced (`[[ $ZSH_EVAL_CONTEXT =~ :file$ ]] && return`)
+therefore runs. Nested `source` and functions still see `:file` and
+`:shfunc`. The caller's own `.zshenv` is read first, and `ZDOTDIR` is put
+back before the script starts.
+
 ## Usage
 
 ```zsh

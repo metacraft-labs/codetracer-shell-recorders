@@ -1161,8 +1161,8 @@ pub fn check_and_list_calls(shell: &Shell) {
 /// `Error` event, when a trap of theirs was replaced behind their back.
 pub const REPLACED_TRAP_WARNING: &str = "replaced the recorder's";
 
-/// Run the fixture `stem` without the recorder, sourced as the recorder
-/// sources it, and return its standard output.
+/// Run the fixture `stem` without the recorder, as a script file, and
+/// return its standard output.
 ///
 /// The script runs with the shell's options as it would on its own: none of
 /// the options the recorders set for themselves is set for it. The bash
@@ -1186,23 +1186,14 @@ pub fn native_output(shell: &Shell, stem: &str) -> Output {
     let fixture = shell.fixture(stem);
     Command::new(shell.interpreter)
         .current_dir(repo_root())
-        .args([
-            "-c",
-            r#"source "$1""#,
-            shell.interpreter,
-            fixture.to_str().unwrap(),
-        ])
+        .arg(fixture.to_str().unwrap())
         .output()
         .expect("failed to run the fixture natively")
 }
 
-/// The native run `check_exit_action_sets_exit_code` compares with. Bash:
-/// `native_output`. Zsh: the fixture run as a script file (`zsh <file>`),
-/// as the recorder's own shell runs one. What a zsh script's exit shows
-/// differs between that and `zsh -c 'source <file>'`: the `$?` the
-/// zshexit hooks see (the status the EXIT trap was entered with, or, after
-/// `-c`, the status an `exit` in the trap set) and the line and `$0` after
-/// the script ran off its end.
+/// The native run `check_exit_action_sets_exit_code` compares with. Both
+/// shells run the fixture as a script file, as the recorder's own shell
+/// runs one.
 pub fn native_exit_output(shell: &Shell, stem: &str) -> Output {
     if shell.interpreter != "zsh" {
         return native_output(shell, stem);
@@ -1304,15 +1295,8 @@ pub fn record_like_native(shell: &Shell, stem: &str) -> TempDir {
 }
 
 /// The fixture `stem` run as its user runs it: as a script file
-/// (`bash <file>`), from the repository root, with no option added.
-/// `native_output` sources the file instead (`bash -c 'source <file>'`),
-/// and the two differ for a script that has a `RETURN` action set as it
-/// ends: the end of a sourced file is a return, where Bash runs the action
-/// once more (`return_trap_set_in_function` prints one more `r`,
-/// `return_trap_err_action` one more `top action`). The Bash recorder
-/// sources the script too, but runs no action of the script's there, as a
-/// script run as a file has no such return; the fixtures about the
-/// `RETURN` action are compared with this run for that reason.
+/// (`bash <file>` / `zsh <file>`), from the repository root, with no
+/// option added. The recorders run the script the same way.
 /// See: https://www.gnu.org/software/bash/manual/html_node/Bourne-Shell-Builtins.html#index-trap (RETURN)
 pub fn plain_output(shell: &Shell, stem: &str) -> Output {
     Command::new(shell.interpreter)
